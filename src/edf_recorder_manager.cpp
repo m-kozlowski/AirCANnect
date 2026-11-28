@@ -922,7 +922,17 @@ bool EdfRecorderManager::close_recording_segment() {
     finish_stream_block();
     drain_local_sa2();
 
-    if (!assembler_.end_session()) {
+    int64_t end_ms = 0;
+    if (active_sa2_input_ == EdfSa2Input::LocalOximetry) {
+        const char *end = status_.recording_end_time;
+        if (!*end && session_ && session_->status().session_id == status_.session_id &&
+            session_->status().state != SessionState::Active) {
+            end = session_->status().end_device_time;
+        }
+        if (*end) (void)parse_session_utc_time(end, end_ms);
+    }
+
+    if (!assembler_.end_session(end_ms)) {
         if (!numeric_open_synced_) {
             const uint32_t now_ms = millis();
             if (ensure_annotation_files_open(now_ms) &&
@@ -3262,7 +3272,7 @@ bool EdfRecorderManager::roll_segment_if_needed(
 
     if (!advance_str_day(boundary)) return false;
 
-    if (!assembler_.end_session()) return false;
+    if (!assembler_.end_session(boundary_ms)) return false;
 
     if (!close_session_files()) return false;
 
