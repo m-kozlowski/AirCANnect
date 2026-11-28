@@ -147,8 +147,21 @@ void BleSensorProtocolEngine::invalidate_connection() {
 #endif
 }
 
+#if AC_OXIMETRY_BLE_ENABLED
+bool BleSensorProtocolEngine::LivePoll::take(uint32_t now) {
+    if (armed && static_cast<int32_t>(now - deadline) < 0) return false;
+
+    // Absorb normal scheduling jitter. After a stall start a fresh period
+    // rather than following the overdue query with another almost immediately.
+    deadline = (armed && now - deadline < Period / 2 ? deadline : now) + Period;
+    armed = true;
+    return true;
+}
+#endif
+
 void BleSensorProtocolEngine::on_connected() {
 #if AC_OXIMETRY_BLE_ENABLED
+    live_poll_ = {};
     switch (active_protocol_) {
         case ActiveProtocol::Viatom:
             viatom_on_connected();

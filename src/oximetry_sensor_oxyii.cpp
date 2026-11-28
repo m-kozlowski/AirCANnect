@@ -54,7 +54,6 @@ int64_t ring_wall_ms(const uint8_t *p) {
     return (calendar_days_from_civil(y, p[2], p[3])*86400 + p[4]*3600 + p[5]*60 + p[6])*1000;
 }
 static constexpr uint8_t OXYII_NO_PENDING_CMD = 0xfe;
-static constexpr uint32_t OXYII_SENSOR_POLL_MS = 1000;
 static constexpr uint32_t OXYII_AUTH_WAIT_MS = 1000;
 static constexpr uint32_t OXYII_RESPONSE_TIMEOUT_MS = 1500;
 static constexpr uint32_t OXYII_FILE_TIMEOUT_MS = 6000;
@@ -158,7 +157,6 @@ void BleSensorProtocolEngine::oxyii_on_connected() {
 
     oxyii_reset_rx();
     oxyii_clear_pending();
-    oxyii_.last_poll_ms = 0;
     oxyii_.sequence = 0;
     oxyii_.need_auth = true;
     oxyii_.need_setup = false;
@@ -256,8 +254,7 @@ void BleSensorProtocolEngine::oxyii_poll(uint32_t now_ms) {
         return;
     }
 
-    if (static_cast<int32_t>(now_ms - oxyii_.last_poll_ms) <
-        static_cast<int32_t>(OXYII_SENSOR_POLL_MS)) {
+    if (!live_poll_.take(now_ms)) {
         if (history_ring_ || oxyii_.file_open) oxyii_poll_history(now_ms);
         return;
     }
@@ -266,7 +263,6 @@ void BleSensorProtocolEngine::oxyii_poll(uint32_t now_ms) {
         Log::logf(CAT_OXI, LOG_DEBUG,
                   "Sensor OxyII poll write failed\n");
     }
-    oxyii_.last_poll_ms = now_ms;
 }
 
 void BleSensorProtocolEngine::oxyii_poll_history(uint32_t now_ms) {

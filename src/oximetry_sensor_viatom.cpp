@@ -15,7 +15,6 @@ namespace {
 static constexpr uint8_t VIATOM_CMD_CONFIG = 0x16;
 static constexpr uint8_t VIATOM_CMD_READ_SENSORS = 0x17;
 static constexpr uint8_t VIATOM_NO_PENDING_CMD = 0xff;
-static constexpr uint32_t VIATOM_SENSOR_POLL_MS = 1000;
 static constexpr uint32_t VIATOM_RESPONSE_TIMEOUT_MS = 1500;
 static constexpr size_t VIATOM_WRITE_CHUNK_LEN = 20;
 static constexpr uint32_t VIATOM_WRITE_CHUNK_DELAY_MS = 50;
@@ -106,7 +105,6 @@ void BleSensorProtocolEngine::viatom_on_connected() {
 
     viatom_reset_rx();
     viatom_clear_pending();
-    viatom_.last_poll_ms = 0;
     viatom_.initial_probe_complete = false;
     viatom_.clock_step = ClockStep::Probe;
 }
@@ -115,7 +113,6 @@ void BleSensorProtocolEngine::viatom_reset() {
     viatom_.write = nullptr;
     viatom_reset_rx();
     viatom_clear_pending();
-    viatom_.last_poll_ms = 0;
     viatom_.initial_probe_complete = false;
     viatom_.clock_step = ClockStep::Done;
     viatom_.file_open = false;
@@ -168,17 +165,13 @@ void BleSensorProtocolEngine::viatom_poll(uint32_t now_ms) {
     if (viatom_.pending_cmd != VIATOM_NO_PENDING_CMD) return;
 
     if (!viatom_.initial_probe_complete) {
-        if (static_cast<int32_t>(now_ms - viatom_.last_poll_ms) <
-            static_cast<int32_t>(VIATOM_SENSOR_POLL_MS)) {
-            return;
-        }
+        if (!live_poll_.take(now_ms)) return;
 
         if (!viatom_send_command(
                 VIATOM_CMD_READ_SENSORS, nullptr, 0, now_ms)) {
             Log::logf(CAT_OXI, LOG_DEBUG,
                       "Sensor Viatom probe write failed\n");
         }
-        viatom_.last_poll_ms = now_ms;
         return;
     }
 
@@ -207,10 +200,8 @@ void BleSensorProtocolEngine::viatom_poll(uint32_t now_ms) {
         return;
     }
 
-    if (static_cast<int32_t>(now_ms - viatom_.last_poll_ms) <
-        static_cast<int32_t>(VIATOM_SENSOR_POLL_MS)) {
-        if (now_ms - viatom_.last_poll_ms < VIATOM_SENSOR_POLL_MS / 2)
-            viatom_poll_recordings(now_ms);
+    if (!live_poll_.take(now_ms)) {
+        if (live_poll_.room_for_file(now_ms)) viatom_poll_recordings(now_ms);
         return;
     }
 
@@ -218,7 +209,6 @@ void BleSensorProtocolEngine::viatom_poll(uint32_t now_ms) {
         Log::logf(CAT_OXI, LOG_DEBUG,
                   "Sensor Viatom poll write failed\n");
     }
-    viatom_.last_poll_ms = now_ms;
 }
 
 void BleSensorProtocolEngine::viatom_notify_callback(

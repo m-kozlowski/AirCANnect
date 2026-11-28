@@ -110,6 +110,18 @@ private:
     uint8_t pc60fw_rx_[4 + UINT8_MAX];
     size_t pc60fw_used_ = 0;
 
+    // Live queries share one cadence; only one sensor protocol is active.
+    struct LivePoll {
+        static constexpr uint32_t Period = 1000;
+        uint32_t deadline = 0;
+        bool armed = false;
+
+        bool take(uint32_t now);
+        bool room_for_file(uint32_t now) const {
+            return static_cast<int32_t>(deadline - now) > int32_t(Period / 2);
+        }
+    } live_poll_;
+
     // Viatom
     enum class ClockStep : uint8_t { Probe, AwaitInfo, Save, Set, Done };
     struct ViatomState {
@@ -119,7 +131,6 @@ private:
         size_t rx_want = 0;
         uint8_t pending_cmd = 0xff;
         uint32_t pending_ms = 0;
-        uint32_t last_poll_ms = 0;
         bool initial_probe_complete = false;
         ClockStep clock_step = ClockStep::Done;
         bool file_open = false;
@@ -159,7 +170,6 @@ private:
         size_t rx_want = 0;
         uint8_t pending_cmd = 0xfe;
         uint32_t pending_ms = 0;
-        uint32_t last_poll_ms = 0;
         uint8_t sequence = 0;
         bool need_auth = false;
         bool encrypted = false;
