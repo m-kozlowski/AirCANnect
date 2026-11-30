@@ -69,6 +69,20 @@ uint32_t sleep_hq_upload_timeout_ms(uint64_t size) {
     return static_cast<uint32_t>(timeout_ms);
 }
 
+bool upload_location(const char *path, const char *alias,
+                     char (&directory)[AC_STORAGE_PATH_MAX], char (&name)[AC_STORAGE_NAME_MAX]) {
+    if (!alias[0]) {
+        return storage_export_build_relative_file_path(path, directory, sizeof(directory),
+                                                       name, sizeof(name));
+    }
+
+    // Keep the SD key in the remote directory even if the upload is accepted
+    // before its local journal entry is durable. No alias lookup is needed on recovery.
+    copy_cstr(name, sizeof(name), alias);
+    const int n = snprintf(directory, sizeof(directory), ".%s/", path);
+    return n > 0 && size_t(n) < sizeof(directory);
+}
+
 bool parse_http_error_code(const char *error, int &code) {
     code = 0;
     if (!error || strncmp(error, "http_", 5) != 0) return false;
@@ -1305,7 +1319,7 @@ bool SleepHqSyncEngine::next_file_locked() {
                 }
                 if (item.local_state_complete ||
                     !oximetry_plan_.eligible(item.path,
-                        storage_export_current_epoch_seconds_or_zero(), memory_enabled_)) return true;
+                        storage_export_current_epoch_seconds_or_zero(), saved_sensor_)) return true;
             }
             if (item.kind ==
                 StorageExportPlannerItemKind::DatalogDayComplete) {
@@ -1410,11 +1424,10 @@ bool SleepHqSyncEngine::plan_file_locked(const StorageExportPlannerItem &item) {
 
     char sleep_path[AC_STORAGE_PATH_MAX] = {};
     char name[AC_STORAGE_NAME_MAX] = {};
-    if (!storage_export_build_relative_file_path(path,
-                                                 sleep_path,
-                                                 sizeof(sleep_path),
-                                                 name,
-                                                 sizeof(name))) {
+    char alias[SleepHqOximetryPlan::UploadNameSize] = {};
+    if (oximetry_source_) oximetry_plan_.upload_name(path, alias, saved_sensor_);
+
+    if (!upload_location(path, alias, sleep_path, name)) {
         fail_locked("sleep_path_failed");
         return false;
     }
@@ -1501,12 +1514,20 @@ bool SleepHqSyncEngine::merge_import_files_locked(
             return false;
         }
 
+        const char *alias = "";
         if (oximetry_source_) {
             std::string_view source, suffix, id;
             if (!oximetry_archive_path(path, source, suffix) || source != oximetry_source_)
                 return false;
-            const auto kind = oximetry_recording_file(source, suffix, id);
-            if (kind == OximetryArchiveFile::Other) return false;
+            if (oximetry_recording_file(source, suffix, id) == OximetryArchiveFile::Other) {
+                const auto slash = suffix.rfind('/');
+                if (slash == suffix.npos || strlen(file.name) >= SleepHqOximetryPlan::UploadNameSize ||
+                    oximetry_recording_file(source, suffix.substr(0, slash), id) == OximetryArchiveFile::Other)
+                    return false;
+
+                *strrchr(path, '/') = 0;
+                alias = file.name;
+            }
         } else if (!storage_export_contains_path(path)) return false;
 
         StagedFile *entry = find_staged_locked(path);
@@ -1527,6 +1548,7 @@ bool SleepHqSyncEngine::merge_import_files_locked(
             entry->mtime = 0;
         }
         entry->size = file.size;
+        copy_cstr(entry->upload_name, sizeof(entry->upload_name), alias);
         copy_cstr(entry->content_hash, sizeof(entry->content_hash),
                   file.content_hash);
         entry->import_id = status_.import_id;
@@ -2047,8 +2069,7 @@ bool SleepHqSyncEngine::configure_staged_hash_locked(
     const StagedFile &entry, const StorageFileInfo &info) {
     char directory[AC_STORAGE_PATH_MAX] = {};
     char name[AC_STORAGE_NAME_MAX] = {};
-    if (!stream_port_ || !storage_export_build_relative_file_path(
-            entry.path, directory, sizeof(directory), name, sizeof(name))) {
+    if (!stream_port_ || !upload_location(entry.path, entry.upload_name, directory, name)) {
         return false;
     }
 
@@ -2398,6 +2419,8 @@ bool SleepHqSyncEngine::add_staged_locked(const SleepHqUploadResult &upload) {
     const SleepHqSyncFileState &file = current_file_.state();
     StagedFile &entry = staged_[staged_count_++];
     copy_cstr(entry.path, sizeof(entry.path), file.path);
+    const bool renamed = strcmp(file.name, storage_basename_from_path(file.path)) != 0;
+    copy_cstr(entry.upload_name, sizeof(entry.upload_name), renamed ? file.name : "");
     copy_cstr(entry.state_path, sizeof(entry.state_path), file.state_path);
     copy_cstr(entry.content_hash, sizeof(entry.content_hash),
               upload.content_hash);

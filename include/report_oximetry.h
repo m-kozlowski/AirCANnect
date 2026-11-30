@@ -22,6 +22,7 @@ struct ReportOximetryPlanes;
 struct ReportOximetryRecording : OximetryCsv::Header {
     char source[33]{};
     char device[33]{}; // Resolved when the catalog is published.
+    char short_serial[5]{}; // Four decimal digits from the resolved device serial, never its address.
     char id[37]{};
     int64_t start_ms = 0, wall_s = 0, local_start_s = 0, observation_ms = 0;
     uint32_t samples = 0, interval_s = 0;

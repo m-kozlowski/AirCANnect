@@ -90,7 +90,7 @@ public:
                StorageAtomicWritePort &write_port,
                StoragePathPort &path_port,
                SleepHqOximetryPlan::CatalogProvider originals = nullptr,
-               SleepHqOximetryPlan::MemoryEnabled memory_enabled = nullptr);
+               SleepHqOximetryPlan::SavedSensor saved_sensor = nullptr);
 
     // immutable runtime inputs
     bool publish_config(const ExportEndpointConfig &config);

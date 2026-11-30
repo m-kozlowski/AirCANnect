@@ -1492,10 +1492,10 @@ void setup() {
             const auto count = oximetry_sensor_source.known_sensors(known, AC_OXIMETRY_SENSOR_MAX_KNOWN);
             for (size_t i = 0; i < count; ++i) {
                 char id[17];
-                if (known[i].recordings && oximetry_ble_source(known[i].addr, id) &&
-                    !strcmp(id, ble_source_id)) return true;
+                if (oximetry_ble_source(known[i].addr, id) && !strcmp(id, ble_source_id))
+                    return known[i];
             }
-            return false;
+            return OximetrySensorDevice{};
         });
     if (!export_started) {
         Log::logf(CAT_GENERAL, LOG_ERROR,

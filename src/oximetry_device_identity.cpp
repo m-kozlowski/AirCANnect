@@ -45,9 +45,14 @@ void resolve_oximetry_devices(ReportOximetryCatalog &catalog) {
         if (!*serial && *peer) serial = lookup(serial_for_peer, peer);
 
         const char *id = *peer ? peer : r.source;
+        r.short_serial[0] = 0;
         if (*serial && !(r.csv_bytes && !strcmp(r.source, "udp"))) {
             const char *bound = lookup(peer_for_serial, serial);
             id = *bound && !strcmp(lookup(serial_for_peer, bound), serial) ? bound : serial;
+
+            const size_t n = strlen(serial);
+            if (n >= 4 && strspn(serial + n - 4, "0123456789") == 4)
+                memcpy(r.short_serial, serial + n - 4, sizeof(r.short_serial));
         }
         strcpy(r.device, id);
     }

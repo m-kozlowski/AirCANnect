@@ -29,6 +29,23 @@ struct OximetrySensorDevice {
     bool autoconnect = true;
     bool recordings = false;
 
+    std::string_view number_in_name() const {
+        const std::string_view n(name);
+        const auto sep = n.rfind(' ');
+        if (sep == n.npos) return {};
+        const auto model = n.substr(0, sep);
+        auto number = n.substr(sep + 1);
+        if (model == "O2Ring S" || model == "O2Ring-S") {
+            // E.g. O2Ring S A00513 advertises the same 0513 as the INFO serial.
+            if (number.size() == 6 && number.front() == 'A' &&
+                number.find_first_not_of("0123456789", 1) == n.npos) number.remove_prefix(2);
+        } else if (model != "O2Ring" && model != "O2" && model != "O2M" &&
+                   model != "Checkme O2" && model != "Checkme O2 Max") return {};
+
+        return number.size() == 4 && number.find_first_not_of("0123456789") == n.npos
+            ? number : std::string_view{};
+    }
+
     bool oxyii_ring() const {
         const std::string_view n(name);
         for (const auto model : {std::string_view("O2Ring S"), std::string_view("O2Ring-S"),

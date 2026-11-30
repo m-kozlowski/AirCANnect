@@ -5,13 +5,16 @@
 
 namespace aircannect {
 
+struct OximetrySensorDevice;
+
 // Storage receipts are collected before selection, including receipts for a
 // different representation of the same ring. No report tiles are needed.
 class SleepHqOximetryPlan {
 public:
     using Catalog = std::shared_ptr<const ReportOximetryCatalog>;
     using CatalogProvider = Catalog (*)();
-    using MemoryEnabled = bool (*)(const char *ble_source_id);
+    using SavedSensor = OximetrySensorDevice (*)(const char *ble_source_id);
+    static constexpr size_t UploadNameSize = sizeof("O2Ring 0000_YYYYMMDDhhmmss.csv");
 
     void begin(Catalog catalog, std::string_view preference = "auto", std::string_view day = {},
                bool prefer_bin = false);
@@ -20,7 +23,8 @@ public:
     void start_uploads();
     bool inspect(const char *path, bool confirmed);
     const ReportOximetryRecording *ring_csv(const char *path);
-    bool eligible(const char *path, int64_t now, MemoryEnabled downloads);
+    void upload_name(const char *path, char (&name)[UploadNameSize], SavedSensor saved = nullptr);
+    bool eligible(const char *path, int64_t now, SavedSensor saved);
     bool collecting() const { return collecting_; }
     int64_t next_deadline() const { return deadline_; }
 

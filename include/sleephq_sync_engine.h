@@ -118,9 +118,9 @@ public:
     bool request_post_therapy_sync();
     bool request_oximetry(const char *day = nullptr);
     void set_oximetry_sources(SleepHqOximetryPlan::CatalogProvider catalog,
-                              SleepHqOximetryPlan::MemoryEnabled memory_enabled) {
+                              SleepHqOximetryPlan::SavedSensor saved_sensor) {
         oximetry_catalog_ = catalog;
-        memory_enabled_ = memory_enabled;
+        saved_sensor_ = saved_sensor;
     }
     void cancel_post_therapy_sync();
 
@@ -182,6 +182,7 @@ private:
     struct StagedFile {
         char path[AC_STORAGE_PATH_MAX] = {};
         char state_path[AC_SLEEPHQ_SYNC_STATE_PATH_MAX] = {};
+        char upload_name[SleepHqOximetryPlan::UploadNameSize] = {};
         char content_hash[AC_SLEEPHQ_CONTENT_HASH_MAX] = {};
         uint64_t size = 0;
         uint64_t mtime = 0;
@@ -389,7 +390,7 @@ private:
     StorageExportInventorySession inventory_session_;
     SleepHqOximetryPlan oximetry_plan_;
     SleepHqOximetryPlan::CatalogProvider oximetry_catalog_ = nullptr;
-    SleepHqOximetryPlan::MemoryEnabled memory_enabled_ = nullptr;
+    SleepHqOximetryPlan::SavedSensor saved_sensor_ = nullptr;
     const char *oximetry_source_ = nullptr;
     const ReportOximetryRecording *ring_header_check_ = nullptr;
     uint32_t oximetry_generation_ = 0;

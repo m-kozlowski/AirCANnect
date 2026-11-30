@@ -38,7 +38,7 @@ bool ExportTask::begin(const ExportEndpointConfig &config,
                        StorageAtomicWritePort &write_port,
                        StoragePathPort &path_port,
                        SleepHqOximetryPlan::CatalogProvider originals,
-                       SleepHqOximetryPlan::MemoryEnabled memory_enabled) {
+                       SleepHqOximetryPlan::SavedSensor saved_sensor) {
     if (runtime_) return true;
 
     input_lock_ = xSemaphoreCreateMutexStatic(&input_lock_storage_);
@@ -54,7 +54,7 @@ bool ExportTask::begin(const ExportEndpointConfig &config,
 
     runtime_ = new (memory) Runtime();
     runtime_->inputs.config = config;
-    runtime_->sleephq.set_oximetry_sources(originals, memory_enabled);
+    runtime_->sleephq.set_oximetry_sources(originals, saved_sensor);
     runtime_->smb.begin(config.smb, scan_port, read_port, stream_port,
                         write_port, path_port);
     runtime_->sleephq.begin(config.sleephq, scan_port, read_port, stream_port,
