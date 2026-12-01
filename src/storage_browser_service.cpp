@@ -113,7 +113,7 @@ private:
 
     Phase phase_ = Phase::Idle;
     std::shared_ptr<StorageDirectorySnapshot> build_;
-    File dir_;
+    StorageDirectory dir_;
     bool dir_open_ = false;
     uint32_t scanned_ = 0;
 
@@ -353,20 +353,15 @@ bool StorageDirectoryListing::ensure_dir_open_locked() {
     if (dir_open_) return true;
     if (!build_) return false;
 
-    dir_ = Storage::open(build_->path(), "r");
-    if (!dir_) {
-        fail_locked("not_found");
+    if (!dir_.open(build_->path())) {
+        fail_locked(errno == ENOENT ? "not_found" :
+                    errno == ENOTDIR ? "not_directory" : "scan_directory_open_failed");
         return false;
     }
-    if (!dir_.isDirectory()) {
+    const auto position = dir_.skip(scanned_);
+    if (position != DirectoryRead::Entry) {
         dir_.close();
-        fail_locked("not_directory");
-        return false;
-    }
-    if (scanned_ > 0 &&
-        !storage_skip_dir_children(dir_, scanned_)) {
-        dir_.close();
-        fail_locked("scan_resume_failed");
+        fail_locked(position == DirectoryRead::Error ? "scan_directory_read_failed" : "scan_resume_failed");
         return false;
     }
 
@@ -583,7 +578,12 @@ StorageBrowserStep StorageDirectoryListing::step_locked() {
            static_cast<uint32_t>(millis() - started_ms) <
                LISTING_STEP_BUDGET_MS) {
         StorageDirChild child;
-        if (!storage_read_next_dir_child(dir_, child)) {
+        const auto result = dir_.next(&child);
+        if (result == DirectoryRead::Error) {
+            fail_locked("scan_directory_read_failed");
+            return StorageBrowserStep::Idle;
+        }
+        if (result == DirectoryRead::End) {
             close_dir_locked();
             if (build_->entry_count_ < 2) {
                 publish_locked();

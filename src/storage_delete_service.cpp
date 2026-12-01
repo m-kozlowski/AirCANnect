@@ -35,7 +35,7 @@ void log_delete_alloc_failed(const char *context, size_t bytes) {
 struct StorageDeleteService::WalkFrame {
     char path[AC_STORAGE_PATH_MAX] = {};
     bool opened = false;
-    File dir;
+    StorageDirectory dir;
 };
 
 const char *storage_delete_state_name(StorageDeleteState state) {
@@ -213,14 +213,9 @@ bool StorageDeleteService::push_dir_locked(const char *path) {
 
 bool StorageDeleteService::ensure_dir_open_locked(WalkFrame &frame) {
     if (frame.opened) return true;
-    frame.dir = Storage::open(frame.path, "r");
-    if (!frame.dir) {
-        set_error_locked("not_found");
-        return false;
-    }
-    if (!frame.dir.isDirectory()) {
-        frame.dir.close();
-        set_error_locked("not_directory");
+    if (!frame.dir.open(frame.path)) {
+        set_error_locked(errno == ENOENT ? "not_found" :
+                         errno == ENOTDIR ? "not_directory" : "walk_open_failed");
         return false;
     }
     frame.opened = true;
@@ -517,7 +512,12 @@ bool StorageDeleteService::delete_dir_step_locked() {
     if (!ensure_dir_open_locked(frame)) return false;
 
     StorageDirChild child;
-    if (!storage_read_next_dir_child(frame.dir, child)) {
+    const auto result = frame.dir.next(&child);
+    if (result == DirectoryRead::Error) {
+        set_error_locked("walk_read_failed");
+        return false;
+    }
+    if (result == DirectoryRead::End) {
         {
             frame.dir.close();
             frame.opened = false;

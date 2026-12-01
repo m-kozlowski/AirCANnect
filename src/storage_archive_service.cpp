@@ -149,7 +149,7 @@ struct StorageArchiveService::WalkFrame {
     char path[AC_STORAGE_ARCHIVE_PATH_MAX] = {};
     uint32_t next_index = 0;
     bool opened = false;
-    File dir;
+    StorageDirectory dir;
 };
 
 enum class ArchiveStreamPhase : uint8_t {
@@ -808,19 +808,15 @@ bool StorageArchiveService::push_walk_dir_locked(const char *path) {
 
 bool StorageArchiveService::ensure_walk_dir_open_locked(WalkFrame &frame) {
     if (frame.opened) return true;
-    frame.dir = Storage::open(frame.path, "r");
-    if (!frame.dir) {
-        set_error_locked("not_found");
+    if (!frame.dir.open(frame.path)) {
+        set_error_locked(errno == ENOENT ? "not_found" :
+                         errno == ENOTDIR ? "not_directory" : "walk_open_failed");
         return false;
     }
-    if (!frame.dir.isDirectory()) {
+    const auto position = frame.dir.skip(frame.next_index);
+    if (position != DirectoryRead::Entry) {
         frame.dir.close();
-        set_error_locked("not_directory");
-        return false;
-    }
-    if (!storage_skip_dir_children(frame.dir, frame.next_index)) {
-        frame.dir.close();
-        set_error_locked("walk_resume_failed");
+        set_error_locked(position == DirectoryRead::Error ? "walk_read_failed" : "walk_resume_failed");
         return false;
     }
     frame.opened = true;
@@ -913,7 +909,12 @@ bool StorageArchiveService::prepare_step_locked() {
         if (!ensure_walk_dir_open_locked(frame)) return false;
 
         StorageDirChild child;
-        if (!storage_read_next_dir_child(frame.dir, child)) {
+        const auto result = frame.dir.next(&child);
+        if (result == DirectoryRead::Error) {
+            set_error_locked("walk_read_failed");
+            return false;
+        }
+        if (result == DirectoryRead::End) {
             if (frame.opened) {
                 frame.dir.close();
                 frame.opened = false;

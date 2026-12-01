@@ -628,15 +628,15 @@ bool StorageUploadService::cleanup_abandoned_step_locked() {
         return false;
     }
 
-    File directory = Storage::open(UPLOAD_DIR, "r");
-    if (!directory || !directory.isDirectory()) {
-        if (directory) directory.close();
+    StorageDirectory directory;
+    if (!directory.open(UPLOAD_DIR)) {
         cleanup_pending_ = false;
         return false;
     }
 
     StorageDirChild child;
-    while (storage_read_next_dir_child(directory, child)) {
+    DirectoryRead result;
+    while ((result = directory.next(&child)) == DirectoryRead::Entry) {
         if (child.is_dir || !upload_artifact_name(child.name)) continue;
 
         char path[AC_STORAGE_PATH_MAX] = {};
@@ -647,6 +647,8 @@ bool StorageUploadService::cleanup_abandoned_step_locked() {
         return true;
     }
 
+    if (result == DirectoryRead::Error)
+        Log::logf(CAT_STORAGE, LOG_WARN, "abandoned upload cleanup interrupted\n");
     directory.close();
     cleanup_pending_ = false;
     return false;

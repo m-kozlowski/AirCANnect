@@ -33,7 +33,7 @@ struct StorageScanService::Job {
         char path[AC_STORAGE_PATH_MAX] = {};
         bool recursive = false;
         uint8_t root_index = 0;
-        File directory;
+        StorageDirectory directory;
     };
 
     bool active = false;
@@ -305,18 +305,16 @@ bool StorageScanService::push_directory_locked(const char *path,
         return false;
     }
 
-    File directory = Storage::open(path, "r");
-    if (!directory || !directory.isDirectory()) {
-        if (directory) directory.close();
+    Job::WalkFrame &frame = job_->walk[job_->walk_depth];
+    if (!frame.directory.open(path)) {
         error = "scan_directory_open_failed";
         return false;
     }
 
-    Job::WalkFrame &frame = job_->walk[job_->walk_depth++];
+    ++job_->walk_depth;
     copy_cstr(frame.path, sizeof(frame.path), path);
     frame.recursive = recursive;
     frame.root_index = root_index;
-    frame.directory = directory;
     return true;
 }
 
@@ -325,22 +323,15 @@ bool StorageScanService::start_next_root_locked(const char *&error) {
         const size_t root_index = job_->root_index++;
         const Job::Root &root = job_->roots[root_index];
 
-        bool exists = false;
-        bool directory = false;
-        uint64_t size = 0;
-        time_t last_write = 0;
-        {
-            File node = Storage::open(root.path, "r");
-            if (node) {
-                exists = true;
-                directory = node.isDirectory();
-                size = directory ? 0 : node.size();
-                last_write = node.getLastWrite();
-                node.close();
-            }
+        struct stat info{};
+        if (!Storage::file_stat(root.path, info)) {
+            if (errno == ENOENT) continue;
+            error = "scan_root_stat_failed";
+            return false;
         }
-        if (!exists) continue;
-
+        const bool directory = S_ISDIR(info.st_mode);
+        const uint64_t size = directory ? 0 : info.st_size;
+        const auto last_write = info.st_mtime;
         const uint64_t modified = last_write > 0
             ? static_cast<uint64_t>(last_write)
             : 0;
@@ -379,10 +370,12 @@ bool StorageScanService::scan_next_entry_locked(const char *&error) {
 
     Job::WalkFrame &frame = job_->walk[job_->walk_depth - 1];
     StorageDirChild child;
-    if (!storage_read_next_dir_child(frame.directory, child)) {
-        {
-            frame.directory.close();
-        }
+    const auto result = frame.directory.next(&child);
+    if (result == DirectoryRead::Error) {
+        error = "scan_directory_read_failed";
+        return false;
+    }
+    if (result == DirectoryRead::End) {
         frame = Job::WalkFrame();
         job_->walk_depth--;
         return true;
@@ -466,7 +459,8 @@ void StorageScanService::finish_locked(OperationOutcome outcome,
         completion_ = {};
         completion_.ticket = job_->ticket;
         completion_.outcome = outcome;
-        completion_.snapshot = job_->snapshot;
+        if (outcome.disposition == OperationDisposition::Succeeded)
+            completion_.snapshot = job_->snapshot;
         copy_cstr(completion_.error, sizeof(completion_.error), error);
         completion_ready_ = true;
     }

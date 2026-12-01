@@ -1,6 +1,6 @@
 #pragma once
 
-#include <FS.h>
+#include <memory>
 #include <stdint.h>
 #include <time.h>
 
@@ -15,7 +15,22 @@ struct StorageDirChild {
     time_t last_write = 0;
 };
 
-bool storage_read_next_dir_child(File &dir, StorageDirChild &out);
-bool storage_skip_dir_children(File &dir, uint32_t count);
+enum class DirectoryRead { Entry, End, Error };
+
+class StorageDirectory {
+public:
+    bool open(const char *path);
+    void close() { state_.reset(); }
+    explicit operator bool() const { return bool(state_); }
+
+    DirectoryRead next(StorageDirChild *out);
+    // End means the directory was shortened before the saved position.
+    DirectoryRead skip(uint32_t count);
+
+private:
+    struct State;
+    struct Close { void operator()(State *) const; };
+    std::unique_ptr<State, Close> state_;
+};
 
 }  // namespace aircannect

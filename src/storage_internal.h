@@ -21,6 +21,7 @@ void set_sdmmc_mount_in_progress(bool mounting);
 bool ensure_dir(const char *path);
 bool exists(const char *path);
 bool file_stat(const char *path, struct stat &info);
+int mounted_fat_drive();
 bool remove(const char *path);
 bool rmdir(const char *path);
 bool rename(const char *from, const char *to, bool refresh_catalogs = false);
