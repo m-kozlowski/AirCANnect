@@ -1121,9 +1121,7 @@
           y1: String(pad.top),
           x2: x.toFixed(1),
           y2: (pad.top + graphH).toFixed(1),
-          stroke: "#1f2633",
-          "stroke-width": "1",
-          "stroke-dasharray": "2 5",
+          class: "report-gridline",
         }));
 
         const half = label.length * REPORT_TICK_CHAR_PX / 2;
@@ -1217,9 +1215,7 @@
           y1: y.toFixed(1),
           x2: String(width - pad.right),
           y2: y.toFixed(1),
-          stroke: "#1f2633",
-          "stroke-width": "1",
-          "stroke-dasharray": "2 5",
+          class: "report-gridline",
         }));
       }
 
@@ -2842,7 +2838,12 @@
       const width = expanded ? Math.max(260, svg.clientWidth || 600) : 48;
       const height = expanded ? 150 : 22;
       const left = expanded ? 50 : 2, right = expanded ? 24 : 2;
-      const top = expanded ? 16 : 2, bottom = expanded ? 28 : 2;
+      const last = Math.max(1, trend.points.length - 1);
+      const spacing = (width - left - right) / last;
+      // Allow 40 px for each MM-DD label, staggering rows on narrow night plots.
+      const dateRows = openNights ? Math.ceil(40 / spacing) : 1;
+      const rowHeight = 18;
+      const top = expanded ? 16 : 2, bottom = expanded ? 28 + (dateRows - 1) * rowHeight : 2;
       svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
       const values = trend.points.map((point) => point.value).filter((v) => v !== null);
       if (!values.length) return;
@@ -2851,8 +2852,20 @@
       const low = Math.min(...values), high = Math.max(...values);
       const padding = Math.max((high - low) * 0.12, metric.key === "duration" ? 1 : 0.01);
       const y = (v) => top + (high + padding - v) / (high - low + padding * 2) * (height - top - bottom);
-      const last = Math.max(1, trend.points.length - 1);
-      const x = (i) => left + i / last * (width - left - right);
+      const x = (i) => left + i * spacing;
+
+      if (openNights) {
+        const grid = svgNode("g", {class: "report-gridline", "pointer-events": "none", "aria-hidden": "true"});
+        trend.points.forEach((_, i) => grid.appendChild(svgNode("line", {
+          x1: x(i), x2: x(i), y1: top, y2: height - bottom,
+        })));
+        const levels = low === high ? [low] : [low, (low + high) / 2, high];
+        levels.forEach(v => grid.appendChild(svgNode("line", {
+          x1: left, x2: width - right, y1: y(v), y2: y(v),
+        })));
+        svg.appendChild(grid);
+      }
+
       let path = "", previous = false;
       trend.points.forEach((point, i) => {
         if (point.value === null) { previous = false; return; }
@@ -2870,9 +2883,12 @@
           x1: left, x2: width - right, y1: y(trend.mean), y2: y(trend.mean),
           stroke: "var(--muted)", "stroke-width": 1, "stroke-dasharray": "3 4",
         }));
-        [0, Math.floor(last / 2), last].forEach((i) => svg.appendChild(svgText(
-          trend.points[i].date.slice(5), x(i), height - 6,
-          {"text-anchor": i === 0 ? "start" : i === last ? "end" : "middle"})));
+        trend.points.forEach((point, i) => {
+          if (!openNights && i !== 0 && i !== Math.floor(last / 2) && i !== last) return;
+          const labelY = height - 6 - (dateRows - 1 - i % dateRows) * rowHeight;
+          const anchor = !openNights && i === 0 ? "start" : !openNights && i === last ? "end" : "middle";
+          svg.appendChild(svgText(point.date.slice(5), x(i), labelY, {"text-anchor": anchor}));
+        });
       }
       trend.points.forEach((point, i) => {
         if (point.value === null) return;
