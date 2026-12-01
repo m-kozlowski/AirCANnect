@@ -69,18 +69,16 @@ uint32_t sleep_hq_upload_timeout_ms(uint64_t size) {
     return static_cast<uint32_t>(timeout_ms);
 }
 
-bool upload_location(const char *path, const char *alias,
+bool upload_location(bool oximetry, const char *path, const char *alias,
                      char (&directory)[AC_STORAGE_PATH_MAX], char (&name)[AC_STORAGE_NAME_MAX]) {
-    if (!alias[0]) {
+    if (!oximetry) {
         return storage_export_build_relative_file_path(path, directory, sizeof(directory),
                                                        name, sizeof(name));
     }
 
-    // Keep the SD key in the remote directory even if the upload is accepted
-    // before its local journal entry is durable. No alias lookup is needed on recovery.
-    copy_cstr(name, sizeof(name), alias);
-    const int n = snprintf(directory, sizeof(directory), ".%s/", path);
-    return n > 0 && size_t(n) < sizeof(directory);
+    strcpy(directory, "./");
+    copy_cstr(name, sizeof(name), *alias ? alias : storage_basename_from_path(path));
+    return true;
 }
 
 bool parse_http_error_code(const char *error, int &code) {
@@ -1427,7 +1425,7 @@ bool SleepHqSyncEngine::plan_file_locked(const StorageExportPlannerItem &item) {
     char alias[SleepHqOximetryPlan::UploadNameSize] = {};
     if (oximetry_source_) oximetry_plan_.upload_name(path, alias, saved_sensor_);
 
-    if (!upload_location(path, alias, sleep_path, name)) {
+    if (!upload_location(oximetry_source_ != nullptr, path, alias, sleep_path, name)) {
         fail_locked("sleep_path_failed");
         return false;
     }
@@ -1505,7 +1503,20 @@ bool SleepHqSyncEngine::merge_import_files_locked(
     const SleepHqRemoteFileCache &files) {
     SleepHqRemoteFile file;
     for (size_t i = 0; files.get(i, file); ++i) {
-        // Convert the remote directory/name at the API-to-local path boundary.
+        if (oximetry_source_ && !legacy_oximetry_journal_) {
+            bool matched = false;
+            for (size_t j = 0; j < staged_count_; ++j) {
+                auto &entry = staged_[j];
+                if (entry.size != file.size || strcmp(entry.remote_name(), file.name) ||
+                    strcmp(entry.content_hash, file.content_hash)) continue;
+                entry.remote_present = true;
+                matched = true;
+            }
+            if (!matched) return false;
+            continue;
+        }
+
+        // CPAP and old v2 oximetry imports mirrored the SD layout.
         char path[AC_STORAGE_PATH_MAX] = {};
         if (strncmp(file.path, "./", 2) != 0 || !file.content_hash[0] ||
             !storage_valid_child_name(file.name) ||
@@ -1660,7 +1671,7 @@ bool SleepHqSyncEngine::build_inflight_bytes_locked(InflightPhase phase) {
     const char *done_day = pending_done_day_[0] ? pending_done_day_ : "-";
     char header[128] = {};
     const int header_length = snprintf(
-        header, sizeof(header), "v2\t%lu\t%lu\t%s\t%s\t%s\n",
+        header, sizeof(header), "%s\t%lu\t%lu\t%s\t%s\t%s\n", oximetry_source_ ? "v3" : "v2",
         static_cast<unsigned long>(status_.team_id),
         static_cast<unsigned long>(status_.import_id),
         inflight_phase_name(phase), rebuild_day, done_day);
@@ -1671,15 +1682,19 @@ bool SleepHqSyncEngine::build_inflight_bytes_locked(InflightPhase phase) {
 
     size_t total = static_cast<size_t>(header_length);
     char line[AC_STORAGE_PATH_MAX * 2 + AC_SLEEPHQ_CONTENT_HASH_MAX + 96] = {};
-    for (size_t i = 0; i < staged_count_; ++i) {
-        const StagedFile &entry = staged_[i];
+    auto format_entry = [&](const StagedFile &entry) {
         const char *hash = entry.content_hash[0] ? entry.content_hash : "-";
-        const int line_length = snprintf(
-            line, sizeof(line), "%llu\t%llu\t%s\t%lu\t%s\t%s\n",
+        return snprintf(
+            line, sizeof(line), "%llu\t%llu\t%s\t%lu\t%s\t%s%s%s\n",
             static_cast<unsigned long long>(entry.size),
             static_cast<unsigned long long>(entry.mtime), hash,
             static_cast<unsigned long>(entry.import_id), entry.path,
-            entry.state_path);
+            entry.state_path, oximetry_source_ ? "\t" : "",
+            oximetry_source_ ? entry.remote_name() : "");
+    };
+
+    for (size_t i = 0; i < staged_count_; ++i) {
+        const int line_length = format_entry(staged_[i]);
         if (line_length <= 0 ||
             static_cast<size_t>(line_length) >= sizeof(line) ||
             static_cast<size_t>(line_length) > SIZE_MAX - total) {
@@ -1696,14 +1711,7 @@ bool SleepHqSyncEngine::build_inflight_bytes_locked(InflightPhase phase) {
     memcpy(bytes->data() + offset, header, static_cast<size_t>(header_length));
     offset += static_cast<size_t>(header_length);
     for (size_t i = 0; i < staged_count_; ++i) {
-        const StagedFile &entry = staged_[i];
-        const char *hash = entry.content_hash[0] ? entry.content_hash : "-";
-        const int line_length = snprintf(
-            line, sizeof(line), "%llu\t%llu\t%s\t%lu\t%s\t%s\n",
-            static_cast<unsigned long long>(entry.size),
-            static_cast<unsigned long long>(entry.mtime), hash,
-            static_cast<unsigned long>(entry.import_id), entry.path,
-            entry.state_path);
+        const int line_length = format_entry(staged_[i]);
         if (line_length <= 0 ||
             static_cast<size_t>(line_length) >= sizeof(line)) {
             return false;
@@ -1850,6 +1858,7 @@ void SleepHqSyncEngine::reset_inflight_reader_locked() {
     inflight_read_offset_ = 0;
     inflight_line_length_ = 0;
     inflight_header_seen_ = false;
+    legacy_oximetry_journal_ = false;
     inflight_parse_failed_ = false;
     inflight_line_[0] = '\0';
 }
@@ -1867,7 +1876,7 @@ bool SleepHqSyncEngine::parse_inflight_line_locked(char *line) {
         char *done_day = strtok_r(nullptr, "\t", &save);
         if (!version || !team_text || !import_text || !phase_text ||
             !rebuild_day || !done_day || strtok_r(nullptr, "\t", &save) ||
-            strcmp(version, "v2") != 0) {
+            (strcmp(version, "v2") && (!oximetry_source_ || strcmp(version, "v3")))) {
             return false;
         }
 
@@ -1891,6 +1900,7 @@ bool SleepHqSyncEngine::parse_inflight_line_locked(char *line) {
         status_.team_id = team_id;
         status_.import_id = import_id;
         inflight_phase_ = phase;
+        legacy_oximetry_journal_ = oximetry_source_ && !strcmp(version, "v2");
         copy_cstr(pending_rebuild_day_, sizeof(pending_rebuild_day_),
                   strcmp(rebuild_day, "-") == 0 ? "" : rebuild_day);
         copy_cstr(pending_done_day_, sizeof(pending_done_day_),
@@ -1905,9 +1915,22 @@ bool SleepHqSyncEngine::parse_inflight_line_locked(char *line) {
     char *import_text = strtok_r(nullptr, "\t", &save);
     char *local_path = strtok_r(nullptr, "\t", &save);
     char *state_path = strtok_r(nullptr, "\t", &save);
+    const bool mapped = oximetry_source_ && !legacy_oximetry_journal_;
+    const char *name = mapped ? strtok_r(nullptr, "\t", &save) : nullptr;
     if (!size_text || !mtime_text || !hash || !import_text || !local_path ||
         !state_path || strtok_r(nullptr, "\t", &save)) {
         return false;
+    }
+
+    if (mapped) {
+        std::string_view source, suffix, id;
+        if (!storage_valid_child_name(name) ||
+            (strcmp(name, storage_basename_from_path(local_path)) &&
+             strlen(name) >= SleepHqOximetryPlan::UploadNameSize) ||
+            !oximetry_archive_path(local_path, source, suffix) || source != oximetry_source_ ||
+            oximetry_recording_file(source, suffix, id) == OximetryArchiveFile::Other) {
+            return false;
+        }
     }
 
     uint64_t size = 0;
@@ -1926,6 +1949,9 @@ bool SleepHqSyncEngine::parse_inflight_line_locked(char *line) {
     }
 
     StagedFile &entry = staged_[staged_count_++];
+    entry = {};
+    if (name && strcmp(name, storage_basename_from_path(local_path)))
+        copy_cstr(entry.upload_name, sizeof(entry.upload_name), name);
     entry.size = size;
     entry.mtime = mtime;
     entry.import_id = import_id;
@@ -1996,6 +2022,11 @@ ExportStep SleepHqSyncEngine::step_load_inflight_locked() {
             complete_inflight_load_locked();
             return phase_ == WorkPhase::WaitImport ? ExportStep::Waiting
                                                    : ExportStep::Working;
+        }
+
+        if (oximetry_source_) {
+            fail_locked("invalid_oximetry_journal");
+            return ExportStep::Idle;
         }
 
         Log::logf(CAT_EXPORT, LOG_WARN,
@@ -2069,7 +2100,8 @@ bool SleepHqSyncEngine::configure_staged_hash_locked(
     const StagedFile &entry, const StorageFileInfo &info) {
     char directory[AC_STORAGE_PATH_MAX] = {};
     char name[AC_STORAGE_NAME_MAX] = {};
-    if (!stream_port_ || !upload_location(entry.path, entry.upload_name, directory, name)) {
+    if (!stream_port_ ||
+        !upload_location(oximetry_source_ != nullptr, entry.path, entry.upload_name, directory, name)) {
         return false;
     }
 
@@ -2413,17 +2445,17 @@ bool SleepHqSyncEngine::reserve_staged_locked(size_t needed) {
     return true;
 }
 
-bool SleepHqSyncEngine::add_staged_locked(const SleepHqUploadResult &upload) {
+bool SleepHqSyncEngine::add_staged_locked(const char *hash) {
     if (!reserve_staged_locked(staged_count_ + 1)) return false;
 
     const SleepHqSyncFileState &file = current_file_.state();
     StagedFile &entry = staged_[staged_count_++];
+    entry = {};
     copy_cstr(entry.path, sizeof(entry.path), file.path);
     const bool renamed = strcmp(file.name, storage_basename_from_path(file.path)) != 0;
     copy_cstr(entry.upload_name, sizeof(entry.upload_name), renamed ? file.name : "");
     copy_cstr(entry.state_path, sizeof(entry.state_path), file.state_path);
-    copy_cstr(entry.content_hash, sizeof(entry.content_hash),
-              upload.content_hash);
+    copy_cstr(entry.content_hash, sizeof(entry.content_hash), hash);
     entry.size = file.size;
     entry.mtime = file.mtime;
     entry.import_id = status_.import_id;
@@ -2634,6 +2666,15 @@ ExportStep SleepHqSyncEngine::step_resolve_remote_file_locked() {
             }
         } else {
             phase_ = WorkPhase::NextFile;
+        }
+        return ExportStep::Working;
+    }
+
+    if (oximetry_source_) {
+        if (!add_staged_locked(file.content_hash) ||
+            !prepare_inflight_write_locked(InflightPhase::Uploading, WorkPhase::UploadFile)) {
+            fail_locked("inflight_prepare_failed");
+            return ExportStep::Idle;
         }
         return ExportStep::Working;
     }
@@ -3337,13 +3378,17 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
 
         case WorkPhase::UploadFile:
             current_file_.close(true);
-            if (!add_staged_locked(result.upload)) {
+            if (!oximetry_source_ && !add_staged_locked(result.upload.content_hash)) {
                 fail_locked("staged_alloc");
                 return ExportStep::Idle;
             }
             status_.bytes_uploaded += result.upload.bytes;
             status_.files_uploaded++;
             clear_current_file_locked();
+            if (oximetry_source_) {
+                phase_ = WorkPhase::NextFile;
+                return ExportStep::Working;
+            }
             if (!prepare_inflight_write_locked(InflightPhase::Uploading,
                                                WorkPhase::NextFile)) {
                 fail_locked("inflight_write_failed");

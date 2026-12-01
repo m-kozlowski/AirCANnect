@@ -189,6 +189,10 @@ private:
         uint32_t import_id = 0;
         bool remote_present = false;
         bool confirmed = false;
+
+        const char *remote_name() const {
+            return upload_name[0] ? upload_name : storage_basename_from_path(path);
+        }
     };
 
     struct RemoteMachineDateCache {
@@ -303,7 +307,7 @@ private:
     void continue_after_state_flush_locked();
     uint32_t next_storage_generation_locked();
     bool reserve_staged_locked(size_t needed);
-    bool add_staged_locked(const SleepHqUploadResult &upload);
+    bool add_staged_locked(const char *hash);
     void clear_staged_locked();
 
     // remote file cache
@@ -464,6 +468,7 @@ private:
     size_t inflight_read_offset_ = 0;
     size_t inflight_line_length_ = 0;
     bool inflight_header_seen_ = false;
+    bool legacy_oximetry_journal_ = false;
     bool inflight_parse_failed_ = false;
     char inflight_line_[AC_STORAGE_PATH_MAX * 2 + 160] = {};
 
