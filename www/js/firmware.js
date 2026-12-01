@@ -18,6 +18,7 @@
     let resmedDirectUploadBusy = false;
     let resmedUploadOperation = null;
     let resmedCanAvailable = true;
+    let resmedTransportChosen = false;
     let resmedKeyBusy = false;
     let resmedKeySaving = false;
 
@@ -642,6 +643,15 @@
 
     function renderResmedOta(data) {
       resmedCanAvailable = data.can_available !== false;
+      const transport = document.getElementById("resmedOtaTransport");
+      if (transport) {
+        transport.disabled = data.active || resmedDirectUploadBusy;
+        if (!resmedTransportChosen && !transport.disabled) {
+          transport.value = data.can_available === true && data.fgbl_service_reported === true
+            ? "service" : "rpc";
+        }
+      }
+
       const installAvailable = resmedOtaInstallAvailable();
       document.querySelectorAll(".resmed-repository-actions .primary")
         .forEach((button) => {
@@ -696,11 +706,6 @@
       const target = document.getElementById("resmedOtaTarget");
       if (target) {
         target.disabled = data.active || resmedDirectUploadBusy;
-      }
-
-      const transport = document.getElementById("resmedOtaTransport");
-      if (transport) {
-        transport.disabled = data.active || resmedDirectUploadBusy;
       }
 
       const progress = document.getElementById("resmedOtaUploadProgress");
@@ -1355,8 +1360,10 @@
     AirCANnect.actions.register("ota.source", (_event, element) =>
       otaSourceChanged(element.dataset.value));
     AirCANnect.actions.register("ota.install", () => otaInstall());
-    AirCANnect.actions.register("resmed.transport", () =>
-      loadResmedOta(false));
+    AirCANnect.actions.register("resmed.transport", () => {
+      resmedTransportChosen = true;
+      loadResmedOta(false);
+    });
     AirCANnect.actions.register("resmed.repository-choose", () =>
       resmedRepositoryChooseFiles());
     AirCANnect.actions.register("resmed.dump", () => resmedOtaDump());

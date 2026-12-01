@@ -195,6 +195,7 @@ void build_resmed_ota_json(JsonOut &json,
                   status.confirmation_required);
     json_add_bool(json, "recovery_available", status.recovery_available);
     json_add_bool(json, "can_available", status.can_available);
+    json_add_bool(json, "fgbl_service_reported", status.fgbl_service_reported);
     json_add_int(json, "ota_key_result_id", status.ota_key_result_id);
     json_add_string(json, "prepare_state",
                     resmed_firmware_prepare_state_name(prepare.state));

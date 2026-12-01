@@ -210,9 +210,11 @@ bool ResmedOtaManager::begin(RpcRequestPort &rpc,
     return true;
 }
 
-void ResmedOtaManager::poll() {
+void ResmedOtaManager::poll(bool fgbl_service_reported) {
     ScopedLock lock(*this, 0);
     if (!lock || !cold_ || !rpc_) return;
+
+    fgbl_service_reported_ = fgbl_service_reported;
 
     poll_preparer_result();
     poll_rpc_completion();
@@ -255,6 +257,7 @@ void ResmedOtaManager::set_can_available(bool available) {
     ScopedLock lock(*this, 1000);
     if (!lock) return;
 
+    if (can_available_ != available) fgbl_service_reported_ = false;
     can_available_ = available;
     if (available || !cold_) return;
 
@@ -856,6 +859,7 @@ ResmedOtaStatus ResmedOtaManager::status() const {
 
     ResmedOtaStatus status = cold_ ? cold_->status : ResmedOtaStatus{};
     status.can_available = can_available_;
+    status.fgbl_service_reported = fgbl_service_reported_;
     return status;
 }
 

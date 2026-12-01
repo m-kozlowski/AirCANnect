@@ -1009,7 +1009,13 @@ static bool configure_as11_transport(const AppConfigData &config) {
         config.as11_ble_client_id.c_str(),
         config.as11_ble_master_key.c_str());
 
+    const As11Transport previous_transport = rpc_link_selector.selected();
     const bool selected = rpc_link_selector.select(config.as11_transport);
+    if (rpc_link_selector.selected() != previous_transport) {
+        // The new peer may be the same model with different applied patches.
+        as11_settings_manager.set_device_model(ResmedDeviceModel::Unknown);
+    }
+
     time_sync_service.note_as11_connection_reset();
     if (use_ble) {
         resmed_ota_manager.set_can_available(false);
@@ -1973,7 +1979,9 @@ void loop() {
     poll_as11_ble_recovery(now_ms);
     drain_can_rx();
 
-    resmed_ota_manager.poll();
+    const bool fgbl_service_reported =
+        as11_rpc_available && as11_settings_manager.state().fgbl_service_reported();
+    resmed_ota_manager.poll(fgbl_service_reported);
     drain_can_rx();
 
     // Oximetry samples must reach the recorder before a closing ZLE event.
@@ -2079,7 +2087,7 @@ void loop() {
 
     drain_can_rx();
 
-    resmed_ota_manager.poll();
+    resmed_ota_manager.poll(fgbl_service_reported);
     drain_can_rx();
 
     // Storage and exports

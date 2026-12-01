@@ -68,6 +68,7 @@ struct ResmedOtaStatus {
     bool confirmation_required = false;
     bool recovery_available = false;
     bool can_available = false;
+    bool fgbl_service_reported = false;
     uint32_t ota_key_result_id = 0;
     size_t total_size = 0;
     size_t uploaded_bytes = 0;
@@ -98,7 +99,7 @@ public:
                StoragePathPort &path_port,
                StorageUploadPort &upload_port,
                const String &ota_key);
-    void poll();
+    void poll(bool fgbl_service_reported);
 
     void set_can_available(bool available);
 
@@ -270,6 +271,7 @@ private:
     mutable SemaphoreHandle_t mutex_ = nullptr;
     ColdState *cold_ = nullptr;
     bool can_available_ = true;
+    bool fgbl_service_reported_ = false;
 
     // RPC protocol
     WaitingFor waiting_for_ = WaitingFor::None;

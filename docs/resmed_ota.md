@@ -14,11 +14,12 @@ flash targets require particular care.
 
 | Method | AS11 connection | Requirement | Notes |
 | --- | --- | --- | --- |
-| Native RPC | CAN or BLE | Running stock or Airbreak application | Default and most compatible method. The image is uploaded and verified by the running firmware before apply. |
+| Native RPC | CAN or BLE | Running stock or Airbreak application | The image is uploaded and verified by the running firmware before apply. |
 | Patched Bootloader | CAN only | A bootloader with the Airbreak service extension | Faster direct flash access. It cannot operate through the AS11 BLE connection. |
 
-Use **Native RPC** unless the device already has a compatible patched
-bootloader and there is a reason to use service mode.
+Update preselects **Patched Bootloader** on CAN when the connected AirSense
+lists `fgbl-service` in `AirbreakInfo.patches.ok`. Otherwise the default is
+**Native RPC**. You can change the selection; this does not start an install.
 
 AirMini supports Native RPC over CAN only. Patched Bootloader and
 **Dump firmware** are not available for AirMini.
