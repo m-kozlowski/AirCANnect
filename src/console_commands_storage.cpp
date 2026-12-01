@@ -395,6 +395,10 @@ void StorageConsoleCommands::execute_storage(
                        static_cast<unsigned>(io.requested), io.path);
         }
 
+#if AC_STORAGE_SDMMC_ENABLED
+        out.printf("[STORAGE][SDMMC] last_irq_core=%d\n", Storage::last_sdmmc_irq_core());
+#endif
+
         const auto &spi = diagnostic.spi;
         out.printf("[STORAGE][SPI] first=%s\n", spi.valid ? "captured" : "none");
         if (spi.valid) {
