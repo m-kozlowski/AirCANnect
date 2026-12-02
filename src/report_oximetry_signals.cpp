@@ -99,7 +99,8 @@ bool report_oximetry_overview_tile(const ReportOximetryRecording &r, ReportSigna
 
     track.block_slot_count = track.present_block_count = slots;
     for (int i = 0; i < slots; ++i) track.present_blocks[i/8] |= 1u << (i%8);
-    return ReportSignalTile::describe(track, ReportSignalStoreLevel::TenSeconds, 0, tile);
+    return ReportSignalTile::describe(track, ReportSignalStoreLevel::TenSeconds, 0, tile,
+                                      ReportSignalTile::FlatOverviewVersion);
 }
 
 struct ReportOximetrySignalBuilder::Work {

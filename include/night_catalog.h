@@ -221,7 +221,7 @@ public:
 
     const NightCatalogRecord *record(size_t index) const;
     const NightCatalogRecord *contiguous_records(size_t index, size_t &count) const;
-    const NightCatalogRecord *find(SleepDayId sleep_day) const;
+    const NightCatalogRecord *find(SleepDayId sleep_day, size_t *index = nullptr) const;
     const NightCatalogTimeRange *sessions(const NightCatalogRecord &record,
                                           size_t &count) const;
     const NightCatalogTimeRange *mask_windows(
@@ -255,7 +255,7 @@ private:
 
     void summarize();
     bool append_block(std::shared_ptr<const NightCatalog> block);
-    const NightCatalog *record_owner(SleepDayId day) const;
+    const NightCatalog *record_owner(SleepDayId day, size_t *first = nullptr) const;
     template <typename File>
     const NightCatalog *file_owner(const File &file) const;
 

@@ -66,7 +66,6 @@ void ReportSignalStoreService::begin(
     read_port_ = &read_port;
     range_write_port_ = &range_write_port;
     write_port_ = &write_port;
-    tile_writer_.begin(read_port, range_write_port);
 }
 
 void ReportSignalStoreService::begin(StorageAtomicWritePort &write_port) {
@@ -84,8 +83,7 @@ OperationAdmission ReportSignalStoreService::start_block(
     bool existing_file,
     uint32_t operation_generation,
     StorageAtomicWriteLane lane,
-    bool finalize_header,
-    const ReportSignalTileBuildProgress &tiles) {
+    bool finalize_header) {
     if (phase_ != Phase::Idle) return OperationAdmission::Busy;
 
     if (existing_block && (!read_port_ || !existing_file)) {
@@ -97,7 +95,7 @@ OperationAdmission ReportSignalStoreService::start_block(
     const std::shared_ptr<LargeByteBuffer> raw_blocks[] = {raw};
     const OperationAdmission admission = start_blocks(
         track, slot, raw_blocks, 1, existing_file, operation_generation,
-        lane, finalize_header, tiles);
+        lane, finalize_header);
     if (admission != OperationAdmission::Accepted) return admission;
 
     raw_ = reinterpret_cast<int16_t *>(raw->data());
@@ -113,8 +111,7 @@ OperationAdmission ReportSignalStoreService::start_blocks(
     bool existing_file,
     uint32_t operation_generation,
     StorageAtomicWriteLane lane,
-    bool finalize_header,
-    const ReportSignalTileBuildProgress &tiles) {
+    bool finalize_header) {
     if (phase_ != Phase::Idle) return OperationAdmission::Busy;
 
     if (!range_write_port_ || !raw_blocks || block_count == 0 ||
@@ -164,8 +161,6 @@ OperationAdmission ReportSignalStoreService::start_blocks(
     block_count_ = block_count;
     existing_file_ = existing_file;
     write_header_ = !existing_file || finalize_header;
-    tiles_ = tiles;
-    tiles_only_ = false;
     range_ = range;
     level_ = ReportSignalStoreLevel::Raw;
     operation_generation_ = operation_generation;
@@ -175,30 +170,6 @@ OperationAdmission ReportSignalStoreService::start_blocks(
     status_.sleep_day = track.sleep_day;
     status_.signal_count = 1;
     phase_ = write_header_ ? Phase::EncodeHeader : Phase::EncodeBlock;
-    return OperationAdmission::Accepted;
-}
-
-OperationAdmission ReportSignalStoreService::finish_tiles(
-    const ReportSignalStoreTrack &track,
-    const ReportSignalTileBuildProgress &tiles,
-    uint32_t operation_generation,
-    StorageAtomicWriteLane lane) {
-    if (phase_ != Phase::Idle) return OperationAdmission::Busy;
-
-    track_ = track;
-    tiles_ = tiles;
-    tiles_.closed_before_slot = track.block_slot_count;
-    tiles_only_ = true;
-    slot_ = 0;
-    block_count_ = track.block_slot_count;
-    level_ = ReportSignalStoreLevel::Raw;
-    operation_generation_ = operation_generation;
-    lane_ = lane;
-    status_ = {};
-    status_.state = ReportSignalStoreState::WritingBlock;
-    status_.sleep_day = track.sleep_day;
-    status_.signal_count = 1;
-    prepare_tiles();
     return OperationAdmission::Accepted;
 }
 
@@ -506,25 +477,11 @@ bool ReportSignalStoreService::finish_range() {
     if (phase_ == Phase::WaitHeader) {
         phase_ = Phase::EncodeBlock;
     } else {
-        StorageRangeWriteCommand memory;
-        memory.bytes = block_bytes_;
-        memory.buffers = block_buffers_;
-        const size_t prefix = range_.offset == 0
-            ? ReportSignalStoreFileCodec::HeaderBytes : 0;
-
-        prepare_tiles(std::move(memory), prefix);
+        advance_level();
     }
     block_bytes_.reset();
     block_buffers_.reset();
     return true;
-}
-
-void ReportSignalStoreService::prepare_tiles(
-    StorageRangeWriteCommand memory, size_t prefix) {
-    tile_writer_.start(track_, level_, slot_, block_count_,
-        std::move(memory), prefix, operation_generation_, lane_,
-        tiles_.next_slot[static_cast<size_t>(level_)], tiles_.closed_before_slot);
-    phase_ = Phase::PrepareTiles;
 }
 
 bool ReportSignalStoreService::finish_writes() {
@@ -741,8 +698,7 @@ void ReportSignalStoreService::advance_level() {
         return;
     }
 
-    if (tiles_only_) prepare_tiles();
-    else phase_ = write_header_ ? Phase::EncodeHeader : Phase::EncodeBlock;
+    phase_ = write_header_ ? Phase::EncodeHeader : Phase::EncodeBlock;
 }
 
 StorageWritePayload ReportSignalStoreService::current_payload() const {
@@ -904,8 +860,7 @@ bool ReportSignalStoreService::finish_current() {
 OperationTicket ReportSignalStoreService::storage_wait() const {
     if (read_ticket_.valid()) return read_ticket_;
     if (range_ticket_.valid()) return range_ticket_;
-    if (write_ticket_.valid()) return write_ticket_;
-    return tile_writer_.storage_wait();
+    return write_ticket_;
 }
 
 bool ReportSignalStoreService::poll() {
@@ -925,16 +880,6 @@ bool ReportSignalStoreService::poll() {
         case Phase::WaitHeader:
         case Phase::WaitBlock:
             return finish_range();
-        case Phase::PrepareTiles: {
-            const bool worked = tile_writer_.poll();
-            if (!tile_writer_.active()) {
-                tiles_.succeeded = tiles_.succeeded && tile_writer_.succeeded();
-                tiles_.next_slot[static_cast<size_t>(level_)] = tile_writer_.next_slot();
-                advance_level();
-                return true;
-            }
-            return worked;
-        }
         case Phase::SubmitFinish:
         case Phase::WaitFinish:
             return finish_writes();
@@ -990,8 +935,6 @@ void ReportSignalStoreService::cancel() {
 }
 
 void ReportSignalStoreService::release_io() {
-    tile_writer_.reset();
-
     if (preservation_) {
         LargeObject::destroy(preservation_);
         preservation_ = nullptr;
@@ -1042,8 +985,6 @@ void ReportSignalStoreService::clear_operation() {
     block_count_ = 0;
     existing_file_ = false;
     write_header_ = true;
-    tiles_ = {};
-    tiles_only_ = false;
     read_offset_ = 0;
     read_low_byte_ = 0;
     bundle_.reset();

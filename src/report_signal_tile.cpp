@@ -73,7 +73,7 @@ size_t ReportSignalTile::blocks(uint32_t interval_ms, bool envelope) {
 
 bool ReportSignalTile::describe(const ReportSignalStoreTrack &track,
                                 ReportSignalStoreLevel level, size_t slot,
-                                ReportSignalTile &tile) {
+                                ReportSignalTile &tile, uint16_t version) {
     tile = {};
     if (slot >= track.block_slot_count || !track.sample_interval_ms) return false;
 
@@ -107,8 +107,11 @@ bool ReportSignalTile::describe(const ReportSignalStoreTrack &track,
             tile.header[28 + i / 8] |= 1u << (i % 8);
         }
     }
-    memcpy(tile.header, "ACTILE02", 8);
-    LittleEndian::put_le64(tile.header + 8, tile.start_ms);
+    const bool legacy = version == DirectoryPerPlaneVersion || version == FlatOverviewVersion;
+    memcpy(tile.header, legacy ? "ACTILE02" : "ACTILE03", 8);
+    // The path selects the track and page. An append can change its samples
+    // without changing the generation, time bounds or present-block bitmap.
+    LittleEndian::put_le64(tile.header + 8, legacy ? tile.start_ms : track.source_revision.value());
     LittleEndian::put_le64(tile.header + 16, std::min(tile.end_ms,
         track.last_valid_sample_ms + track.sample_interval_ms));
     LittleEndian::put_le32(tile.header + 24, static_cast<uint32_t>(tile.range.length));

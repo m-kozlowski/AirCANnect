@@ -20,6 +20,7 @@
 #include "report_build_checkpoint.h"
 #include "report_night_histogram.h"
 #include "report_planner.h"
+#include "report_signal_tile.h"
 
 #ifdef ARDUINO
 #include "debug_log.h"
@@ -73,7 +74,6 @@ uint8_t lod_mask(uint32_t interval_ms) {
 
 struct TrackWork {
     ReportSignalStoreTrack track;
-    ReportSignalTileBuildProgress tiles;
     ReportBuildTrackState closed;
     ReportBuildTrackState previous_full;
     ReportMetricAccumulator *tail_metrics = nullptr;
@@ -177,7 +177,6 @@ struct ReportSignalStoreBuilder::Runtime {
     int64_t closed_before_ms = 0;
     uint8_t checkpoint_slot = 1;
     ReportBuildCheckpointInput previous_checkpoint;
-    bool previous_compression_complete = true;
     bool active = false;
     std::shared_ptr<ReportSignalStoreBundle> completed;
     EdfSignalScale scales[static_cast<size_t>(ReportSignalId::Count)];
@@ -227,7 +226,6 @@ struct ReportSignalStoreBuilder::Runtime {
         closed_before_ms = 0;
         checkpoint_slot = 1;
         previous_checkpoint = {};
-        previous_compression_complete = true;
 
         request = {};
         plan = nullptr;
@@ -581,10 +579,6 @@ bool ReportSignalStoreBuilder::begin_build(
     const auto &previous_night = previous.view;
     const auto &checkpoint = checkpoint_input.view;
     const auto &checkpoint_bytes = checkpoint_input.bytes;
-
-    runtime_->previous_compression_complete = !previous.metadata ||
-        previous_night.night.compression_version ==
-            ReportSignalTile::CompressionVersion;
 
     runtime_->checkpoint_slot = previous_night.night.checkpoint_slot == 1
         ? 2 : 1;
@@ -1044,7 +1038,7 @@ bool ReportSignalStoreBuilder::accept_series_span(
 
 bool ReportSignalStoreBuilder::flush_blocks(bool include_partial,
                                              bool *progressed,
-                                             bool finish_tiles) {
+                                             bool final_flush) {
     if (!runtime_ || failure_reason_) return false;
     if (!store_) {
         failure_reason_ = "report_signal_store_writer_unavailable";
@@ -1064,12 +1058,11 @@ bool ReportSignalStoreBuilder::flush_blocks(bool include_partial,
         }
 
         TrackWork &work = runtime_->tracks[runtime_->writing_track];
-        work.tiles = store_->tile_progress();
         store_->reset();
 
         for (size_t i = 0; i < runtime_->writing_count; ++i) {
             const size_t slot = runtime_->writing_slot + i;
-            if (!finish_tiles && !runtime_->flushing_partial && !work.spare_raw) {
+            if (!final_flush && !runtime_->flushing_partial && !work.spare_raw) {
                 work.spare_raw = std::move(work.raw_blocks[slot]);
             } else {
                 runtime_->buffered_raw_bytes -= work.raw_blocks[slot]->size();
@@ -1132,23 +1125,16 @@ bool ReportSignalStoreBuilder::flush_blocks(bool include_partial,
             }
 
             OperationAdmission admitted = OperationAdmission::Rejected;
-            if (work.tiles.next_slot[0] == SIZE_MAX) {
-                for (auto &next : work.tiles.next_slot) next = slot;
-            }
-            work.tiles.closed_before_slot = finish_tiles
-                ? work.track.block_slot_count
-                : static_cast<size_t>(work.newest_slot);
-
             if (existing_block) {
                 admitted = store_->start_block(
                     work.track, slot, work.raw_blocks[slot], true,
                     work.file_exists, runtime_->request.ticket.generation,
-                    lane, include_partial, work.tiles);
+                    lane, include_partial);
             } else {
                 admitted = store_->start_blocks(
                     work.track, slot, work.raw_blocks + slot, block_count,
                     work.file_exists, runtime_->request.ticket.generation,
-                    lane, include_partial, work.tiles);
+                    lane, include_partial);
             }
 
             if (admitted == OperationAdmission::Busy) return false;
@@ -1161,37 +1147,6 @@ bool ReportSignalStoreBuilder::flush_blocks(bool include_partial,
             runtime_->writing_track = i;
             runtime_->writing_slot = slot;
             runtime_->writing_count = block_count;
-            return false;
-        }
-    }
-
-    if (finish_tiles) {
-        for (size_t i = 0; i < runtime_->track_count; ++i) {
-            auto &work = runtime_->tracks[i];
-            const auto &track = work.track;
-            const bool pending = work.tiles.next_slot[0] < track.block_slot_count ||
-                ((track.lod_mask & REPORT_SIGNAL_STORE_LOD_1S) &&
-                 work.tiles.next_slot[1] < track.block_slot_count) ||
-                ((track.lod_mask & REPORT_SIGNAL_STORE_LOD_10S) &&
-                 work.tiles.next_slot[2] < track.block_slot_count);
-            if (!pending) continue;
-
-            const auto lane =
-                runtime_->request.priority == ReportRequestPriority::Foreground
-                ? StorageAtomicWriteLane::Foreground
-                : StorageAtomicWriteLane::Maintenance;
-
-            const auto admitted = store_->finish_tiles(
-                track, work.tiles, runtime_->request.ticket.generation, lane);
-            if (admitted == OperationAdmission::Busy) return false;
-            if (admitted != OperationAdmission::Accepted) {
-                failure_reason_ = "report_signal_store_tile_write_rejected";
-                return false;
-            }
-
-            runtime_->writing_track = i;
-            runtime_->writing_count = 0;
-            if (progressed) *progressed = true;
             return false;
         }
     }
@@ -1470,14 +1425,7 @@ bool ReportSignalStoreBuilder::finish_build(bool *progressed) {
     night.closed_therapy_duration_ms = duration_ms;
     night.generation = bundle->generation;
 
-    bool compression_complete = runtime_->previous_compression_complete;
-    for (size_t i = 0; i < runtime_->track_count; ++i) {
-        compression_complete = compression_complete &&
-            runtime_->tracks[i].tiles.succeeded;
-    }
-
-    night.compression_version = compression_complete
-        ? ReportSignalTile::CompressionVersion : 0;
+    night.compression_version = runtime_->track_count ? 0 : ReportSignalTile::CompressionVersion;
 
     night.flags = runtime_->plan->night().metrics.valid_mask != 0
         ? static_cast<uint32_t>(

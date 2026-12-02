@@ -404,10 +404,11 @@ bool format_night_etag(const ReportNightQuery &query,
     const int written = snprintf(
         out,
         out_size,
-        "\"night-%s-%016llx-%08lx\"",
+        "\"night-%s-%016llx-%08lx-%u\"",
         day,
         static_cast<unsigned long long>(query.source_revision.value()),
-        static_cast<unsigned long>(query.generation));
+        static_cast<unsigned long>(query.generation),
+        static_cast<unsigned>(query.view.night.compression_version));
     return written > 0 && static_cast<size_t>(written) < out_size;
 }
 
@@ -1572,7 +1573,7 @@ void ReportHttpController::send_plot(AsyncWebServerRequest *request) {
             query.track, query.first_block_start_ms);
         if (accepts_deflate(request) &&
             ReportSignalTile::describe(
-                query.track, level, first_slot, tile) &&
+                query.track, level, first_slot, tile, query.compression_version) &&
             tile.start_ms == static_cast<int64_t>(from) &&
             tile.end_ms == static_cast<int64_t>(to) &&
             tile.range.offset == query.range.offset &&

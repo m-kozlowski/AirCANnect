@@ -2566,6 +2566,15 @@ struct ReportTask::Runtime {
         if (succeeded) {
             clear_failure(completed_day);
             clear_failure(completed_day, ReportRequestIntent::LoadMetadata);
+
+            // A foreground build may publish behind the idle pass's cursor.
+            const auto *saved = store_catalog ? store_catalog->find(completed_day) : nullptr;
+            size_t index;
+            if (idle_cursor && saved && !ReportSignalTile::cache_complete(saved->compression_version) &&
+                catalog && catalog->find(completed_day, &index) && index < idle_cursor) {
+                cancel_signal_tile_backfill();
+                idle_cursor = index;
+            }
         } else if (completion.outcome.disposition !=
                    OperationDisposition::Cancelled) {
             remember_failure(completion, now_ms);
