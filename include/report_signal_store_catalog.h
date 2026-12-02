@@ -31,17 +31,14 @@ class ReportSignalStoreCatalogBuilder;
 class ReportSignalStoreCatalog {
 public:
     ReportSignalStoreCatalog() = default;
-    ~ReportSignalStoreCatalog();
 
     ReportSignalStoreCatalog(const ReportSignalStoreCatalog &) = delete;
     ReportSignalStoreCatalog &operator=(
         const ReportSignalStoreCatalog &) = delete;
 
     size_t size() const { return record_count_; }
-    size_t storage_bytes() const { return storage_bytes_; }
-    const ReportSignalStoreCatalogRecord *record(size_t index) const {
-        return index < record_count_ ? records_ + index : nullptr;
-    }
+    size_t storage_bytes() const;
+    const ReportSignalStoreCatalogRecord *record(size_t index) const;
 
     const ReportSignalStoreCatalogRecord *find(
         SleepDayId sleep_day) const;
@@ -50,13 +47,19 @@ public:
     size_t metadata_bytes() const;
 
 private:
-    bool allocate(size_t record_count);
+    using Records = std::vector<ReportSignalStoreCatalogRecord, LargeAllocator<ReportSignalStoreCatalogRecord>>;
+    struct Block {
+        int32_t key;
+        size_t first;
+        std::shared_ptr<const Records> rows;
+    };
+    void assign(const ReportSignalStoreCatalogRecord *records, size_t count);
+    size_t block_for(SleepDayId day) const;
     void remember(const ReportSignalStoreMetadata &metadata);
     void copy_cache(const ReportSignalStoreCatalog &source);
 
-    ReportSignalStoreCatalogRecord *records_ = nullptr;
+    std::vector<Block, LargeAllocator<Block>> blocks_;
     size_t record_count_ = 0;
-    size_t storage_bytes_ = 0;
     static constexpr size_t CacheEntries = 4;
     static constexpr size_t CacheBytes = 64 * 1024;
     std::shared_ptr<const ReportSignalStoreMetadata> cache_[CacheEntries];

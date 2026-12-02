@@ -4,11 +4,10 @@
 #include <new>
 #include <utility>
 
-#include "checked_size.h"
 #include "large_allocator.h"
-#include "memory_manager.h"
 
 namespace aircannect {
+
 ReportSignalStoreCatalogRecord ReportSignalStoreCatalogBuilder::project(
     const ReportSignalStoreMetadata &input) {
     ReportSignalStoreCatalogRecord record;
@@ -42,53 +41,42 @@ ReportSignalStoreCatalogRecord ReportSignalStoreCatalogBuilder::project(
     return record;
 }
 
-ReportSignalStoreCatalog::~ReportSignalStoreCatalog() {
-    for (size_t i = 0; i < record_count_; ++i) {
-        records_[i].~ReportSignalStoreCatalogRecord();
+void ReportSignalStoreCatalog::assign(const ReportSignalStoreCatalogRecord *rows, size_t count) {
+    for (size_t first = 0; first < count;) {
+        const auto key = rows[first].sleep_day.epoch_days() >> 5;
+        size_t end = first + 1;
+        while (end < count && (rows[end].sleep_day.epoch_days() >> 5) == key) ++end;
+        blocks_.push_back({key, first, std::allocate_shared<Records>(
+            LargeAllocator<Records>(), rows + first, rows + end)});
+        first = end;
     }
-    Memory::free(records_);
+    record_count_ = count;
 }
 
-bool ReportSignalStoreCatalog::allocate(size_t record_count) {
-    size_t bytes = 0;
-    if (!CheckedSize::multiply(record_count,
-                               sizeof(ReportSignalStoreCatalogRecord),
-                               bytes)) {
-        return false;
-    }
-
-    if (bytes > 0) {
-        records_ = static_cast<ReportSignalStoreCatalogRecord *>(
-            Memory::alloc_large(bytes, false));
-        if (!records_) return false;
-
-        for (size_t i = 0; i < record_count; ++i) {
-            new (records_ + i) ReportSignalStoreCatalogRecord();
-        }
-    }
-
-    record_count_ = record_count;
-    storage_bytes_ = bytes;
-    return true;
+size_t ReportSignalStoreCatalog::storage_bytes() const {
+    return blocks_.capacity() * sizeof(Block) + record_count_ * sizeof(ReportSignalStoreCatalogRecord);
 }
 
-const ReportSignalStoreCatalogRecord *ReportSignalStoreCatalog::find(
-    SleepDayId sleep_day) const {
-    if (!sleep_day.valid()) return nullptr;
+size_t ReportSignalStoreCatalog::block_for(SleepDayId day) const {
+    return std::lower_bound(blocks_.begin(), blocks_.end(), day.epoch_days() >> 5,
+        [](const Block &b, int32_t key) { return b.key > key; }) - blocks_.begin();
+}
 
-    size_t left = 0;
-    size_t right = record_count_;
-    while (left < right) {
-        const size_t middle = left + (right - left) / 2;
-        const SleepDayId candidate = records_[middle].sleep_day;
-        if (candidate == sleep_day) return records_ + middle;
-        if (candidate < sleep_day) {
-            right = middle;
-        } else {
-            left = middle + 1;
-        }
-    }
-    return nullptr;
+const ReportSignalStoreCatalogRecord *ReportSignalStoreCatalog::record(size_t index) const {
+    if (index >= size()) return nullptr;
+    auto b = std::upper_bound(blocks_.begin(), blocks_.end(), index,
+        [](size_t i, const Block &block) { return i < block.first; });
+    --b;
+    return &(*b->rows)[index - b->first];
+}
+
+const ReportSignalStoreCatalogRecord *ReportSignalStoreCatalog::find(SleepDayId day) const {
+    const auto i = block_for(day);
+    if (i == blocks_.size() || blocks_[i].key != (day.epoch_days() >> 5)) return nullptr;
+    const auto &rows = *blocks_[i].rows;
+    const auto it = std::lower_bound(rows.begin(), rows.end(), day,
+        [](const auto &row, SleepDayId key) { return key < row.sleep_day; });
+    return it != rows.end() && it->sleep_day == day ? &*it : nullptr;
 }
 
 bool ReportSignalStoreCatalog::ready(
@@ -155,28 +143,17 @@ ReportSignalStoreCatalogBuilder::build(
 
     auto catalog = std::allocate_shared<ReportSignalStoreCatalog>(
         LargeAllocator<ReportSignalStoreCatalog>());
-    if (!catalog || !catalog->allocate(input_count)) return {};
-
+    ReportSignalStoreCatalog::Records rows;
+    rows.reserve(input_count);
     for (size_t i = 0; i < input_count; ++i) {
         if (!inputs[i].metadata) return {};
-        catalog->records_[i] = project(inputs[i]);
+        rows.push_back(project(inputs[i]));
         catalog->remember(inputs[i]);
     }
-
-    if (input_count > 1) {
-        std::sort(catalog->records_, catalog->records_ + input_count,
-                  [](const ReportSignalStoreCatalogRecord &left,
-                     const ReportSignalStoreCatalogRecord &right) {
-                      return right.sleep_day < left.sleep_day;
-                  });
-    }
-
-    for (size_t i = 1; i < input_count; ++i) {
-        if (catalog->records_[i - 1].sleep_day ==
-            catalog->records_[i].sleep_day) {
-            return {};
-        }
-    }
+    std::sort(rows.begin(), rows.end(), [](const auto &a, const auto &b) { return b.sleep_day < a.sleep_day; });
+    for (size_t i = 1; i < rows.size(); ++i)
+        if (rows[i-1].sleep_day == rows[i].sleep_day) return {};
+    catalog->assign(rows.data(), rows.size());
     return catalog;
 } catch (const std::bad_alloc &) {
     return {};
@@ -188,8 +165,7 @@ ReportSignalStoreCatalogBuilder::build_records(
     const ReportSignalStoreCatalog *known) try {
     auto catalog = std::allocate_shared<ReportSignalStoreCatalog>(
         LargeAllocator<ReportSignalStoreCatalog>());
-    if (!catalog || !catalog->allocate(count)) return {};
-    if (count) std::copy_n(records, count, catalog->records_);
+    catalog->assign(records, count);
     if (known) catalog->copy_cache(*known);
     return catalog;
 } catch (const std::bad_alloc &) {
@@ -203,38 +179,36 @@ ReportSignalStoreCatalogBuilder::upsert(
     if (!input.metadata) return {};
     const auto input_record = project(input);
 
-    const ReportSignalStoreCatalogRecord *replaced =
-        source.find(input_record.sleep_day);
-    const size_t count = source.record_count_ + (replaced ? 0 : 1);
-    auto catalog = std::allocate_shared<ReportSignalStoreCatalog>(
-        LargeAllocator<ReportSignalStoreCatalog>());
-    if (!catalog || !catalog->allocate(count)) return {};
+    using Records = ReportSignalStoreCatalog::Records;
+    auto catalog = std::allocate_shared<ReportSignalStoreCatalog>(LargeAllocator<ReportSignalStoreCatalog>());
+    catalog->blocks_ = source.blocks_;
+    catalog->record_count_ = source.record_count_;
 
-    size_t source_index = 0;
-    size_t output = 0;
-    bool inserted = false;
-    while (output < count) {
-        while (source_index < source.record_count_ && replaced &&
-               source.records_ + source_index == replaced) {
-            ++source_index;
-        }
-
-        const bool use_input = !inserted &&
-            (source_index >= source.record_count_ ||
-             source.records_[source_index].sleep_day <
-                 input_record.sleep_day);
-        if (use_input) {
-            catalog->records_[output] = std::move(input_record);
-            inserted = true;
-        } else {
-            if (source_index >= source.record_count_) return {};
-            catalog->records_[output] = source.records_[source_index++];
-        }
-        ++output;
+    const size_t i = source.block_for(input_record.sleep_day);
+    const int32_t key = input_record.sleep_day.epoch_days() >> 5;
+    auto rows = std::allocate_shared<Records>(LargeAllocator<Records>());
+    if (i < source.blocks_.size() && source.blocks_[i].key == key) {
+        const auto &prior = *source.blocks_[i].rows;
+        rows->reserve(prior.size() + (source.find(input_record.sleep_day) ? 0 : 1));
+        rows->assign(prior.begin(), prior.end());
+        catalog->blocks_[i].rows = rows;
+    } else {
+        const size_t first = i < source.blocks_.size() ? source.blocks_[i].first : source.size();
+        catalog->blocks_.insert(catalog->blocks_.begin() + i, {key, first, rows});
     }
+
+    auto pos = std::lower_bound(rows->begin(), rows->end(), input_record.sleep_day,
+        [](const auto &row, SleepDayId day) { return day < row.sleep_day; });
+    if (pos != rows->end() && pos->sleep_day == input_record.sleep_day) *pos = input_record;
+    else {
+        rows->insert(pos, input_record);
+        ++catalog->record_count_;
+        for (size_t j = i + 1; j < catalog->blocks_.size(); ++j) ++catalog->blocks_[j].first;
+    }
+
     catalog->copy_cache(source);
     catalog->remember(input);
-    return inserted ? catalog : nullptr;
+    return catalog;
 } catch (const std::bad_alloc &) {
     return {};
 }
@@ -246,28 +220,16 @@ ReportSignalStoreCatalogBuilder::reconcile(
     if (!source) return {};
 
     // Stale metadata retains generation history, but ready() checks revision.
-    size_t count = 0;
-    for (size_t i = 0; i < source->record_count_; ++i) {
-        const ReportSignalStoreCatalogRecord &record = source->records_[i];
-        const NightCatalogRecord *night = night_catalog.find(record.sleep_day);
-        if (night) ++count;
+    ReportSignalStoreCatalog::Records retained;
+    bool removed = false;
+    for (size_t i = 0; i < source->size(); ++i) {
+        const auto &row = *source->record(i);
+        if (!night_catalog.find(row.sleep_day)) {
+            if (!removed) for (size_t j = 0; j < i; ++j) retained.push_back(*source->record(j));
+            removed = true;
+        } else if (removed) retained.push_back(row);
     }
-    if (count == source->record_count_) return source;
-
-    auto catalog = std::allocate_shared<ReportSignalStoreCatalog>(
-        LargeAllocator<ReportSignalStoreCatalog>());
-    if (!catalog || !catalog->allocate(count)) return {};
-
-    size_t output = 0;
-    for (size_t i = 0; i < source->record_count_; ++i) {
-        const ReportSignalStoreCatalogRecord &record = source->records_[i];
-        const NightCatalogRecord *night = night_catalog.find(record.sleep_day);
-        if (!night) continue;
-
-        catalog->records_[output++] = record;
-    }
-    catalog->copy_cache(*source);
-    return output == count ? catalog : nullptr;
+    return removed ? build_records(retained.data(), retained.size(), source.get()) : source;
 } catch (const std::bad_alloc &) {
     return {};
 }
