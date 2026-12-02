@@ -3041,6 +3041,7 @@ struct ReportTask::Runtime {
             period_service.clear_cache();
             catalog_refresh.cancel();
             catalog_store.forget_media();
+            saved_summary_checked = false;
             capture_sources.forget_media();
             summary_acquisition.cancel();
             if (summary_archive.status().active) ++summary_archive_drops;
@@ -3279,6 +3280,7 @@ struct ReportTask::Runtime {
     size_t pending_summary_count = 0;
     std::atomic<uint32_t> summary_archive_drops{0};
     bool summary_media_available = false;
+    bool saved_summary_checked = false;
 
     bool store_catalog_load_pending = false;
     uint32_t store_catalog_load_generation = 0;
@@ -3986,6 +3988,7 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
         }
     }
     if (runtime.summary_media_available && !summary_media_available) {
+        runtime.saved_summary_checked = false;
         runtime.oximetry_clock_catalog_ready = false;
         runtime.oximetry_archive.reset();
         runtime.originals_dirty.store(true);
@@ -4467,8 +4470,7 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
 
     if (runtime.catalog_refresh.pending_night() &&
         runtime.store_purpose == CatalogStorePurpose::None) {
-        const auto admitted = runtime.catalog_store.request_stage(
-            runtime.catalog_refresh.pending_night(), runtime.refresh_generation);
+        const auto admitted = runtime.catalog_refresh.stage_pending_night(runtime.catalog_store);
         if (admitted == OperationAdmission::Accepted) {
             runtime.store_purpose = CatalogStorePurpose::StageNight;
         } else if (admitted == OperationAdmission::Rejected) {
@@ -4563,6 +4565,8 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                                        runtime.refresh_generation,
                                        !runtime.refresh_rollover && (!runtime.refresh_target.valid() ||
                                            runtime.store_catalog_load_pending || runtime.store_catalog_loader.status().active()));
+                if (runtime.refresh_install_complete && !runtime.refresh_source_change)
+                    runtime.saved_summary_checked = true;
                 if (!runtime.refresh_install_complete) {
                     runtime.pending_catalog_save = runtime.catalog;
                     runtime.pending_catalog_save_generation = runtime.catalog_generation;
@@ -4697,6 +4701,8 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
     if (runtime.pending_refresh.valid() &&
         !runtime.rebuild_started &&
         runtime.pending_refresh.summary_attempted &&
+        (runtime.pending_refresh.target.valid() || runtime.pending_refresh.source_change ||
+         !runtime.summary_archive.status().active) &&
         !runtime.layout_blocks_refresh(runtime.pending_refresh.target) &&
         (runtime.pending_refresh.target.valid() || full_refresh_idle) &&
         runtime.store_purpose == CatalogStorePurpose::None &&
@@ -4774,7 +4780,9 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                 refresh_generation,
                 runtime.catalog,
                 runtime.pending_refresh.target,
-                runtime.catalog_store.layout_issues());
+                runtime.catalog_store.layout_issues(),
+                &runtime.summary_archive,
+                !runtime.saved_summary_checked && !runtime.pending_refresh.source_change);
         if (admitted == OperationAdmission::Accepted) {
             runtime.refresh_base_generation = runtime.catalog_generation;
             if (runtime.pending_refresh.post_therapy) {

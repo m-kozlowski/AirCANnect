@@ -77,6 +77,12 @@ public:
     void forget_media();
     const SummaryArchiveStatus &status() const;
 
+    // Locations belong to the committed journal of the observed AS11.
+    // The path is borrowed for the duration of the visit.
+    using VisitRecord = void (*)(void *, const std::string &, int32_t,
+                                 uint64_t, uint32_t);
+    void visit_committed_days(void *context, VisitRecord visit) const;
+
 private:
     struct Impl;
     Impl *impl_ = nullptr;

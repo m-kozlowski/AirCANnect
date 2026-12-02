@@ -67,15 +67,15 @@ bool layout_year_directory(const char *name) {
     return name && strlen(name) == 4 && strspn(name, "0123456789") == 4;
 }
 
-bool layout_unusable_sources(const char *error) {
+}  // namespace
+
+bool NightCatalogStoreStatus::unusable_sources() const {
     return strcmp(error, "read_not_found") == 0 ||
         strcmp(error, "night_catalog_load_header_invalid") == 0 ||
         strcmp(error, "night_catalog_load_decode_failed") == 0 ||
         strcmp(error, "night_catalog_load_night_mismatch") == 0 ||
         strcmp(error, "night_catalog_load_night_sources_external") == 0;
 }
-
-}  // namespace
 
 bool NightCatalogLayoutIssues::blocked(SleepDayId day) const {
     return std::find(days.begin(), days.end(), day) != days.end();
@@ -586,18 +586,26 @@ size_t find_staged_night(const StagedNightList &staged,
         if (candidate.sleep_day == record.sleep_day &&
             candidate.source_revision == record.source_revision.value() &&
             candidate.source_flags == record.source_flags &&
-            candidate.size > 0) {
+            (candidate.installed || candidate.size > 0)) {
             return i;
         }
     }
     return staged.size();
 }
 
-size_t find_staged_day(const StagedNightList &staged, SleepDayId day) {
-    for (size_t i = 0; i < staged.size(); ++i) {
-        if (staged[i].sleep_day == day) return i;
+bool remember_staged_night(StagedNightList &staged, const StagedNight &entry) {
+    for (auto &night : staged) {
+        if (night.sleep_day != entry.sleep_day) continue;
+        night = entry;
+        return true;
     }
-    return staged.size();
+
+    try {
+        staged.push_back(entry);
+        return true;
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
 }
 
 }  // namespace
@@ -634,7 +642,8 @@ OperationAdmission NightCatalogStoreService::begin_staging(
 
 OperationAdmission NightCatalogStoreService::request_stage(
     std::shared_ptr<const NightCatalog> single_night,
-    uint32_t generation) {
+    uint32_t generation,
+    const NightCatalog *loaded_sources) {
     if (!runtime_ || !read_port_ || !range_write_port_ || !write_port_ ||
         !delete_port_) {
         return OperationAdmission::Rejected;
@@ -655,6 +664,19 @@ OperationAdmission NightCatalogStoreService::request_stage(
     if (layout_issues_ &&
         layout_issues_->blocked(single_night->record(0)->sleep_day)) {
         return reject_staging(generation, "report_layout_night_blocked");
+    }
+
+    const auto &night = *single_night->record(0);
+    const auto *loaded = loaded_sources ? loaded_sources->find(night.sleep_day) : nullptr;
+    if (loaded && !loaded->sources_external && loaded->source_revision == night.source_revision &&
+        loaded->source_flags == night.source_flags) {
+        // The per-night file was read from its final path in this refresh.
+        // Only the missing index entry needs to be installed.
+        if (!remember_staged_night(runtime_->staged, {night.sleep_day, night.source_revision.value(),
+                                                     night.source_flags, 0, true})) {
+            return reject_staging(generation, "night_catalog_staging_ledger_alloc_failed");
+        }
+        return OperationAdmission::Accepted;
     }
 
     reset_operation();
@@ -1177,7 +1199,7 @@ bool NightCatalogStoreService::poll(bool allow_layout_mutation) {
             const bool worked = loader.poll();
             if (loader.active()) return worked;
             if (loader.status().state != NightCatalogStoreState::Ready) {
-                if (!index && layout_unusable_sources(loader.status().error)) {
+                if (!index && loader.status().unusable_sources()) {
                     loader.forget_media();
                     runtime_->layout_io_started = false;
                     if (!flat) {
@@ -2044,17 +2066,9 @@ bool NightCatalogStoreService::poll(bool allow_layout_mutation) {
                     return true;
                 }
 
-                const size_t existing = find_staged_day(
-                    runtime_->staged, runtime_->pending_stage.sleep_day);
-                if (existing == runtime_->staged.size()) {
-                    try {
-                        runtime_->staged.push_back(runtime_->pending_stage);
-                    } catch (const std::bad_alloc &) {
-                        fail("night_catalog_staging_ledger_alloc_failed");
-                        return true;
-                    }
-                } else {
-                    runtime_->staged[existing] = runtime_->pending_stage;
+                if (!remember_staged_night(runtime_->staged, runtime_->pending_stage)) {
+                    fail("night_catalog_staging_ledger_alloc_failed");
+                    return true;
                 }
 
                 runtime_->pending_stage_valid = false;

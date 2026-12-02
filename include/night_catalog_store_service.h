@@ -34,6 +34,7 @@ struct NightCatalogStoreStatus {
     uint32_t generation = 0;
     size_t bytes = 0;
     char error[AC_STORAGE_ERROR_MAX] = {};
+    bool unusable_sources() const;
 };
 
 struct NightCatalogLayoutIssues {
@@ -97,7 +98,8 @@ public:
     OperationAdmission begin_staging(uint32_t generation);
     OperationAdmission request_stage(
         std::shared_ptr<const NightCatalog> single_night,
-        uint32_t generation);
+        uint32_t generation,
+        const NightCatalog *loaded_sources = nullptr);
     OperationAdmission request_install(
         std::shared_ptr<const NightCatalog> compact_index,
         uint32_t generation);

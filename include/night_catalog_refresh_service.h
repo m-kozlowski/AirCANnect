@@ -14,6 +14,8 @@
 namespace aircannect {
 
 struct NightCatalogLayoutIssues;
+class NightCatalogStoreService;
+class SummaryArchive;
 
 enum class NightCatalogRefreshState : uint8_t {
     Idle,
@@ -78,7 +80,9 @@ public:
         uint32_t generation,
         std::shared_ptr<const NightCatalog> previous_catalog = {},
         const NightCatalogRefreshTarget &target = {},
-        std::shared_ptr<const NightCatalogLayoutIssues> layout_issues = {});
+        std::shared_ptr<const NightCatalogLayoutIssues> layout_issues = {},
+        const SummaryArchive *archive = nullptr,
+        bool discover_saved_summary = false);
     bool poll();
     void cancel();
 
@@ -91,6 +95,7 @@ public:
 
     // Full refresh yields one night until its sources have been staged.
     std::shared_ptr<const NightCatalog> pending_night() const;
+    OperationAdmission stage_pending_night(NightCatalogStoreService &store) const;
     bool accept_night();
 
 private:

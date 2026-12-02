@@ -719,6 +719,16 @@ void SummaryArchive::forget_media() {
     if (impl_) impl_->forget();
 }
 
+void SummaryArchive::visit_committed_days(void *context, VisitRecord visit) const {
+    if (!impl_ || !impl_->loaded || !visit) return;
+
+    const auto path = impl_->path + ".journal";
+    for (const auto &entry : impl_->known_days) {
+        const auto &blob = impl_->blobs.at(entry.second);
+        visit(context, path, entry.first, blob.offset, blob.size);
+    }
+}
+
 const SummaryArchiveStatus &SummaryArchive::status() const {
     static const SummaryArchiveStatus unavailable = [] {
         SummaryArchiveStatus status;
