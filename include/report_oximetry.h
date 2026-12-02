@@ -5,10 +5,7 @@
 #include <string_view>
 #include <utility>
 
-#include "large_allocator.h"
-#include "board_oximetry.h"
-#include "oximetry_archive.h"
-#include "ring_bin_layout.h"
+#include "report_oximetry_catalog.h"
 #include "storage_read_port.h"
 #include "storage_scan_port.h"
 #include "report_source_change.h"
@@ -18,51 +15,6 @@ namespace aircannect {
 class NightCatalog;
 class ReportRingClockTable;
 class ReportOximetrySignalBuilder;
-struct ReportOximetryPlanes;
-
-struct ReportOximetryRecording : OximetryCsv::Header {
-    char source[33]{};
-    char device[33]{}; // Resolved when the catalog is published.
-    char short_serial[5]{}; // Four decimal digits from the resolved device serial, never its address.
-    char id[37]{};
-    int64_t start_ms = 0, wall_s = 0, local_start_s = 0, observation_ms = 0;
-    uint32_t samples = 0, interval_s = 0;
-    RingBinLayout bin;
-    uint64_t csv_bytes = 0;
-    int64_t csv_end_ms = 0;
-    uint64_t modified = 0;
-    uint32_t missing_csv_scan = 0; // Last directory scan that did not see the derived CSV.
-    bool listed = false;
-    bool export_clock_known = false;
-    char day[9]{};
-    int64_t noon_s = 0, next_noon_s = 0;
-    std::shared_ptr<const ReportOximetryPlanes> planes;
-    uint32_t last_track_warning = 0;
-    bool invalid_tracks = false;
-
-    std::string path() const;
-    bool needs_tracks() const { return !planes && !invalid_tracks; }
-    auto key() const { return std::make_pair(std::string_view(source), std::string_view(id)); }
-    bool same_samples(const ReportOximetryRecording &r) const {
-        return key() == r.key() && start_ms == r.start_ms && size() == r.size() &&
-               modified == r.modified;
-    }
-    bool same_track(const ReportOximetryRecording &r) const {
-        return same_samples(r) && noon_s == r.noon_s && next_noon_s == r.next_noon_s;
-    }
-    uint64_t data_end() const { return csv_bytes ? csv_bytes : bin.offset(samples); }
-    uint64_t size() const { return csv_bytes ? csv_bytes : data_end() + bin.footer(); }
-    int64_t end_ms() const {
-        return csv_bytes ? csv_end_ms : start_ms + int64_t(samples) * interval_s * 1000;
-    }
-    int64_t report_end_ms() const {
-        return csv_bytes ? csv_end_ms - 1 + AC_OXIMETRY_SAMPLE_STALE_MS : end_ms();
-    }
-};
-
-using ReportOximetryCatalog = std::vector<ReportOximetryRecording,
-                                          LargeAllocator<ReportOximetryRecording>>;
-void resolve_oximetry_devices(ReportOximetryCatalog &catalog);
 
 // Resolves originals and publishes their prepared, sleep-day-scoped tracks.
 class ReportOximetryArchive {

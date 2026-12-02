@@ -37,7 +37,8 @@ void resolve_oximetry_devices(ReportOximetryCatalog &catalog) {
         link(serial_for_peer, peer, r.serial);
     }
 
-    for (auto &r : catalog) {
+    for (size_t i = 0; i < catalog.size(); ++i) {
+        auto &r = catalog.edit(i);
         char ble[17];
         const char *peer = recorded_peer(r, ble);
         if (!r.csv_bytes && !*peer) peer = lookup(peer_for_archive, r.source);

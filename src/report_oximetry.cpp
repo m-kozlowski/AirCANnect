@@ -192,9 +192,8 @@ bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
             if (r.start_ms >= offset_end_ms_) break;
             const auto offset = ring_offset(r.start_ms, nights);
             if (r.offset_minutes == offset) continue;
-            if (!revised) revised = std::allocate_shared<ReportOximetryCatalog>(
-                LargeAllocator<ReportOximetryCatalog>(), *ring_sources_);
-            (*revised)[i].offset_minutes = offset;
+            if (!revised) revised = ring_sources_->fork();
+            revised->edit(i).offset_minutes = offset;
         }
         if (revised) ring_sources_ = std::move(revised);
     }
@@ -246,7 +245,7 @@ bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
     StorageScanEntryView entry;
     if (!files_->entry(index_, entry)) {
         if (!clocks_ && ring_changed_) {
-            std::sort(building_->begin(), building_->end(), [](const auto &a, const auto &b) {
+            building_->sort([](const auto &a, const auto &b) {
                 return a.key() < b.key();
             });
             clocks_ = true;
@@ -279,13 +278,13 @@ bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
                 if (slice.noon_s != (*building_)[i].noon_s ||
                     slice.next_noon_s != (*building_)[i].next_noon_s) slice.planes.reset();
                 if (!slice.csv_bytes) slice.offset_minutes = ring_offset(slice.start_ms, nights);
-                (*building_)[i] = slice;
+                building_->edit(i) = slice;
                 while (slice.next_noon_s * 1000 < slice.report_end_ms() && night_window(slice.next_noon_s, slice)) {
                     slice.planes.reset();
                     building_->push_back(slice);
                 }
             }
-            std::sort(building_->begin(), building_->end(), [](const auto &a, const auto &b) {
+            building_->sort([](const auto &a, const auto &b) {
                 return a.key() == b.key() ? a.noon_s < b.noon_s : a.key() < b.key();
             });
             // A new clock can move a recording. Reuse prepared tracks only
@@ -293,7 +292,8 @@ bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
             const auto previous = preparing_ ? preparing_ : published_;
             if (previous) {
                 auto old = previous->begin();
-                for (auto &r : *building_) {
+                for (size_t i = 0; i < building_->size(); ++i) {
+                    auto &r = building_->edit(i);
                     r.invalid_tracks = false;
                     r.last_track_warning = 0;
                     while (old != previous->end() && (old->key() < r.key() ||
@@ -348,7 +348,8 @@ bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
         const auto key = std::make_pair(source, id);
         auto it = std::lower_bound(building_->begin(), building_->end(), key,
             [](const auto &r, const auto &wanted) { return r.key() < wanted; });
-        if (it != building_->end() && it->key() == key) it->missing_csv_scan = 0;
+        if (it != building_->end() && it->key() == key)
+            building_->edit(it - building_->begin()).missing_csv_scan = 0;
         ++index_;
         return true;
     }
@@ -452,8 +453,7 @@ bool ReportOximetryArchive::poll_signals(uint32_t now_ms, bool background_allowe
         return false;
     }
     if (!preparing_) {
-        preparing_ = std::allocate_shared<ReportOximetryCatalog>(
-            LargeAllocator<ReportOximetryCatalog>(), *published_);
+        preparing_ = published_->fork();
         signal_index_ = 0;
         signal_retry_at_ = 0;
     }
@@ -486,15 +486,17 @@ bool ReportOximetryArchive::poll_signals(uint32_t now_ms, bool background_allowe
         if (signals_->retryable()) signal_retry_at_ = now_ms + 60000;
         signals_->reset();
         // A scan may have replaced the catalog while this file was being read.
-        auto it = std::lower_bound(preparing_->begin(), preparing_->end(), active_track_->key(),
-            [](const auto &r, const auto &key) { return r.key() < key; });
-        for (; it != preparing_->end() && it->key() == active_track_->key(); ++it) {
-            if (!active_track_->same_track(*it)) continue;
-            it->planes = active_track_->planes;
-            it->invalid_tracks = active_track_->invalid_tracks;
-            it->last_track_warning = active_track_->last_track_warning;
-            if (size_t(it - preparing_->begin()) == signal_index_) ++signal_index_;
-            break;
+        const auto it = preparing_->find_slice(active_track_->source, active_track_->id, active_track_->noon_s);
+        if (it != preparing_->end() && active_track_->same_track(*it)) {
+            const size_t index = it - preparing_->begin();
+            if (it->planes != active_track_->planes || it->invalid_tracks != active_track_->invalid_tracks ||
+                it->last_track_warning != active_track_->last_track_warning) {
+                auto &r = preparing_->edit(index);
+                r.planes = active_track_->planes;
+                r.invalid_tracks = active_track_->invalid_tracks;
+                r.last_track_warning = active_track_->last_track_warning;
+            }
+            if (index == signal_index_) ++signal_index_;
         }
         active_track_.reset();
     }
@@ -508,16 +510,16 @@ bool ReportOximetryArchive::poll_signals(uint32_t now_ms, bool background_allowe
 }
 
 void ReportOximetryArchive::withdraw(const ReportOximetryRecording &recording) {
-    auto revised = std::allocate_shared<ReportOximetryCatalog>(
-        LargeAllocator<ReportOximetryCatalog>(), *published_);
-    for (auto &r : *revised) {
-        if (r.key() == recording.key() && r.noon_s == recording.noon_s) r.planes.reset();
+    const auto it = published_->find_slice(recording.source, recording.id, recording.noon_s);
+    if (it != published_->end() && it->planes) {
+        auto revised = published_->fork();
+        revised->edit(it - published_->begin()).planes.reset();
+        published_ = std::move(revised);
     }
 
     if (signals_) signals_->reset();
     active_track_.reset();
     preparing_.reset();
-    published_ = std::move(revised);
     manifest_only_ = false;
     prepare_pending_ = true;
 }

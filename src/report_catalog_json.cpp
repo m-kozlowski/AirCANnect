@@ -207,10 +207,8 @@ struct ReportRecordingDays {
 const ReportOximetryRecording *ReportCatalogJson::recording(std::string_view source, std::string_view id,
                                                            int64_t noon_s) const {
     if (!oximetry) return nullptr;
-    const auto target = std::make_pair(std::make_pair(source, id), noon_s);
-    const auto it = std::lower_bound(oximetry->begin(), oximetry->end(), target,
-        [](const auto &r, const auto &key) { return std::make_pair(r.key(), r.noon_s) < key; });
-    return it != oximetry->end() && it->key() == target.first && it->noon_s == noon_s ? &*it : nullptr;
+    const auto it = oximetry->find_slice(source, id, noon_s);
+    return it == oximetry->end() ? nullptr : &*it;
 }
 
 std::shared_ptr<const ReportCatalogJson> build_report_catalog_json(

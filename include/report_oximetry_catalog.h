@@ -1,0 +1,165 @@
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <iterator>
+#include <memory>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+#include "board_oximetry.h"
+#include "large_allocator.h"
+#include "oximetry_archive.h"
+#include "ring_bin_layout.h"
+
+namespace aircannect {
+
+struct ReportOximetryPlanes;
+
+struct ReportOximetryRecording : OximetryCsv::Header {
+    char source[33]{};
+    char device[33]{}; // Resolved when the catalog is published.
+    char short_serial[5]{}; // Four decimal digits from the resolved device serial, never its address.
+    char id[37]{};
+    int64_t start_ms = 0, wall_s = 0, local_start_s = 0, observation_ms = 0;
+    uint32_t samples = 0, interval_s = 0;
+    RingBinLayout bin;
+    uint64_t csv_bytes = 0;
+    int64_t csv_end_ms = 0;
+    uint64_t modified = 0;
+    uint32_t missing_csv_scan = 0; // Last directory scan that did not see the derived CSV.
+    bool listed = false;
+    bool export_clock_known = false;
+    char day[9]{};
+    int64_t noon_s = 0, next_noon_s = 0;
+    std::shared_ptr<const ReportOximetryPlanes> planes;
+    uint32_t last_track_warning = 0;
+    bool invalid_tracks = false;
+
+    std::string path() const;
+    bool needs_tracks() const { return !planes && !invalid_tracks; }
+    auto key() const { return std::make_pair(std::string_view(source), std::string_view(id)); }
+    bool same_samples(const ReportOximetryRecording &r) const {
+        return key() == r.key() && start_ms == r.start_ms && size() == r.size() &&
+               modified == r.modified;
+    }
+    bool same_track(const ReportOximetryRecording &r) const {
+        return same_samples(r) && noon_s == r.noon_s && next_noon_s == r.next_noon_s;
+    }
+    uint64_t data_end() const { return csv_bytes ? csv_bytes : bin.offset(samples); }
+    uint64_t size() const { return csv_bytes ? csv_bytes : data_end() + bin.footer(); }
+    int64_t end_ms() const {
+        return csv_bytes ? csv_end_ms : start_ms + int64_t(samples) * interval_s * 1000;
+    }
+    int64_t report_end_ms() const {
+        return csv_bytes ? csv_end_ms - 1 + AC_OXIMETRY_SAMPLE_STALE_MS : end_ms();
+    }
+};
+
+// Snapshots share blocks. All public iteration is read-only, including on a
+// working catalog: looking up a record must never detach it.
+class ReportOximetryCatalog {
+    using Row = ReportOximetryRecording;
+    using Block = std::vector<Row, LargeAllocator<Row>>;
+    using BlockPtr = std::shared_ptr<Block>;
+    static constexpr size_t BlockRows = 16;
+
+    template<class Owner> class Cursor {
+    public:
+        using iterator_category = std::random_access_iterator_tag;
+        using difference_type = std::ptrdiff_t;
+        using value_type = Row;
+        using pointer = std::conditional_t<std::is_const_v<Owner>, const Row *, Row *>;
+        using reference = decltype(*std::declval<pointer>());
+
+        Cursor() = default;
+        Cursor(Owner &owner, difference_type i) : owner_(&owner), i_(i) {}
+
+        reference operator*() const { return owner_->row(i_); }
+        pointer operator->() const { return &**this; }
+        reference operator[](difference_type n) const { return *(*this + n); }
+
+        Cursor &operator++() { ++i_; return *this; }
+        Cursor &operator--() { --i_; return *this; }
+        Cursor operator++(int) { auto prev = *this; ++*this; return prev; }
+        Cursor operator--(int) { auto prev = *this; --*this; return prev; }
+        Cursor &operator+=(difference_type n) { i_ += n; return *this; }
+        Cursor &operator-=(difference_type n) { i_ -= n; return *this; }
+        friend Cursor operator+(Cursor p, difference_type n) { return p += n; }
+        friend Cursor operator+(difference_type n, Cursor p) { return p += n; }
+        friend Cursor operator-(Cursor p, difference_type n) { return p -= n; }
+        friend difference_type operator-(Cursor a, Cursor b) { return a.i_ - b.i_; }
+
+        friend bool operator==(Cursor a, Cursor b) { return a.owner_ == b.owner_ && a.i_ == b.i_; }
+        friend bool operator!=(Cursor a, Cursor b) { return !(a == b); }
+        friend bool operator<(Cursor a, Cursor b) { return a.i_ < b.i_; }
+        friend bool operator>(Cursor a, Cursor b) { return b < a; }
+        friend bool operator<=(Cursor a, Cursor b) { return !(b < a); }
+        friend bool operator>=(Cursor a, Cursor b) { return !(a < b); }
+
+    private:
+        Owner *owner_ = nullptr;
+        difference_type i_ = 0;
+    };
+
+public:
+    using const_iterator = Cursor<const ReportOximetryCatalog>;
+    size_t size() const { return size_; }
+    bool empty() const { return size_ == 0; }
+    const Row &operator[](size_t i) const { return row(i); }
+    const Row &front() const { return row(0); }
+    const Row &back() const { return row(size_ - 1); }
+    const_iterator begin() const { return {*this, 0}; }
+    const_iterator end() const { return {*this, static_cast<std::ptrdiff_t>(size_)}; }
+
+    const_iterator find_slice(std::string_view source, std::string_view id, int64_t noon) const {
+        const auto key = std::make_pair(std::make_pair(source, id), noon);
+        const auto it = std::lower_bound(begin(), end(), key,
+            [](const Row &r, const auto &target) { return std::make_pair(r.key(), r.noon_s) < target; });
+
+        return it != end() && it->key() == key.first && it->noon_s == noon ? it : end();
+    }
+
+    std::shared_ptr<ReportOximetryCatalog> fork() const {
+        return std::allocate_shared<ReportOximetryCatalog>(LargeAllocator<ReportOximetryCatalog>(), *this);
+    }
+    Row &edit(size_t i) { return writable(i / BlockRows)[i % BlockRows]; }
+
+    template<class... Args> Row &emplace_back(Args&&... args) {
+        if (size_ % BlockRows == 0) {
+            auto page = std::allocate_shared<Block>(LargeAllocator<Block>());
+            page->emplace_back(std::forward<Args>(args)...);
+            blocks_.push_back(std::move(page));
+        } else {
+            writable(size_ / BlockRows).emplace_back(std::forward<Args>(args)...);
+        }
+        ++size_;
+        return blocks_.back()->back();
+    }
+    void push_back(const Row &r) { emplace_back(r); }
+
+    template<class Less> void sort(Less less) {
+        for (size_t i = 0; i < blocks_.size(); ++i) writable(i);
+        using Iter = Cursor<ReportOximetryCatalog>;
+        std::sort(Iter(*this, 0), Iter(*this, size_), less);
+    }
+
+private:
+    Block &writable(size_t page) {
+        auto &block = blocks_[page];
+        if (block.use_count() != 1)
+            block = std::allocate_shared<Block>(LargeAllocator<Block>(), *block);
+        return *block;
+    }
+    Row &row(size_t i) { return (*blocks_[i / BlockRows])[i % BlockRows]; }
+    const Row &row(size_t i) const { return (*blocks_[i / BlockRows])[i % BlockRows]; }
+
+    std::vector<BlockPtr, LargeAllocator<BlockPtr>> blocks_;
+    size_t size_ = 0;
+};
+
+void resolve_oximetry_devices(ReportOximetryCatalog &catalog);
+
+}  // namespace aircannect
