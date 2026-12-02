@@ -40,6 +40,7 @@ public:
         size_t error_size = 0);
     static std::shared_ptr<const NightCatalogSummarySnapshot> from_catalog(
         const NightCatalog &catalog);
+    static bool expirable_summary_history(const NightCatalogRecord &record);
 
     // Repair one recovered day without replacing newer retained Summary data.
     static std::shared_ptr<const NightCatalogSummarySnapshot> replace_night(

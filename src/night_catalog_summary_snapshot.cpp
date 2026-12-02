@@ -160,14 +160,14 @@ private:
     LargeScratchArray<SleepDayId> days_;
 };
 
-bool expirable_summary_history(const NightCatalogRecord &record) {
+}  // namespace
+
+bool NightCatalogSummarySnapshot::expirable_summary_history(const NightCatalogRecord &record) {
     return (record.source_flags &
             NIGHT_CATALOG_SOURCE_SUMMARY_FALLBACK) != 0 &&
            (record.source_flags & NIGHT_CATALOG_SOURCE_EDF) == 0 &&
            record.summary_identity != 0;
 }
-
-}  // namespace
 
 bool NightCatalogSummarySnapshot::materialize_record(
     const ReportSummaryRecord &source,

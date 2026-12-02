@@ -454,6 +454,7 @@ struct NightCatalogRefreshRuntime {
     void clear_sources() {
         builder.reset();
         building_catalog.reset();
+        recovered_summary.reset();
         decltype(night_summary){}.swap(night_summary);
         Memory::free(read_buffer);
         read_buffer = nullptr;
@@ -608,6 +609,7 @@ struct NightCatalogRefreshRuntime {
     size_t fallback_scan_count = 0;
 
     std::shared_ptr<const NightCatalogSummarySnapshot> summary;
+    std::shared_ptr<const NightCatalogSummarySnapshot> recovered_summary;
     std::shared_ptr<const NightCatalog> previous_catalog;
     std::shared_ptr<const NightCatalogLayoutIssues> layout_issues;
     NightCatalogStoreService previous_source_loader;
@@ -903,6 +905,12 @@ OperationAdmission NightCatalogRefreshService::request_refresh(
 
 namespace {
 
+bool retain_unobserved_summary(const NightCatalogRefreshRuntime &runtime,
+                               const NightCatalogRecord &night) {
+    return runtime.sweep && !runtime.summary &&
+        NightCatalogSummarySnapshot::expirable_summary_history(night);
+}
+
 bool discover_days(NightCatalogRefreshRuntime &runtime,
                    const StorageScanSnapshot &scan) {
     StorageScanEntryView entry;
@@ -941,7 +949,8 @@ bool discover_days(NightCatalogRefreshRuntime &runtime,
         for (size_t i = 0; runtime.previous_catalog &&
                            i < runtime.previous_catalog->size(); ++i) {
             const auto &night = *runtime.previous_catalog->record(i);
-            if (night.source_flags & NIGHT_CATALOG_SOURCE_SPOOL_FALLBACK) {
+            if ((night.source_flags & NIGHT_CATALOG_SOURCE_SPOOL_FALLBACK) ||
+                retain_unobserved_summary(runtime, night)) {
                 runtime.days.push_back(night.sleep_day);
             }
         }
@@ -2172,6 +2181,9 @@ bool begin_catalog_build(NightCatalogRefreshRuntime &runtime,
                 const auto &summary = runtime.summary->records()[i];
                 if (summary.sleep_day == runtime.current_day) runtime.night_summary.push_back(summary);
             }
+            if (runtime.recovered_summary) {
+                runtime.night_summary.push_back(runtime.recovered_summary->records()[0]);
+            }
         } catch (const std::bad_alloc &) {
             error = "night_catalog_summary_alloc_failed";
             return false;
@@ -2660,6 +2672,18 @@ bool NightCatalogRefreshService::poll() {
                 ? runtime_->target.sleep_day : runtime_->current_day;
             const auto *previous = runtime_->previous_catalog
                 ? runtime_->previous_catalog->find(day) : nullptr;
+
+            if (previous && runtime_->fallback_record_count && !runtime_->edf_session_count &&
+                retain_unobserved_summary(*runtime_, *previous)) {
+                const auto single = NightCatalogBuilder::select_night(*runtime_->previous_catalog, day);
+                runtime_->recovered_summary = single
+                    ? NightCatalogSummarySnapshot::from_catalog(*single) : nullptr;
+                if (!runtime_->recovered_summary || runtime_->recovered_summary->size() != 1) {
+                    fail("night_catalog_summary_preserve_failed", true);
+                    return true;
+                }
+            }
+
             bool fresh_str = false;
             for (size_t i = 0; i < runtime_->str_record_count; ++i) {
                 fresh_str |= runtime_->str_records[i].record.sleep_day == day;
@@ -2729,12 +2753,16 @@ bool NightCatalogRefreshService::poll() {
             const auto *previous = runtime_->previous_catalog->find(
                 runtime_->sweep ? runtime_->current_day : runtime_->target.sleep_day);
             ++runtime_->build_cursor;
-            if (!previous ||
-                (previous->source_flags & NIGHT_CATALOG_SOURCE_SPOOL_FALLBACK) == 0) {
-                return true;
-            }
+            if (!previous) return true;
 
             const auto *rebuilt = runtime_->building_catalog->find(previous->sleep_day);
+            if (!rebuilt && retain_unobserved_summary(*runtime_, *previous)) {
+                runtime_->preserve_day = previous->sleep_day;
+                ++status_.preserved_nights;
+                return true;
+            }
+            if (!(previous->source_flags & NIGHT_CATALOG_SOURCE_SPOOL_FALLBACK)) return true;
+
             if (rebuilt && (rebuilt->source_flags & NIGHT_CATALOG_SOURCE_TIME_CONFLICT)) {
                 // The source is present but quarantined, not lost. Its file
                 // remains protected; retaining it here would undo isolation.
