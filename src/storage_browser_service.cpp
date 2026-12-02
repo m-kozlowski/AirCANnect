@@ -331,6 +331,10 @@ bool StorageDirectoryListing::start_pending_locked() {
     if (!pending_) return false;
 
     clear_build_locked();
+    // A previous listing must not mask this scan's terminal error.
+    const int previous = find_snapshot_locked(pending_path_);
+    if (previous >= 0) snapshots_[previous].reset();
+
     std::shared_ptr<StorageDirectorySnapshot> snapshot(
         new (std::nothrow) StorageDirectorySnapshot());
     if (!snapshot) {
