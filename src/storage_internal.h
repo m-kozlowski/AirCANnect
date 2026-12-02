@@ -1,6 +1,7 @@
 #pragma once
 
 #include <FS.h>
+#include <cstdio>
 #include <sys/stat.h>
 
 #include "storage_admission.h"
