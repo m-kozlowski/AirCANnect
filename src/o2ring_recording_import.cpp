@@ -127,9 +127,13 @@ OperationDisposition O2RingRecordingImport::poll_clock() {
     if (!clock_storage_->take_completion(clock_ticket_, completion)) return OperationDisposition::Retry;
     const bool ok = completion.outcome.disposition == OperationDisposition::Succeeded &&
                     completion.bytes_written == clock_write_.bytes->size();
+    if (ok && published_) {
+        std::string_view source, file;
+        if (oximetry_archive_path(clock_write_.path.c_str(), source, file))
+            published_(ReportOximetryChange::clock(source, file));
+    }
     clock_write_ = {};
     clock_ticket_ = {};
-    if (ok && published_) published_(ReportOximetryChange::published(true, source_));
     return ok ? OperationDisposition::Succeeded : OperationDisposition::Failed;
 }
 

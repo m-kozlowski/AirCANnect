@@ -16,6 +16,7 @@
 namespace aircannect {
 
 class NightCatalog;
+class ReportRingClockTable;
 class ReportOximetrySignalBuilder;
 struct ReportOximetryPlanes;
 
@@ -89,7 +90,12 @@ private:
     bool consume_file(const StorageScanEntryView &entry, std::string_view source,
                       std::string_view id, const uint8_t *bytes, size_t length);
     void add_file(const StorageScanEntryView &entry, std::string_view source, std::string_view id);
-    void consume_clock(std::string_view source, const uint8_t *bytes, size_t length);
+
+    using ClockTable = std::shared_ptr<ReportRingClockTable>;
+    using ClockTables = std::vector<ClockTable, LargeAllocator<ClockTable>>;
+    static ReportRingClockTable *clock_table(const ClockTables &tables, std::string_view source);
+    ReportRingClockTable &stage_clock(std::string_view source);
+    ClockTables clock_tables_, staged_clocks_;
 
     StorageScanPort *scan_ = nullptr;
     StorageReadPort *read_ = nullptr;

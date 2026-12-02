@@ -11,12 +11,13 @@
 
 namespace aircannect {
 
-// An empty source denotes the archive; an empty directory day denotes all
-// recordings of the source (a clock observation can affect old ring files).
+// An empty source denotes the archive. Without a day or an exact published
+// clock, reconcile the whole source. A clock can redate any of its BINs.
 struct ReportOximetryChange {
     bool pending = false, ring = false;
     char source[33]{}, directory_day[9]{};
     bool file_published = false, csv_published = false, refresh_originals = true;
+    char clock_file[40]{}; // Immutable importer publication, relative to the source.
 
     static ReportOximetryChange published(bool ring, std::string_view source = {},
                                           std::string_view day = {}) {
@@ -35,6 +36,12 @@ struct ReportOximetryChange {
         return out;
     }
 
+    static ReportOximetryChange clock(std::string_view source, std::string_view file) {
+        auto out = published(true, source);
+        if (file.size() < sizeof(out.clock_file)) file.copy(out.clock_file, file.size());
+        return out;
+    }
+
     void merge(const ReportOximetryChange &other) {
         if (!other.pending) return;
         if (!pending) { *this = other; return; }
@@ -44,7 +51,15 @@ struct ReportOximetryChange {
         csv_published |= other.csv_published;
         refresh_originals |= other.refresh_originals;
         if (strcmp(source, other.source)) source[0] = 0;
-        if (!source[0] || strcmp(directory_day, other.directory_day)) directory_day[0] = 0;
+        if (!source[0] || (!directory_day[0] && !clock_file[0]) ||
+            (!other.directory_day[0] && !other.clock_file[0]) ||
+            (directory_day[0] && other.directory_day[0] && strcmp(directory_day, other.directory_day)) ||
+            (clock_file[0] && other.clock_file[0] && strcmp(clock_file, other.clock_file))) {
+            directory_day[0] = clock_file[0] = 0;
+        } else {
+            if (other.directory_day[0]) strcpy(directory_day, other.directory_day);
+            if (other.clock_file[0]) strcpy(clock_file, other.clock_file);
+        }
     }
 };
 

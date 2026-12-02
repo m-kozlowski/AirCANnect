@@ -1,5 +1,6 @@
 #include "report_oximetry.h"
 #include "report_oximetry_signals.h"
+#include "report_ring_clock_table.h"
 
 #include <algorithm>
 #include <charconv>
@@ -8,7 +9,6 @@
 #include <functional>
 #include "calendar_utils.h"
 #include "little_endian.h"
-#include "large_json_allocator.h"
 #include "edf_time.h"
 #include "night_catalog.h"
 #include "oximetry_archive.h"
@@ -143,6 +143,7 @@ void ReportOximetryArchive::release() {
     prepared_ = {};
     files_.reset();
     building_.reset();
+    staged_clocks_.clear();
     index_ = 0;
     part_ = FilePart::Prefix;
     clocks_ = false;
@@ -150,6 +151,7 @@ void ReportOximetryArchive::release() {
 
 void ReportOximetryArchive::reset() {
     release();
+    ClockTables().swap(clock_tables_);
     if (signals_) signals_->reset();
     active_track_.reset();
     preparing_.reset();
@@ -208,10 +210,12 @@ bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
                 return false;
             std::string dir = OximetryArchiveRoot;
             if (scanning_.source[0]) dir += std::string("/") + scanning_.source;
-            const auto clocks = dir + "/clock";
+            const auto clock = scanning_.clock_file[0] ? dir + "/" + scanning_.clock_file : std::string();
             if (scanning_.directory_day[0]) dir += std::string("/") + scanning_.directory_day;
-            const StorageScanRoot roots[] = {{dir.c_str(), true}, {clocks.c_str(), true}};
-            const size_t count = scanning_.ring && scanning_.directory_day[0] ? 2 : 1;
+            StorageScanRoot roots[2];
+            size_t count = 0;
+            if (clock.empty() || scanning_.directory_day[0]) roots[count++] = {dir.c_str(), true};
+            if (!clock.empty()) roots[count++] = {clock.c_str(), false};
             const auto submitted = scan_->request_scan({roots, count, false, generation_});
             scan_ticket_ = submitted.ticket;
             return submitted.accepted();
@@ -231,7 +235,8 @@ bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
                 const char *directory_day = r.csv_bytes ? r.id + 5 : r.id;
                 const bool in_scope = !strcmp(scanning_.source, r.source) &&
                     (!scanning_.directory_day[0] || !strncmp(scanning_.directory_day, directory_day, 8));
-                if (in_scope || r.start_ms < r.noon_s * 1000) continue;
+                const bool clock_only = scanning_.clock_file[0] && !scanning_.directory_day[0];
+                if ((in_scope && !clock_only) || r.start_ms < r.noon_s * 1000) continue;
                 building_->push_back(r);
             }
         }
@@ -240,16 +245,36 @@ bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
 
     StorageScanEntryView entry;
     if (!files_->entry(index_, entry)) {
-        if (!clocks_ && ring_changed_ && !building_->empty()) {
+        if (!clocks_ && ring_changed_) {
             std::sort(building_->begin(), building_->end(), [](const auto &a, const auto &b) {
                 return a.key() < b.key();
             });
             clocks_ = true;
             index_ = 0;
         } else {
+            const bool new_clock = scanning_.clock_file[0];
+            const bool replace_clocks = ring_changed_ && !new_clock && !scanning_.directory_day[0];
+            if (new_clock) {
+                if (staged_clocks_.empty()) {
+                    // The published file disappeared before its read. Reconcile this source.
+                    scanning_.clock_file[0] = scanning_.directory_day[0] = 0;
+                    release();
+                    return true;
+                }
+                auto *old = clock_table(clock_tables_, scanning_.source);
+                if (old) old->append(*staged_clocks_.front());
+                else clock_tables_.push_back(staged_clocks_.front());
+            }
             const size_t originals = building_->size();
             for (size_t i = 0; i < originals; ++i) {
                 auto slice = (*building_)[i];
+                if (!slice.csv_bytes && ring_changed_ &&
+                    (!scanning_.source[0] || !strcmp(scanning_.source, slice.source)) &&
+                    (new_clock || !scanning_.directory_day[0] || !strncmp(scanning_.directory_day, slice.id, 8))) {
+                    ReportRingClockTable::resolve(clock_table(replace_clocks ? staged_clocks_ : clock_tables_,
+                                                              slice.source), slice);
+                    if (slice.start_ms != (*building_)[i].start_ms) slice.planes.reset();
+                }
                 if (!night_window(slice.start_ms / 1000, slice)) continue;
                 if (slice.noon_s != (*building_)[i].noon_s ||
                     slice.next_noon_s != (*building_)[i].next_noon_s) slice.planes.reset();
@@ -263,8 +288,8 @@ bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
             std::sort(building_->begin(), building_->end(), [](const auto &a, const auto &b) {
                 return a.key() == b.key() ? a.noon_s < b.noon_s : a.key() < b.key();
             });
-            // A scoped scan may reread ring clocks. Keep ready tracks when the
-            // immutable source and its night window still identify the same files.
+            // A new clock can move a recording. Reuse prepared tracks only
+            // when the source bytes and their night window still match.
             const auto previous = preparing_ ? preparing_ : published_;
             if (previous) {
                 auto old = previous->begin();
@@ -298,6 +323,13 @@ bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
                 std::sort(by_start.begin(), by_start.end(), [&](size_t a, size_t b) {
                     return (*building_)[a].start_ms < (*building_)[b].start_ms;
                 });
+                if (replace_clocks) {
+                    for (const auto &old : clock_tables_) {
+                        if (scanning_.source[0] && old->source() != scanning_.source)
+                            staged_clocks_.push_back(old);
+                    }
+                    clock_tables_.swap(staged_clocks_);
+                }
                 ring_by_start_.swap(by_start);
                 ring_sources_ = building_;
             }
@@ -390,8 +422,13 @@ bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
     const auto view = read_->view_prepared(prepared_);
     if (view.state == PreparedByteReadState::Retry) return false;
     bool finished = true;
+    if (clocks_ && (!view.valid() || view.length != entry.size)) {
+        release();
+        retry_at_ = now_ms + 10000;
+        return false;
+    }
     if (view.valid()) {
-        if (clocks_) consume_clock(source, view.data, view.length);
+        if (clocks_) stage_clock(source).read(view.data, view.length);
         else finished = consume_file(entry, source, id, view.data, view.length);
     }
     read_->release_prepared(prepared_);
@@ -526,10 +563,6 @@ void ReportOximetryArchive::add_file(const StorageScanEntryView &entry, std::str
     memcpy(r.source, source.data(), source.size());
     if (!r.csv_bytes) {
         r.missing_csv_scan = generation_;
-        // The importer uses SN, or the peer's twelve hex digits without an SN.
-        // Only an explicit clock record can disambiguate a twelve-hex SN.
-        if (source.size() != 12 || source.find_first_not_of("0123456789abcdefABCDEF") != source.npos)
-            strcpy(r.serial, r.source);
         ring_changed_ = true;
     }
 
@@ -538,40 +571,16 @@ void ReportOximetryArchive::add_file(const StorageScanEntryView &entry, std::str
     building_->push_back(r);
 }
 
-void ReportOximetryArchive::consume_clock(std::string_view source, const uint8_t *bytes, size_t length) {
-    LargeJsonAllocator allocator;
-    JsonDocument doc(&allocator);
-    if (deserializeJson(doc, bytes, length)) return;
-    const JsonString names = doc["FileList"].as<JsonString>();
-    if (names.isNull() || !doc["utc_ms"].is<int64_t>() ||
-        !doc["ring_minus_utc_s"].is<int64_t>()) return;
-    const int64_t utc = doc["utc_ms"];
-    const int64_t delta = doc["ring_minus_utc_s"];
-    if (utc < 1704067200000LL || utc > 4102444800000LL ||
-        delta < -3155760000LL || delta > 3155760000LL) return;
-    const std::string_view list(names.c_str(), names.size());
+ReportRingClockTable *ReportOximetryArchive::clock_table(const ClockTables &tables, std::string_view source) {
+    for (const auto &table : tables)
+        if (table->source() == source) return table.get();
+    return nullptr;
+}
 
-    // Membership is stronger evidence than comparing wall times across a
-    // backward step. A later sync must never reinterpret an already listed file.
-    for (auto &recording : *building_) {
-        if (recording.csv_bytes || source != recording.source) continue;
-        const char *peer = doc["ble"] | "";
-        const char *serial = doc["serial"] | "";
-        if (strlen(peer) == 17 && strspn(peer, "0123456789abcdefABCDEF:") == 17)
-            strcpy(recording.peer, peer);
-        if (oximetry_source_valid(serial) && source == serial) strcpy(recording.serial, serial);
-        if (recording.listed && recording.observation_ms <= utc) continue;
-        const auto pos = list.find(recording.id);
-        const bool listed = pos != list.npos && (!pos || list[pos-1] == ',') &&
-            (pos + 14 == list.size() || list[pos+14] == ',');
-        if (!listed && (recording.listed || recording.local_start_s >= utc / 1000 ||
-                        recording.wall_s - delta >= utc / 1000)) continue;
-        if (recording.observation_ms && recording.listed == listed &&
-            recording.observation_ms <= utc) continue;
-        recording.listed = listed;
-        recording.observation_ms = utc;
-        recording.start_ms = (recording.wall_s - delta) * 1000;
-    }
+ReportRingClockTable &ReportOximetryArchive::stage_clock(std::string_view source) {
+    if (auto *table = clock_table(staged_clocks_, source)) return *table;
+    staged_clocks_.push_back(std::allocate_shared<ReportRingClockTable>(LargeAllocator<ReportRingClockTable>(), source));
+    return *staged_clocks_.back();
 }
 
 }  // namespace aircannect

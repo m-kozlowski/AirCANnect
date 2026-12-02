@@ -401,7 +401,9 @@ void ExportCoordinator::poll_idle_backfill(
 
         ExportRequest work{id, ExportOperation::Sync,
             supplement ? ExportReason::Oximetry : ExportReason::IdleBackfill};
-        if (supplement && !reconcile)
+        // A clock arriving with a file can redate older recordings of its
+        // source. The directory day bounds discovery, not export reconciliation.
+        if (supplement && !reconcile && !pending_oximetry_.clock_file[0])
             copy_cstr(work.day, sizeof(work.day), pending_oximetry_.directory_day);
         if (task_->request(work)) {
             if (supplement) {
