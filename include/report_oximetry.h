@@ -73,7 +73,7 @@ public:
     bool scan_pending() const { return offsets_dirty_ || pending_.pending || scanning_.pending; }
     bool tracks_pending() const { return prepare_pending_; }
     bool poll(uint32_t now_ms, const NightCatalog *nights = nullptr);
-    void night_offsets_changed() { offsets_dirty_ = true; }
+    void night_offsets_changed(int64_t start_ms = INT64_MIN, int64_t end_ms = INT64_MAX);
     bool poll_signals(uint32_t now_ms, bool background_allowed);
     void pause_signals();
     const auto &ring_sources() const { return ring_sources_; }
@@ -110,6 +110,8 @@ private:
     std::optional<ReportOximetryRecording> active_track_;
     bool active_manifest_ = false;
     std::shared_ptr<const ReportOximetryCatalog> ring_sources_;
+    std::vector<size_t, LargeAllocator<size_t>> ring_by_start_;
+    int64_t offset_start_ms_ = 0, offset_end_ms_ = 0;
     std::shared_ptr<const ReportOximetryCatalog> originals_;
     ReportOximetryChange pending_{true, true}, scanning_;
     uint32_t generation_ = 0, retry_at_ = 0;

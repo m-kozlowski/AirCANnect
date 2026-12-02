@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "night_catalog_store_service.h"
+#include "report_catalog_changes.h"
 #include "storage_space_policy.h"
 
 #ifdef ARDUINO
@@ -36,14 +37,12 @@ void ReportGenerationCleanup::publish(
     bool changed = !catalog_ || !catalog || catalog_->size() != catalog->size();
     try {
         if (catalog_) retired_.push_back(catalog_);
-        for (size_t i = 0; catalog && i < catalog->size(); ++i) {
-            const auto &next = *catalog->record(i);
-            const auto *previous = catalog_ ? catalog_->find(next.sleep_day) : nullptr;
-            if (!previous || previous->generation != next.generation) {
-                pending_.push_back(next.sleep_day);
+        visit_report_catalog_changes(catalog_.get(), catalog.get(),
+            [&](const auto *previous, const auto *next) {
+                if (!next || (previous && previous->generation == next->generation)) return;
+                pending_.push_back(next->sleep_day);
                 changed = true;
-            }
-        }
+            });
     } catch (const std::bad_alloc &) {
         // Losing reader tracking must never make a directory eligible.
         tracking_failed_ = true;

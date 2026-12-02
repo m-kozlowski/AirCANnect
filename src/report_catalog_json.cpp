@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "large_json_allocator.h"
+#include "report_catalog_changes.h"
 #include "report_night_summary.h"
 #include "report_oximetry_signals.h"
 
@@ -226,8 +227,24 @@ std::shared_ptr<const ReportCatalogJson> build_report_catalog_json(
     next->oximetry = std::move(oximetry);
     next->generation = generation;
 
-    if (previous && previous->catalog == next->catalog && previous->store == next->store) {
-        next->therapy_days = previous->therapy_days;
+    if (previous) {
+        std::shared_ptr<ReportCalendarDays> revised;
+        const auto update = [&](SleepDayId day, const NightCatalogRecord *night) {
+            const bool present = night && visible(*next, *night);
+            if (previous->therapy_days->contains(day) == present) return;
+            if (!revised) revised = std::allocate_shared<ReportCalendarDays>(
+                LargeAllocator<ReportCalendarDays>(), *previous->therapy_days);
+            revised->set(day, present);
+        };
+
+        visit_report_catalog_changes(previous->catalog.get(), next->catalog.get(),
+            [&](const auto *a, const auto *b) { update((b ? b : a)->sleep_day, b); });
+        visit_report_catalog_changes(previous->store.get(), next->store.get(),
+            [&](const auto *a, const auto *b) {
+                const auto day = (b ? b : a)->sleep_day;
+                update(day, next->catalog->find(day));
+            });
+        next->therapy_days = revised ? revised : previous->therapy_days;
     } else {
         auto days = std::allocate_shared<ReportCalendarDays>(LargeAllocator<ReportCalendarDays>());
         for (size_t i = next->catalog->size(); i > 0; --i) {

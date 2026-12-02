@@ -15,6 +15,7 @@
 #include "large_scratch_array.h"
 #include "night_catalog_builder.h"
 #include "night_catalog_capture.h"
+#include "report_catalog_changes.h"
 #include "report_fallback_artifact.h"
 #include "report_generation_cleanup.h"
 #include "storage_space_policy.h"
@@ -986,8 +987,20 @@ struct ReportTask::Runtime {
         observe_catalog_generation(generation);
         catalog_generation = monotonic_generation(
             generation, catalog_generation);
+        bool reconcile_store = !catalog || discover_stored_nights;
+        visit_report_catalog_changes(catalog.get(), next.get(),
+            [&](const NightCatalogRecord *old, const NightCatalogRecord *row) {
+                if (!row) reconcile_store = true;
+                const bool was = old && old->timezone_offset_valid;
+                const bool now = row && row->timezone_offset_valid;
+                if (was && now && old->timezone_offset_minutes == row->timezone_offset_minutes &&
+                    old->day_start_ms == row->day_start_ms && old->day_end_ms == row->day_end_ms) return;
+
+                if (was) oximetry_archive.night_offsets_changed(old->day_start_ms, old->day_end_ms);
+                if (now) oximetry_archive.night_offsets_changed(row->day_start_ms, row->day_end_ms);
+            });
+
         catalog = std::move(next);
-        oximetry_archive.night_offsets_changed();
         oximetry_clock_catalog_ready = true;
         display_summary = build_display_report_summary(*catalog);
         engine.publish_catalog(catalog);
@@ -997,7 +1010,7 @@ struct ReportTask::Runtime {
                 NightCatalogSummarySnapshot::from_catalog(*catalog));
         }
 
-        if (store_catalog) {
+        if (store_catalog && reconcile_store) {
             std::shared_ptr<const ReportSignalStoreCatalog> reconciled =
                 ReportSignalStoreCatalogBuilder::reconcile(
                     store_catalog, *catalog);
@@ -1006,7 +1019,7 @@ struct ReportTask::Runtime {
             } else {
                 record_failure("reconcile_metadata", "report_store_catalog_alloc_failed");
             }
-        } else {
+        } else if (!store_catalog) {
             store_catalog = ReportSignalStoreCatalogBuilder::build(
                 nullptr, 0);
         }
@@ -4548,7 +4561,8 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
 #endif
                 runtime.accept_catalog(refreshed_catalog,
                                        runtime.refresh_generation,
-                                       !runtime.refresh_rollover);
+                                       !runtime.refresh_rollover && (!runtime.refresh_target.valid() ||
+                                           runtime.store_catalog_load_pending || runtime.store_catalog_loader.status().active()));
                 if (!runtime.refresh_install_complete) {
                     runtime.pending_catalog_save = runtime.catalog;
                     runtime.pending_catalog_save_generation = runtime.catalog_generation;

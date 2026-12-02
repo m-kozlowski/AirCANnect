@@ -39,6 +39,7 @@ public:
     size_t size() const { return record_count_; }
     size_t storage_bytes() const;
     const ReportSignalStoreCatalogRecord *record(size_t index) const;
+    const ReportSignalStoreCatalogRecord *contiguous_records(size_t index, size_t &count) const;
 
     const ReportSignalStoreCatalogRecord *find(
         SleepDayId sleep_day) const;

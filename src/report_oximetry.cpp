@@ -154,6 +154,7 @@ void ReportOximetryArchive::reset() {
     active_track_.reset();
     preparing_.reset();
     ring_sources_.reset();
+    decltype(ring_by_start_)().swap(ring_by_start_);
     originals_.reset();
     prepare_pending_ = offsets_dirty_ = false;
     signal_retry_at_ = 0;
@@ -171,12 +172,22 @@ bool ReportOximetryArchive::poll(uint32_t now_ms, const NightCatalog *nights) tr
     return false;
 }
 
+void ReportOximetryArchive::night_offsets_changed(int64_t start_ms, int64_t end_ms) {
+    if (start_ms >= end_ms) return;
+    offset_start_ms_ = offsets_dirty_ ? std::min(offset_start_ms_, start_ms) : start_ms;
+    offset_end_ms_ = offsets_dirty_ ? std::max(offset_end_ms_, end_ms) : end_ms;
+    offsets_dirty_ = true;
+}
+
 bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
     if (offsets_dirty_ && ring_sources_) {
         std::shared_ptr<ReportOximetryCatalog> revised;
-        for (size_t i = 0; i < ring_sources_->size(); ++i) {
+        const auto first = std::lower_bound(ring_by_start_.begin(), ring_by_start_.end(), offset_start_ms_,
+            [&](size_t i, int64_t start) { return (*ring_sources_)[i].start_ms < start; });
+        for (auto it = first; it != ring_by_start_.end(); ++it) {
+            const auto i = *it;
             const auto &r = (*ring_sources_)[i];
-            if (r.csv_bytes) continue;
+            if (r.start_ms >= offset_end_ms_) break;
             const auto offset = ring_offset(r.start_ms, nights);
             if (r.offset_minutes == offset) continue;
             if (!revised) revised = std::allocate_shared<ReportOximetryCatalog>(
@@ -280,7 +291,16 @@ bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
             manifest_only_ = true;
             signal_retry_at_ = 0;
             resolve_oximetry_devices(*building_);
-            if (ring_changed_) ring_sources_ = building_;
+            if (ring_changed_) {
+                decltype(ring_by_start_) by_start;
+                for (size_t i = 0; i < building_->size(); ++i)
+                    if (!(*building_)[i].csv_bytes) by_start.push_back(i);
+                std::sort(by_start.begin(), by_start.end(), [&](size_t a, size_t b) {
+                    return (*building_)[a].start_ms < (*building_)[b].start_ms;
+                });
+                ring_by_start_.swap(by_start);
+                ring_sources_ = building_;
+            }
             originals_ = building_;
             published_ = std::move(building_);
             scanning_ = {};

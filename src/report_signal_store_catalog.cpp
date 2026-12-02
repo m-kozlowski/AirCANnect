@@ -63,10 +63,18 @@ size_t ReportSignalStoreCatalog::block_for(SleepDayId day) const {
 }
 
 const ReportSignalStoreCatalogRecord *ReportSignalStoreCatalog::record(size_t index) const {
+    size_t count;
+    return contiguous_records(index, count);
+}
+
+const ReportSignalStoreCatalogRecord *ReportSignalStoreCatalog::contiguous_records(
+    size_t index, size_t &count) const {
+    count = 0;
     if (index >= size()) return nullptr;
     auto b = std::upper_bound(blocks_.begin(), blocks_.end(), index,
         [](size_t i, const Block &block) { return i < block.first; });
     --b;
+    count = b->rows->size() - (index - b->first);
     return &(*b->rows)[index - b->first];
 }
 

@@ -220,6 +220,7 @@ public:
     size_t unresolved_history_nights() const { return unresolved_history_nights_; }
 
     const NightCatalogRecord *record(size_t index) const;
+    const NightCatalogRecord *contiguous_records(size_t index, size_t &count) const;
     const NightCatalogRecord *find(SleepDayId sleep_day) const;
     const NightCatalogTimeRange *sessions(const NightCatalogRecord &record,
                                           size_t &count) const;

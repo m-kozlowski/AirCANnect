@@ -387,8 +387,14 @@ bool NightCatalog::allocate(size_t record_count,
 }
 
 const NightCatalogRecord *NightCatalog::record(size_t index) const {
+    size_t count;
+    return contiguous_records(index, count);
+}
+
+const NightCatalogRecord *NightCatalog::contiguous_records(size_t index, size_t &count) const {
+    count = 0;
+    if (index >= record_count_) return nullptr;
     if (!blocks_.empty()) {
-        if (index >= record_count_) return nullptr;
         size_t low = 0;
         size_t high = blocks_.size();
         while (low + 1 < high) {
@@ -397,9 +403,10 @@ const NightCatalogRecord *NightCatalog::record(size_t index) const {
             else high = mid;
         }
         const auto &block = blocks_[low];
-        return block.owner->record(index - block.first_record);
+        return block.owner->contiguous_records(index - block.first_record, count);
     }
-    return index < record_count_ ? &records_[index] : nullptr;
+    count = record_count_ - index;
+    return &records_[index];
 }
 
 const NightCatalogRecord *NightCatalog::find(SleepDayId sleep_day) const {
