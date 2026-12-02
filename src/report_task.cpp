@@ -1280,7 +1280,7 @@ struct ReportTask::Runtime {
     // Only park a completed pass. A false poll from an owner waiting on I/O
     // or admission is not proof of quiescence.
     bool completed_pass() {
-        if (!catalog || idle_cursor < catalog->size() || idle_pass_failed ||
+        if (!catalog || tile_cursor < catalog->size() || idle_pass_failed ||
             catalog_load_pending || store_catalog_load_pending || layout_retry_at_ms ||
             catalog_store.cleanup_pending() || capture_sources_pending || capture_build.valid() ||
             compression_wait_bytes || status_pending || presentation_pending ||
@@ -1404,6 +1404,7 @@ struct ReportTask::Runtime {
     void reset_background_pass() {
         cancel_signal_tile_backfill();
         idle_cursor = 0;
+        tile_cursor = 0;
         idle_retry_at_ms = 0;
         idle_pass_failed = false;
         idle_generation = increment_generation(idle_generation);
@@ -2065,7 +2066,9 @@ struct ReportTask::Runtime {
             return false;
         }
 
-        if (idle_cursor >= catalog->size()) {
+        const bool building = idle_cursor < catalog->size();
+        size_t &cursor = building ? idle_cursor : tile_cursor;
+        if (cursor >= catalog->size()) {
             if (!idle_pass_failed ||
                 !deadline_due(now_ms, idle_retry_at_ms)) {
                 return false;
@@ -2078,35 +2081,43 @@ struct ReportTask::Runtime {
             return false;
         }
 
-        const NightCatalogRecord *night = catalog->record(idle_cursor);
+        const NightCatalogRecord *night = catalog->record(cursor);
         if (night && layout_blocked(night->sleep_day)) {
-            ++idle_cursor;
+            ++cursor;
             return true;
         }
         if (night && night->unresolved_history) {
-            ++idle_cursor;
+            ++cursor;
+            if (!building) return true;
             record_failure("build_background", "report_history_time_unresolved", night->sleep_day);
             return true;
         }
         if (!night || !night->sleep_day.valid() ||
             !night->source_revision.valid()) {
-            ++idle_cursor;
+            ++cursor;
+            if (!building) return true;
             record_failure("queue_background", "report_catalog_night_invalid",
                            night ? night->sleep_day : SleepDayId{});
             return true;
         }
-        if (store_catalog &&
-            store_catalog->ready(night->sleep_day, night->source_revision)) {
+        const bool ready = store_catalog &&
+            store_catalog->ready(night->sleep_day, night->source_revision);
+        if ((building && ready) || (!building && !ready)) {
+            ++cursor;
+            return true;
+        }
+
+        if (!building) {
             const ReportSignalStoreCatalogRecord *stored =
                 store_catalog->find(night->sleep_day);
             if (stored && ReportSignalTile::cache_complete(stored->compression_version)) {
-                ++idle_cursor;
+                ++tile_cursor;
                 return true;
             }
             const auto space = storage_status ? storage_status->space_snapshot() : StorageSpaceSnapshot{};
             if (activity.storage_low_space || !space.fits(1, StorageSpacePolicy::CompressionReserve)) {
                 defer_compression(StorageSpacePolicy::CompressionReserve + 1);
-                ++idle_cursor;
+                ++tile_cursor;
                 return true;
             }
             const auto *metadata = store_catalog->cached(night->sleep_day);
@@ -2122,11 +2133,11 @@ struct ReportTask::Runtime {
             if (!space.fits(cost, StorageSpacePolicy::CompressionReserve)) {
                 defer_compression(cost > UINT64_MAX - StorageSpacePolicy::CompressionReserve
                     ? UINT64_MAX : cost + StorageSpacePolicy::CompressionReserve);
-                ++idle_cursor;
+                ++tile_cursor;
                 return true;
             }
             if (!signal_tile_backfill.start(*metadata, idle_generation)) {
-                ++idle_cursor;
+                ++tile_cursor;
                 idle_pass_failed = true;
                 idle_retry_at_ms = now_ms + MATERIALIZE_RETRY_MS;
                 record_failure("compress_background", "report_tile_start_failed",
@@ -2179,7 +2190,7 @@ struct ReportTask::Runtime {
         if (metadata.metadata) accept_store_metadata(metadata);
 
         signal_tile_backfill_started = false;
-        ++idle_cursor;
+        ++tile_cursor;
         if (signal_tile_backfill.deferred()) {
             const auto space = storage_status ? storage_status->space_snapshot() : StorageSpaceSnapshot{};
             defer_compression(space.known
@@ -2570,10 +2581,10 @@ struct ReportTask::Runtime {
             // A foreground build may publish behind the idle pass's cursor.
             const auto *saved = store_catalog ? store_catalog->find(completed_day) : nullptr;
             size_t index;
-            if (idle_cursor && saved && !ReportSignalTile::cache_complete(saved->compression_version) &&
-                catalog && catalog->find(completed_day, &index) && index < idle_cursor) {
+            if (tile_cursor && saved && !ReportSignalTile::cache_complete(saved->compression_version) &&
+                catalog && catalog->find(completed_day, &index) && index < tile_cursor) {
                 cancel_signal_tile_backfill();
-                idle_cursor = index;
+                tile_cursor = index;
             }
         } else if (completion.outcome.disposition !=
                    OperationDisposition::Cancelled) {
@@ -2606,14 +2617,14 @@ struct ReportTask::Runtime {
                 ReportRequestPriority::Foreground &&
             (deferred || completion.outcome.disposition !=
                 OperationDisposition::Cancelled)) {
-            const NightCatalogRecord *current =
-                catalog && idle_cursor < catalog->size()
-                    ? catalog->record(idle_cursor) : nullptr;
+            const bool building = catalog && idle_cursor < catalog->size();
+            size_t &cursor = building ? idle_cursor : tile_cursor;
+            const auto *current = catalog && cursor < catalog->size() ? catalog->record(cursor) : nullptr;
             if (current && current->sleep_day == completed_day) {
                 const auto *stored = store_catalog ? store_catalog->find(completed_day) : nullptr;
-                if (!succeeded || !stored ||
+                if (building || !succeeded || !stored ||
                     ReportSignalTile::cache_complete(stored->compression_version)) {
-                    ++idle_cursor;
+                    ++cursor;
                 }
             }
             if (!succeeded && !retained && !deferred) {
@@ -3297,6 +3308,7 @@ struct ReportTask::Runtime {
     uint8_t store_catalog_load_retry_attempt = 0;
 
     size_t idle_cursor = 0;
+    size_t tile_cursor = 0;
     bool signal_tile_backfill_started = false;
     uint64_t compression_wait_bytes = 0;
     uint32_t idle_generation = 0x80000000u;
