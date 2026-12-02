@@ -881,11 +881,8 @@ void ReportHttpController::poll() {
             version_changed = !current || !current->oximetry;
             if (!version_changed && current->oximetry != entry.archive) {
                 const auto &previous = *entry.recording;
-                version_changed = std::none_of(current->oximetry->begin(), current->oximetry->end(),
-                    [&](const auto &r) { return r.planes && r.key() == previous.key() &&
-                        r.noon_s == previous.noon_s && r.next_noon_s == previous.next_noon_s &&
-                        r.start_ms == previous.start_ms &&
-                        r.modified == previous.modified && r.size() == previous.size(); });
+                const auto *r = current->recording(previous.source, previous.id, previous.noon_s);
+                version_changed = !r || !r->planes || !r->same_track(previous);
             }
         } else {
             const ReportNightQuery current = report_task_->query_night(entry.sleep_day);
@@ -1222,39 +1219,42 @@ void ReportHttpController::send_summary(
         }
         return;
     }
-    if (request_etag_matches(request, summary->etag)) {
-        send_not_modified(request, summary->etag, {}, 0);
+    const auto view = request->hasArg("month") ? ReportSummaryView::Month :
+                      request->hasArg("trend") ? ReportSummaryView::Trend : ReportSummaryView::Night;
+    SleepDayId day;
+    if (unsigned(request->hasArg("month")) + request->hasArg("trend") + request->hasArg("night") > 1 ||
+        (view == ReportSummaryView::Month && !SleepDayId::from_yyyymmdd(request->arg("month").c_str(), day)) ||
+        (view == ReportSummaryView::Trend && !SleepDayId::from_yyyymmdd(request->arg("trend").c_str(), day)) ||
+        (request->hasArg("night") && !parse_sleep_day(request, day))) {
+        send_json_error(request, 400, "bad_report_date");
         return;
     }
-
-    std::shared_ptr<ReportCatalogJsonReader> reader;
-    try {
-        reader = std::allocate_shared<ReportCatalogJsonReader>(
-            LargeAllocator<ReportCatalogJsonReader>(), summary);
-    } catch (const std::bad_alloc &) {
+    const auto page = summary->page(day, view);
+    if (!page) {
         send_json_error(request, 503, "response_alloc");
         return;
     }
-    if (!reader || !reader->valid()) {
-        send_json_error(request, 503, "response_alloc");
+    if (request_etag_matches(request, page->etag)) {
+        send_not_modified(request, page->etag, {}, 0);
         return;
     }
 
     AsyncWebServerResponse *response = new (std::nothrow)
         AsyncPreparedResponse(
             "application/json",
-            summary->length(),
-            [reader](uint8_t *buffer,
-                     size_t max_length,
-                     size_t offset) -> size_t {
-                return reader->read(buffer, max_length, offset);
+            page->bytes.size(),
+            [page](uint8_t *buffer, size_t capacity, size_t offset) -> size_t {
+                if (offset >= page->bytes.size()) return 0;
+                const auto count = std::min(capacity, page->bytes.size() - offset);
+                memcpy(buffer, page->bytes.data() + offset, count);
+                return count;
             });
     if (!response) {
         send_json_error(request, 503, "response_alloc");
         return;
     }
 
-    add_common_headers(response, summary->etag, {}, 0);
+    add_common_headers(response, page->etag, {}, 0);
     request->send(response);
 }
 
@@ -1361,11 +1361,8 @@ void ReportHttpController::send_plot(AsyncWebServerRequest *request) {
             send_json_error(request, 400, "bad_signal_request");
             return;
         }
-        const auto &files = *summary->oximetry;
-        const auto file = std::find_if(files.begin(), files.end(), [&](const auto &r) {
-            return source == r.source && id == r.id && slice == r.day;
-        });
-        if (file == files.end() || file->modified != modified || file->start_ms != int64_t(start) ||
+        const auto *file = summary->recording(source.c_str(), id.c_str(), noon / 1000);
+        if (!file || slice != file->day || file->modified != modified || file->start_ms != int64_t(start) ||
             file->size() != size || file->noon_s * 1000 != int64_t(noon) ||
             file->next_noon_s * 1000 != int64_t(end) || !file->planes) {
             send_json_error(request, 409, "report_version_changed");

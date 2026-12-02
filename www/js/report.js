@@ -40,25 +40,8 @@
         AirCANnect.format.pad2(date.getDate());
     }
 
-    function reportNightsNewestFirst() {
-      const nights = reportSummary && Array.isArray(reportSummary.nights) ?
-        reportSummary.nights.slice() : [];
-      if (reportViewMode === "night") {
-        const known = new Set(nights.map(n => n.id));
-        for (const r of reportSummary?.oximetry || []) {
-          if (known.has(r.day)) continue;
-          known.add(r.day);
-          nights.push({id:r.day, start:r.noon, end:r.next_noon, sessions:[], oximetryOnly:true});
-        }
-      }
-      nights.sort((a, b) => Number(b.start || 0) - Number(a.start || 0));
-      return nights;
-    }
-
     function selectedReportNight() {
-      const nights = reportNightsNewestFirst();
-      return nights.find((night) => String(night.id) === reportSelectedNightId) ||
-        nights[0] || null;
+      return reportSummary?.nights[0] || null;
     }
 
     function startOfMonth(ms) {
@@ -68,24 +51,23 @@
 
     function pickReportNight(id) {
       reportSelectedNightId = String(id);
+      cancelReportRequests();
       closeReportCalendar();
-      loadSelectedReportNight();
+      resetReportData();
+      const preview = reportTrendByDay.get(reportSelectedNightId);
+      reportSummary = {nights: [{id: reportSelectedNightId, ...preview}], oximetry: []};
+      renderReportSummary();
+      updateReportZoomControls();
+      loadReportSummary(true);
     }
 
     function stepReportNight(delta) {
-      const nights = reportNightsNewestFirst();
-      if (!nights.length) return;
-      const current = selectedReportNight();
-      let index = nights.findIndex((night) => night.id === current?.id);
-      if (index < 0) index = 0;
-      const next = index + delta;
-      if (next < 0 || next >= nights.length) return;
-      pickReportNight(nights[next].id);
+      const next = delta > 0 ? reportSummary?.older : reportSummary?.newer;
+      if (next) pickReportNight(next);
     }
 
     function selectLatestReportNight() {
-      const nights = reportNightsNewestFirst();
-      if (nights.length) pickReportNight(nights[0].id);
+      if (reportSummary?.latest) pickReportNight(reportSummary.latest);
     }
 
     function normalizeReportChartPreferences(stored) {
@@ -481,7 +463,9 @@
         return;
       }
       const selected = selectedReportNight();
-      reportCalView = startOfMonth(selected ? selected.start : Date.now());
+      reportCalView = selected ? new Date(+selected.id.slice(0, 4), +selected.id.slice(4, 6) - 1, 1)
+        : startOfMonth(Date.now());
+      loadReportCalendar();
       renderReportCalendar();
       positionReportCalendar();
       pop.classList.add("open");
@@ -509,7 +493,22 @@
       if (!reportCalView) reportCalView = startOfMonth(Date.now());
       reportCalView = new Date(reportCalView.getFullYear(),
                               reportCalView.getMonth() + delta, 1);
+      loadReportCalendar();
       renderReportCalendar();
+    }
+
+    async function loadReportCalendar() {
+      const month = reportCalView;
+      const id = String(month.getFullYear()) + AirCANnect.format.pad2(month.getMonth() + 1) + "01";
+      reportCalendarRows = [];
+      try {
+        const {body} = await fetchReportPage("?month=" + id);
+        if (reportCalView !== month) return;
+        reportCalendarRows = body?.calendar || [];
+        renderReportCalendar();
+      } catch (error) {
+        if (reportCalView === month) AirCANnect.ui.message("reportMsg", i18n.error(error), false, true);
+      }
     }
 
     function renderReportCalendar() {
@@ -523,12 +522,7 @@
       }).format(reportCalView));
 
       const byDay = {};
-      reportNightsNewestFirst().forEach((night) => {
-        const date = new Date(Number(night.start));
-        if (date.getFullYear() === year && date.getMonth() === month) {
-          byDay[date.getDate()] = night;
-        }
-      });
+      for (const night of reportCalendarRows) byDay[Number(night.id.slice(-2))] = night;
       const selected = selectedReportNight();
       const selId = selected ? String(selected.id) : "";
 
@@ -759,11 +753,49 @@
         let settled = false;
         const finish = (db) => { settled = true; resolve(db); };
         try {
-          const request = window.indexedDB.open("aircannect-reports-v1", 1);
-          request.onupgradeneeded = () => {
-            const entries = request.result.createObjectStore("entries", {keyPath: "key"});
-            entries.createIndex("saved", "saved");
-            request.result.createObjectStore("size");
+          const request = window.indexedDB.open("aircannect-reports-v1", 2);
+          request.onupgradeneeded = (event) => {
+            const db = request.result;
+            const pages = db.createObjectStore("pages", {keyPath: "key"});
+            pages.createIndex("saved", "saved");
+
+            if (!event.oldVersion) {
+              db.createObjectStore("entries", {keyPath: "key"}).createIndex("saved", "saved");
+              db.createObjectStore("size");
+              return;
+            }
+
+            const entries = request.transaction.objectStore("entries");
+            const sizes = request.transaction.objectStore("size");
+            const readTotal = sizes.get("total");
+            readTotal.onsuccess = () => {
+              const total = readTotal.result || {bytes: 0, count: 0};
+              const moved = {bytes: 0, count: 0};
+              const remove = (row) => {
+                total.bytes -= row.bytes;
+                total.count--;
+                entries.delete(row.key);
+              };
+
+              const legacy = entries.get("summary");
+              legacy.onsuccess = () => { if (legacy.result) remove(legacy.result); };
+
+              const cursor = entries.openCursor(IDBKeyRange.bound("page:", "page;", false, true));
+              cursor.onsuccess = () => {
+                const item = cursor.result;
+                if (item) {
+                  const row = item.value;
+                  pages.put(row);
+                  moved.bytes += row.bytes;
+                  moved.count++;
+                  remove(row);
+                  item.continue();
+                } else {
+                  sizes.put(total, "total");
+                  sizes.put(moved, "pages");
+                }
+              };
+            };
           };
           request.onerror = request.onblocked = () => finish(null);
           request.onsuccess = () => {
@@ -778,7 +810,7 @@
       return reportCacheOpening;
     }
 
-    async function readReportCache(keys) {
+    async function readReportCache(keys, table = "entries") {
       const values = new Map();
       if (!keys.length) return values;
       const db = await openReportCache();
@@ -786,8 +818,8 @@
 
       return new Promise((resolve) => {
         try {
-          const tx = db.transaction("entries", "readonly");
-          const store = tx.objectStore("entries");
+          const tx = db.transaction(table, "readonly");
+          const store = tx.objectStore(table);
           keys.forEach((key) => {
             const request = store.get(key);
             request.onsuccess = () => {
@@ -800,7 +832,7 @@
       });
     }
 
-    async function writeReportCache(entries) {
+    async function writeReportCache(entries, table = "entries") {
       if (!entries.length) return;
       const db = await openReportCache();
       if (!db) return;
@@ -809,10 +841,14 @@
       // the same transaction so neither byte accounting nor the cap can race.
       return new Promise((resolve) => {
         try {
-          const tx = db.transaction(["entries", "size"], "readwrite");
-          const store = tx.objectStore("entries");
+          const pages = table === "pages";
+          const maxBytes = pages ? REPORT_PAGE_CACHE_MAX_BYTES : REPORT_CACHE_MAX_BYTES;
+          const maxEntries = pages ? REPORT_PAGE_CACHE_MAX_ENTRIES : REPORT_CACHE_MAX_ENTRIES;
+          const totalKey = pages ? "pages" : "total";
+          const tx = db.transaction([table, "size"], "readwrite");
+          const store = tx.objectStore(table);
           const sizeStore = tx.objectStore("size");
-          const sizeRequest = sizeStore.get("total");
+          const sizeRequest = sizeStore.get(totalKey);
           sizeRequest.onsuccess = () => {
             const total = sizeRequest.result || {bytes: 0, count: 0};
             let remaining = entries.length;
@@ -821,14 +857,13 @@
               const cursor = store.index("saved").openCursor();
               cursor.onsuccess = () => {
                 const row = cursor.result;
-                if (row && (total.bytes > REPORT_CACHE_MAX_BYTES ||
-                            total.count > REPORT_CACHE_MAX_ENTRIES)) {
+                if (row && (total.bytes > maxBytes || total.count > maxEntries)) {
                   total.bytes -= row.value.bytes;
                   total.count--;
                   row.delete();
                   row.continue();
                 } else {
-                  sizeStore.put(total, "total");
+                  sizeStore.put(total, totalKey);
                 }
               };
             };
@@ -2804,7 +2839,7 @@
       if (!selected || !/^\d{8}$/.test(selected.id)) return {points: [], mean: null, count: 0};
       const end = Date.UTC(+selected.id.slice(0, 4), +selected.id.slice(4, 6) - 1,
         +selected.id.slice(6, 8));
-      const nights = new Map((reportSummary && reportSummary.nights || []).map((night) => [night.id, night]));
+      const nights = reportTrendByDay;
       const metricIndex = reportMetricTiles.indexOf(metric) - 1;
       const selection = reportSummaryScope === "sessions";
       const overrides = reportSessionTrend?.points;
@@ -3168,7 +3203,7 @@
     }
 
     function canSelectReportSessions(night) {
-      return !!night?.sessions?.length && !night.active;
+      return !!(night?.sessions?.length || night?.has_sessions) && !night.active;
     }
 
     function renderReportViewMode(night) {
@@ -3223,7 +3258,7 @@
         button.setAttribute("aria-pressed", String(Number(button.dataset.value) === reportPeriodDays)));
       AirCANnect.ui.text("reportPeriodRange", reportDayLabel(reportPeriodFirst()) + " – " + reportDayLabel(reportPeriodEnd));
       const next = document.getElementById("reportPeriodNext");
-      if (next) next.disabled = !reportPeriodEnd || reportPeriodEnd >= (reportNightsNewestFirst()[0]?.id || "");
+      if (next) next.disabled = !reportPeriodEnd || reportPeriodEnd >= (reportSummary?.latest_cpap || "");
       AirCANnect.ui.text("reportPeriodCoverage", data ? i18n.message("report.coverage", {
         count: data.nights, days: data.days,
       }) : "");
@@ -3336,7 +3371,7 @@
       reportSessionTrend = {id, index: reportSummary, points, controller};
       const first = reportDayOffset(id, -13);
       const jobs = [];
-      for (const night of reportSummary.nights) {
+      for (const night of reportTrendByDay.values()) {
         if (night.id < first || night.id >= id || night.active) continue;
         const prefs = reportSessionPreferences(night.id);
         if (prefs.scope === "night" && night.report_duration_min != null) continue;
@@ -3428,7 +3463,6 @@
         renderReportPeriod();
         return;
       }
-      const nights = reportNightsNewestFirst();
       const selected = selectedReportNight();
 
       applyReportSessionPreferences(
@@ -3439,21 +3473,18 @@
       if (dateBtn) {
         if (selected) {
           i18n.text(dateBtn, selected.active ? i18n.message("report.recording_date", {
-            date: fmtReportDate(selected.start),
-          }) : fmtReportDate(selected.start));
+            date: reportDayLabel(selected.id),
+          }) : reportDayLabel(selected.id));
         } else {
-          i18n.text(dateBtn, nights.length ? i18n.message("ui.select.night") : i18n.message("report.no_nights"));
+          i18n.text(dateBtn, i18n.message("report.no_nights"));
         }
       }
-      const selIndex = selected ?
-        nights.findIndex((night) => night.id === selected.id) : -1;
       const prevBtn = document.getElementById("reportPrevNight");
       const nextBtn = document.getElementById("reportNextNight");
       const latestBtn = document.getElementById("reportLatestNight");
-      if (prevBtn) prevBtn.disabled = !(selIndex >= 0 &&
-        selIndex < nights.length - 1);
-      if (nextBtn) nextBtn.disabled = !(selIndex > 0);
-      if (latestBtn) latestBtn.disabled = !(selIndex > 0);
+      if (prevBtn) prevBtn.disabled = !reportSummary?.older;
+      if (nextBtn) nextBtn.disabled = !reportSummary?.newer;
+      if (latestBtn) latestBtn.disabled = !reportSummary?.newer;
       const pop = document.getElementById("reportCalPop");
       if (pop && pop.classList.contains("open")) renderReportCalendar();
       const displayable = reportResult &&
@@ -5061,47 +5092,59 @@
       reportPollTimer = setTimeout(() => loadReportSummary(loadNight), 750);
     }
 
-    async function loadReportSummary(loadNight) {
+    async function fetchReportPage(query) {
+      const url = "/api/report/summary" + query;
+      const key = "page:" + url;
+      const saved = (await readReportCache([key], "pages")).get(key);
+      const response = await AirCANnect.http.request(url, conditionalRequestOptions(saved)).catch(() => null);
+      if (response?.status === 202) return {preparing: true};
+      if (response?.status === 200) {
+        const body = await response.json();
+        void writeReportCache([{key, value: {etag: response.headers.get("ETag"), body},
+          bytes: JSON.stringify(body).length * 2}], "pages");
+        return {body};
+      }
+      if (response && response.status !== 304) {
+        const error = AirCANnect.http.responseError(await response.text(), response.status);
+        if (error === "storage_unavailable") throw i18n.failure("report.sd_unmounted");
+        if (response.status !== 503 || error !== "storage_usb") throw i18n.failure(error);
+      }
+      if (!saved) throw i18n.failure("report.index_unavailable");
+      return {body: saved.body, cached: response?.status !== 304};
+    }
+
+    async function loadReportTrend(id) {
+      const serial = ++reportTrendRequest;
+      try {
+        const {body} = await fetchReportPage("?trend=" + id);
+        if (serial !== reportTrendRequest || selectedReportNight()?.id !== id || !body) return;
+        reportTrendEnd = id;
+        reportTrendByDay = new Map(body.trend.map(n => [n.id, n]));
+        updateSessionTrend(null);
+        renderReportSummary();
+      } catch (error) {
+        if (serial === reportTrendRequest && selectedReportNight()?.id === id)
+          AirCANnect.ui.message("reportMsg", i18n.error(error), false, true);
+      }
+    }
+
+    async function loadReportSummary(loadNight, refreshTrend = true) {
+      const request = ++reportIndexRequest;
+      reportIndexNeedsNight ||= loadNight;
       const initialSnapshot = !reportSummary && AirCANnect.snapshots.read("report");
       try {
-        if (!reportSummary) {
-          const saved = (await readReportCache(["summary"])).get("summary");
-          if (saved && Array.isArray(saved.body?.nights)) {
-            reportSummary = saved.body;
-            reportSummaryEtag = saved.etag;
-          }
-        }
-        const headers = {};
-        if (reportSummaryEtag) {
-          headers["If-None-Match"] = reportSummaryEtag;
-        }
-        let response = null;
-        try {
-          response = await AirCANnect.http.request("/api/report/summary",
-            {cache: "no-cache", headers});
-        } catch (_) { /* A saved index remains useful without the device. */ }
-        if (response?.status === 202) {
+        const {body, cached, preparing} = await fetchReportPage(reportSelectedNightId ? "?night=" + reportSelectedNightId : "");
+        if (request !== reportIndexRequest) return;
+        if (preparing) {
           AirCANnect.ui.message("reportMsg", i18n.message("report.preparing_index"), true, true);
           scheduleReportPoll(loadNight);
           return;
         }
-        let cached = !response;
-        if (response?.status === 200) {
-          reportSummary = await response.json();
-          reportSummaryEtag = response.headers.get("ETag") || "";
-          void writeReportCache([{key: "summary", value: {
-            etag: reportSummaryEtag, body: reportSummary,
-          }, bytes: JSON.stringify(reportSummary).length * 2}]);
-        } else if (response && response.status !== 304) {
-          const text = await response.text();
-          const error = AirCANnect.http.responseError(text, response.status);
-          if (error === "storage_unavailable") {
-            throw i18n.failure("report.sd_unmounted");
-          }
-          cached = response.status === 503 && error === "storage_usb";
-          if (!cached) throw i18n.failure(error);
-        }
-        if (!reportSummary) throw i18n.failure("report.index_unavailable");
+        if (reportCurrentNightId && reportCurrentNightId !== body.nights[0]?.id) resetReportData();
+        reportSummary = body;
+        const id = selectedReportNight()?.id;
+        if (reportTrendEnd !== id) reportTrendByDay.clear();
+        if (document.getElementById("reportCalPop")?.classList.contains("open")) loadReportCalendar();
         if (initialSnapshot && !cached) {
           const latest = AirCANnect.snapshots.read("report");
           if (latest.serial !== initialSnapshot.serial && latest.data?.oximetry_revision &&
@@ -5113,12 +5156,17 @@
           "reportMsg", i18n.message("report.browser_copy"), true, true);
 
         renderReportSummary();
-        if (!reportNightsNewestFirst().length) {
+        const open = reportIndexNeedsNight;
+        reportIndexNeedsNight = false;
+        if (!selectedReportNight()) {
           AirCANnect.ui.message("reportMsg", i18n.message("report.no_nights"), true);
           return;
         }
-        if (loadNight) await loadSelectedReportNight();
+        if (reportViewMode === "night" && (refreshTrend || reportTrendEnd !== id)) void loadReportTrend(id);
+        if (open) await loadSelectedReportNight();
       } catch (error) {
+        if (request !== reportIndexRequest) return;
+        reportIndexNeedsNight = false;
         AirCANnect.ui.message("reportMsg", i18n.error(error), false, true);
       }
     }
@@ -5167,7 +5215,7 @@
         const night = selectedReportNight();
         const token = reportLoadToken;
         const files = night && JSON.stringify(nightOximetryFiles(night));
-        void loadReportSummary(false).then(() => {
+        void loadReportSummary(false, false).then(() => {
           if (token !== reportLoadToken || reportViewMode !== "night" || !AirCANnect.pages.isActive("report")) return;
           const next = selectedReportNight();
           if (night?.id !== next?.id || (next && files !== JSON.stringify(nightOximetryFiles(next))))
@@ -5243,11 +5291,12 @@
       if (mode === reportViewMode || !["night", "period"].includes(mode)) return;
       cancelReportRequests();
       reportViewMode = mode;
-      reportPeriodEnd = selectedReportNight()?.id || reportPeriodEnd;
+      const night = selectedReportNight();
+      reportPeriodEnd = (mode === "period" && night?.oximetryOnly ? reportSummary?.latest_cpap : night?.id) || reportPeriodEnd;
       if (reportPeriodResult?.end !== reportPeriodEnd) reportPeriodResult = null;
       renderReportSummary();
       if (mode === "period") loadReportPeriod(true);
-      else loadSelectedReportNight();
+      else loadReportSummary(true);
     });
     AirCANnect.actions.register("report.period-days", (_event, element) => {
       const days = Number(element.dataset.value);
@@ -5295,7 +5344,7 @@
       if (step !== -1 && step !== 1) return;
       cancelReportPeriodRequest();
       const end = reportDayOffset(reportPeriodEnd, step * reportPeriodDays);
-      const latest = reportNightsNewestFirst()[0]?.id;
+      const latest = reportSummary?.latest_cpap;
       reportPeriodEnd = latest && end > latest ? latest : end;
       reportPeriodResult = null;
       renderReportSummary();
@@ -5373,7 +5422,12 @@
     let reportLoadToken = 0;
     let reportLoadAbortController = null;
     let reportNightWaiting = null;
-    let reportSummaryEtag = "";
+    let reportIndexRequest = 0;
+    let reportIndexNeedsNight = false;
+    let reportTrendByDay = new Map();
+    let reportTrendEnd = "";
+    let reportTrendRequest = 0;
+    let reportCalendarRows = [];
     let reportCacheOpening = null;
     let reportOffline = false;
     let reportResult = null;
@@ -5423,6 +5477,8 @@
     const REPORT_RESULT_CLIENT_CACHE_MAX = 8;
     const REPORT_CACHE_MAX_BYTES = 128 * 1024 * 1024;
     const REPORT_CACHE_MAX_ENTRIES = 16384;
+    const REPORT_PAGE_CACHE_MAX_BYTES = 4 * 1024 * 1024;
+    const REPORT_PAGE_CACHE_MAX_ENTRIES = 256;
     const REPORT_MIN_ZOOM_MS = 1000;
     const REPORT_TICK_CHAR_PX = 6.3;  // 10px monospace SVG labels.
     const REPORT_RANGE_DRAG_PX = 3;
