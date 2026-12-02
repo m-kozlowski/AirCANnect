@@ -466,9 +466,7 @@ struct NightCatalogRefreshRuntime {
         build_file_count = 0;
         build_cursor = 0;
         sort.reset();
-        Memory::free(preserve_days);
-        preserve_days = nullptr;
-        preserve_count = 0;
+        preserve_day = {};
 
         previous_source_loader.cancel();
         (void)previous_source_loader.take_snapshot();
@@ -651,8 +649,7 @@ struct NightCatalogRefreshRuntime {
     size_t day_end = 0;
     int64_t day_start_ms = 0;
     int64_t day_end_ms = 0;
-    SleepDayId *preserve_days = nullptr;
-    size_t preserve_count = 0;
+    SleepDayId preserve_day;
 
     uint8_t *read_buffer = nullptr;
     size_t read_buffer_bytes = 0;
@@ -2715,12 +2712,12 @@ bool NightCatalogRefreshService::poll() {
 
         case NightCatalogRefreshRuntime::Phase::Preserve: {
             if (!runtime_->previous_catalog ||
-                runtime_->build_cursor == (runtime_->sweep ? 1 : runtime_->previous_catalog->size())) {
-                if (runtime_->preserve_count == 0) {
+                runtime_->build_cursor != 0) {
+                if (!runtime_->preserve_day.valid()) {
                     runtime_->phase = NightCatalogRefreshRuntime::Phase::Merge;
                 } else if (!runtime_->builder.begin_merge(
                                *runtime_->building_catalog, *runtime_->previous_catalog,
-                               runtime_->preserve_days, runtime_->preserve_count)) {
+                               &runtime_->preserve_day, 1)) {
                     fail("night_catalog_previous_night_preserve_failed", true);
                 } else {
                     runtime_->phase = NightCatalogRefreshRuntime::Phase::WaitMerge;
@@ -2729,12 +2726,10 @@ bool NightCatalogRefreshService::poll() {
             }
 
             // Preserve inaccessible external fallback history, not a partial rebuild.
-            const auto *previous = runtime_->sweep
-                ? runtime_->previous_catalog->find(runtime_->current_day)
-                : runtime_->previous_catalog->record(runtime_->build_cursor);
+            const auto *previous = runtime_->previous_catalog->find(
+                runtime_->sweep ? runtime_->current_day : runtime_->target.sleep_day);
             ++runtime_->build_cursor;
-            if (!previous || (runtime_->target.valid() &&
-                 previous->sleep_day != runtime_->target.sleep_day) ||
+            if (!previous ||
                 (previous->source_flags & NIGHT_CATALOG_SOURCE_SPOOL_FALLBACK) == 0) {
                 return true;
             }
@@ -2755,16 +2750,7 @@ bool NightCatalogRefreshService::poll() {
                 return true;
             }
 
-            if (!runtime_->preserve_days) {
-                runtime_->preserve_days = allocate_large_array<SleepDayId>(
-                    runtime_->sweep ? 1 : runtime_->previous_catalog->size());
-                if (!runtime_->preserve_days) {
-                    fail("night_catalog_previous_night_preserve_failed", true);
-                    return true;
-                }
-            }
-
-            runtime_->preserve_days[runtime_->preserve_count++] = previous->sleep_day;
+            runtime_->preserve_day = previous->sleep_day;
             ++status_.preserved_nights;
 #ifdef ARDUINO
             char day[9] = {};
