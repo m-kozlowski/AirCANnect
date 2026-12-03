@@ -6,8 +6,6 @@
 
 namespace aircannect {
 
-struct ReportCalendarDays;
-struct ReportRecordingDays;
 enum class ReportSummaryView { Night, Month, Trend };
 
 struct ReportSummaryPage {
@@ -20,7 +18,6 @@ struct ReportCatalogJson {
     std::shared_ptr<const ReportSignalStoreCatalog> store;
     std::shared_ptr<const ReportOximetryCatalog> oximetry;
     std::shared_ptr<const ReportCalendarDays> therapy_days;
-    std::shared_ptr<const ReportRecordingDays> recording_days;
     uint64_t oximetry_identity = 0;
     uint32_t generation = 0;
 

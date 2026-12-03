@@ -129,6 +129,28 @@ std::string ReportOximetryRecording::path() const {
            std::string(csv_bytes ? id + 5 : id, 8) + "/" + id + (csv_bytes ? ".csv" : ".bin");
 }
 
+void ReportOximetryCatalog::index_recording_days() {
+    if (empty()) {
+        days_.reset();
+        return;
+    }
+
+    auto index = std::allocate_shared<ReportRecordingDays>(LargeAllocator<ReportRecordingDays>());
+    for (size_t i = 0; i < size(); ++i) {
+        const auto &r = (*this)[i];
+        SleepDayId day;
+        if (!SleepDayId::from_yyyymmdd(r.day, day)) continue;
+        index->days.set(day, true);
+        index->slices.push_back(i);
+        index->max_window_s = std::max(index->max_window_s, r.next_noon_s - r.noon_s);
+    }
+
+    std::sort(index->slices.begin(), index->slices.end(), [&](size_t a, size_t b) {
+        return (*this)[a].noon_s < (*this)[b].noon_s;
+    });
+    days_ = std::move(index);
+}
+
 void ReportOximetryArchive::begin(StorageScanPort &scan, StorageReadPort &read) {
     scan_ = &scan;
     read_ = &read;
@@ -287,6 +309,8 @@ bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
             building_->sort([](const auto &a, const auto &b) {
                 return a.key() == b.key() ? a.noon_s < b.noon_s : a.key() < b.key();
             });
+            building_->index_recording_days();
+
             // A new clock can move a recording. Reuse prepared tracks only
             // when the source bytes and their night window still match.
             const auto previous = preparing_ ? preparing_ : published_;

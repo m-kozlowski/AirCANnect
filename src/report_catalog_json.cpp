@@ -153,57 +153,6 @@ void write_recording(JsonObject row, const ReportOximetryRecording &r) {
 
 }  // namespace
 
-// Nonempty 32-day blocks only. Finding the next available day does not walk
-// the gap, even if a ring has no recording for several years.
-struct ReportCalendarDays {
-    struct Block { int32_t key; uint32_t bits; };
-    std::vector<Block, LargeAllocator<Block>> blocks;
-
-    auto locate(int32_t key) const {
-        return std::lower_bound(blocks.begin(), blocks.end(), key,
-            [](const Block &b, int32_t k) { return b.key < k; });
-    }
-
-    bool contains(SleepDayId day) const {
-        const auto key = day.epoch_days() >> 5;
-        const auto it = locate(key);
-        return it != blocks.end() && it->key == key && (it->bits & (1u << (day.epoch_days() & 31)));
-    }
-
-    void set(SleepDayId day, bool present) {
-        const auto key = day.epoch_days() >> 5;
-        const auto bit = 1u << (day.epoch_days() & 31);
-        auto it = blocks.begin() + (locate(key) - blocks.cbegin());
-        if (it == blocks.end() || it->key != key) {
-            if (present) blocks.insert(it, {key, bit});
-        } else if (present) it->bits |= bit;
-        else if (!(it->bits &= ~bit)) blocks.erase(it);
-    }
-
-    SleepDayId nearest(int32_t epoch, bool forward) const {
-        const auto key = epoch >> 5;
-        auto it = locate(key);
-        uint32_t bits = 0;
-        if (it != blocks.end() && it->key == key) {
-            bits = it->bits & (forward ? UINT32_MAX << (epoch & 31) : UINT32_MAX >> (31 - (epoch & 31)));
-            if (!bits && forward) ++it;
-        }
-        if (!bits) {
-            if (forward && it == blocks.end()) return {};
-            if (!forward && it == blocks.begin()) return {};
-            if (!forward) --it;
-            bits = it->bits;
-        }
-        return day_at(it->key * 32 + (forward ? __builtin_ctz(bits) : 31 - __builtin_clz(bits)));
-    }
-};
-
-struct ReportRecordingDays {
-    ReportCalendarDays days;
-    std::vector<size_t, LargeAllocator<size_t>> slices;
-    int64_t max_window_s = 0;
-};
-
 const ReportOximetryRecording *ReportCatalogJson::recording(std::string_view source, std::string_view id,
                                                            int64_t noon_s) const {
     if (!oximetry) return nullptr;
@@ -252,34 +201,17 @@ std::shared_ptr<const ReportCatalogJson> build_report_catalog_json(
         next->therapy_days = std::move(days);
     }
 
-    if (previous && next->oximetry == previous->oximetry) {
-        next->recording_days = previous->recording_days;
-        next->oximetry_identity = previous->oximetry_identity;
-    } else {
-        auto index = std::allocate_shared<ReportRecordingDays>(LargeAllocator<ReportRecordingDays>());
-        if (next->oximetry) {
-            const auto &files = *next->oximetry;
-            for (size_t i = 0; i < files.size(); ++i) {
-                SleepDayId day;
-                if (!SleepDayId::from_yyyymmdd(files[i].day, day)) continue;
-                index->days.set(day, true);
-                index->slices.push_back(i);
-                index->max_window_s = std::max(index->max_window_s, files[i].next_noon_s - files[i].noon_s);
-            }
-            std::sort(index->slices.begin(), index->slices.end(), [&](size_t a, size_t b) {
-                return files[a].noon_s < files[b].noon_s;
-            });
-        }
-        next->oximetry_identity = recording_identity(next->oximetry.get());
-        next->recording_days = std::move(index);
-    }
+    next->oximetry_identity = previous && next->oximetry == previous->oximetry
+        ? previous->oximetry_identity : recording_identity(next->oximetry.get());
     return next;
 } catch (const std::bad_alloc &) { return {}; }
 
 std::shared_ptr<const ReportSummaryPage> ReportCatalogJson::page(SleepDayId anchor, ReportSummaryView view) const try {
     LargeJsonAllocator allocator;
     JsonDocument doc(&allocator);
-    const auto &ox = *recording_days;
+    const ReportRecordingDays empty;
+    const auto *days = oximetry ? oximetry->recording_days() : nullptr;
+    const auto &ox = days ? *days : empty;
     auto nearest = [&](int32_t epoch, bool forward) {
         const auto a = therapy_days->nearest(epoch, forward), b = ox.days.nearest(epoch, forward);
         if (!a.valid()) return b;

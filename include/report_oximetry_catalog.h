@@ -12,11 +12,18 @@
 #include "board_oximetry.h"
 #include "large_allocator.h"
 #include "oximetry_archive.h"
+#include "report_calendar_days.h"
 #include "ring_bin_layout.h"
 
 namespace aircannect {
 
 struct ReportOximetryPlanes;
+
+struct ReportRecordingDays {
+    ReportCalendarDays days;
+    std::vector<size_t, LargeAllocator<size_t>> slices;
+    int64_t max_window_s = 0;
+};
 
 struct ReportOximetryRecording : OximetryCsv::Header {
     char source[33]{};
@@ -114,6 +121,11 @@ public:
     const_iterator begin() const { return {*this, 0}; }
     const_iterator end() const { return {*this, static_cast<std::ptrdiff_t>(size_)}; }
 
+    // Built after the scan assigns final row positions and civil noon windows.
+    // Updating track availability does not change either.
+    void index_recording_days();
+    const ReportRecordingDays *recording_days() const { return days_.get(); }
+
     const_iterator find_slice(std::string_view source, std::string_view id, int64_t noon) const {
         const auto key = std::make_pair(std::make_pair(source, id), noon);
         const auto it = std::lower_bound(begin(), end(), key,
@@ -158,6 +170,7 @@ private:
 
     std::vector<BlockPtr, LargeAllocator<BlockPtr>> blocks_;
     size_t size_ = 0;
+    std::shared_ptr<const ReportRecordingDays> days_;
 };
 
 void resolve_oximetry_devices(ReportOximetryCatalog &catalog);
