@@ -597,8 +597,8 @@ ReportSignalStoreMetadata ReportSignalStoreNightCodec::repair_date(
     view.night.flags &= ~REPORT_SIGNAL_STORE_NIGHT_TIME_UNRESOLVED;
     if (revision != saved.view.night.source_revision &&
         view.night.compression_version > ReportSignalTile::FlatOverviewVersion) {
-        view.night.compression_version = 0;
-        put_le16(bytes->data() + 94, 0);
+        view.night.compression_version = REPORT_SIGNAL_STORE_PLANES_ONLY;
+        put_le16(bytes->data() + 94, view.night.compression_version);
     }
 
     put_le32(bytes->data() + 16, day.epoch_days());

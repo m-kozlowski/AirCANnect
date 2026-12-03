@@ -213,8 +213,24 @@ bool ReportGenerationCleanup::poll(bool allowed, uint32_t now_ms,
             (status.id == delete_id_ && status.state == StorageDeleteState::Deleting)) {
             return false;
         }
+        const bool removed_root = status.id == delete_id_ &&
+            status.state == StorageDeleteState::Done && status.roots_done == 1;
         delete_id_ = 0;
         if (reclaim_phase_ != ReclaimPhase::Idle) {
+            // Reaching the free-space target may leave some sidecars readable.
+            if (allowed && !restart_ && !tracking_failed_ && removed_root &&
+                reclaim_metadata_.view.night.compression_version != REPORT_SIGNAL_STORE_PLANES_ONLY) {
+                auto planes = ReportSignalStoreNightCodec::with_compression_version(
+                    reclaim_metadata_, REPORT_SIGNAL_STORE_PLANES_ONLY);
+                if (planes.metadata && publication_.start_metadata(std::move(planes),
+                        operation_generation_, StorageAtomicWriteLane::Maintenance) ==
+                        OperationAdmission::Accepted) {
+                    reclaim_phase_ = ReclaimPhase::Publish;
+                    return true;
+                }
+                finish_reclaim("metadata_update_rejected");
+                return true;
+            }
             finish_reclaim(status.state == StorageDeleteState::Error ? status.error : nullptr);
             if (status.state == StorageDeleteState::Cancelled && reclaim_cursor_) {
                 --reclaim_cursor_;
@@ -233,6 +249,15 @@ bool ReportGenerationCleanup::poll(bool allowed, uint32_t now_ms,
         if (!allowed || tracking_failed_) return false;
     }
     if (!catalog_) return false;
+
+    if (reclaim_phase_ == ReclaimPhase::Publish) {
+        // The deleting turn may already have restored the free-space target.
+        // Leave the completed metadata available to ReportTask for this turn.
+        if (!publication_.status().terminal()) return publication_.poll();
+        finish_reclaim(publication_.status().state == ReportSignalStoreState::Ready
+            ? nullptr : publication_.status().error);
+        return true;
+    }
 
     if (reclaim_phase_ != ReclaimPhase::Idle ||
         (night_cursor_ >= pending_.size() && can_publish_ &&
@@ -389,7 +414,8 @@ void ReportGenerationCleanup::finish_reclaim(const char *error) {
 
 bool ReportGenerationCleanup::poll_reclaim(uint32_t now_ms) {
     if (reclaim_phase_ == ReclaimPhase::Idle) {
-        day_ = catalog_->record(catalog_->size() - 1 - reclaim_cursor_)->sleep_day;
+        const auto *record = catalog_->record(catalog_->size() - 1 - reclaim_cursor_);
+        day_ = record->sleep_day;
         if (layout_issues_ && layout_issues_->blocked(day_)) {
             finish_reclaim();
             return true;
@@ -465,6 +491,19 @@ bool ReportGenerationCleanup::poll_reclaim(uint32_t now_ms) {
             return true;
         }
         entries_ = std::move(completion.snapshot);
+        // An append can reuse a generation that still contains legacy tiles.
+        if (reclaim_metadata_.view.night.compression_version == REPORT_SIGNAL_STORE_PLANES_ONLY) {
+            bool found = false;
+            for (size_t i = 0; !found && i < entries_->size(); ++i) {
+                StorageScanEntryView entry;
+                found = entries_->entry(i, entry) && entry.directory &&
+                    strcmp(storage_basename_from_path(entry.path), "http") == 0;
+            }
+            if (!found) {
+                finish_reclaim();
+                return true;
+            }
+        }
         verify_track_ = 0;
         reclaim_phase_ = ReclaimPhase::Verify;
     }
@@ -505,27 +544,7 @@ bool ReportGenerationCleanup::poll_reclaim(uint32_t now_ms) {
         }
 
         entries_.reset();
-        if (view.night.compression_version == 0) {
-            reclaim_phase_ = ReclaimPhase::Delete;
-        } else {
-            auto pending = ReportSignalStoreNightCodec::with_compression_version(reclaim_metadata_, 0);
-            if (!pending.metadata || publication_.start_metadata(std::move(pending),
-                    operation_generation_, StorageAtomicWriteLane::Maintenance) !=
-                    OperationAdmission::Accepted) finish_reclaim("metadata_clear_rejected");
-            else reclaim_phase_ = ReclaimPhase::Publish;
-        }
-        return true;
-    }
-
-    if (reclaim_phase_ == ReclaimPhase::Publish) {
-        const bool worked = publication_.poll();
-        if (!publication_.status().terminal()) return worked;
-        if (publication_.status().state != ReportSignalStoreState::Ready) {
-            finish_reclaim(publication_.status().error);
-        } else {
-            // ReportTask publishes this metadata before the next owner turn.
-            reclaim_phase_ = ReclaimPhase::Delete;
-        }
+        reclaim_phase_ = ReclaimPhase::Delete;
         return true;
     }
 

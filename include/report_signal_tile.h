@@ -1,7 +1,6 @@
 #pragma once
 
 #include "report_signal_store.h"
-#include "storage_manager.h"
 
 namespace aircannect {
 
@@ -31,12 +30,6 @@ struct ReportSignalTile {
     static bool whole_track(uint32_t interval_ms, bool envelope);
     static bool cache_plane(const ReportSignalStoreTrack &track,
                             ReportSignalStoreLevel level);
-    static bool cache_complete(uint16_t version) {
-        return version == DirectoryPerPlaneVersion || version == FlatOverviewVersion ||
-               version == CompressionVersion;
-    }
-    static uint64_t storage_upper_bound(const ReportSignalStoreNightView &night,
-                                        const StorageSpaceSnapshot &space);
     static size_t blocks(uint32_t interval_ms, bool envelope);
     static bool describe(const ReportSignalStoreTrack &track,
                          ReportSignalStoreLevel level, size_t slot,

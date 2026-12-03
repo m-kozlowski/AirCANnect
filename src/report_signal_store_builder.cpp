@@ -20,7 +20,6 @@
 #include "report_build_checkpoint.h"
 #include "report_night_histogram.h"
 #include "report_planner.h"
-#include "report_signal_tile.h"
 
 #ifdef ARDUINO
 #include "debug_log.h"
@@ -1425,7 +1424,7 @@ bool ReportSignalStoreBuilder::finish_build(bool *progressed) {
     night.closed_therapy_duration_ms = duration_ms;
     night.generation = bundle->generation;
 
-    night.compression_version = runtime_->track_count ? 0 : ReportSignalTile::CompressionVersion;
+    night.compression_version = REPORT_SIGNAL_STORE_PLANES_ONLY;
 
     night.flags = runtime_->plan->night().metrics.valid_mask != 0
         ? static_cast<uint32_t>(

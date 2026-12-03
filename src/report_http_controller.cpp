@@ -1571,7 +1571,8 @@ void ReportHttpController::send_plot(AsyncWebServerRequest *request) {
         char sidecar_path[AC_STORAGE_PATH_MAX] = {};
         const size_t first_slot = track_first_slot(
             query.track, query.first_block_start_ms);
-        if (accepts_deflate(request) &&
+        if (query.compression_version != REPORT_SIGNAL_STORE_PLANES_ONLY &&
+            accepts_deflate(request) &&
             ReportSignalTile::describe(
                 query.track, level, first_slot, tile, query.compression_version) &&
             tile.start_ms == static_cast<int64_t>(from) &&

@@ -19,7 +19,6 @@
 #include "report_fallback_artifact.h"
 #include "report_generation_cleanup.h"
 #include "storage_space_policy.h"
-#include "report_signal_tile_backfill.h"
 #include "report_spool_availability.h"
 #include "storage_service.h"
 #include "string_util.h"
@@ -261,7 +260,7 @@ struct ReportTask::Runtime {
         Command = 1, Activity = 2, Capture = 4, RefreshInputs = 8, Sources = 16,
         Summary = 32, Archive = 64, Media = 128, Status = 256,
     };
-    enum class Continuation { None, Engine, Tiles };
+    enum class Continuation { None, Engine };
 
     explicit Runtime(ReportTask &owner) : task_owner(owner),
         engine(build_slots, AC_REPORT_TASK_BUILD_CAPACITY) {}
@@ -505,8 +504,7 @@ struct ReportTask::Runtime {
                     catalog_store.active() || pending_catalog_save ||
                     catalog_refresh.active() || store_catalog_loader.status().active() ||
                     capture_sources.active() || period_running || rebuild.active ||
-                    !engine.idle() ||
-                    signal_tile_backfill_started || generation_cleanup.deleting()) continue;
+                    !engine.idle() || generation_cleanup.deleting()) continue;
             }
             if (commands[i].kind == ReportTaskCommandKind::Period &&
                 (period_running || !catalog || store_catalog_load_pending ||
@@ -1280,10 +1278,10 @@ struct ReportTask::Runtime {
     // Only park a completed pass. A false poll from an owner waiting on I/O
     // or admission is not proof of quiescence.
     bool completed_pass() {
-        if (!catalog || tile_cursor < catalog->size() || idle_pass_failed ||
+        if (!catalog || idle_cursor < catalog->size() || idle_pass_failed ||
             catalog_load_pending || store_catalog_load_pending || layout_retry_at_ms ||
             catalog_store.cleanup_pending() || capture_sources_pending || capture_build.valid() ||
-            compression_wait_bytes || status_pending || presentation_pending ||
+            status_pending || presentation_pending ||
             !generation_cleanup.settled() || summary_archive.status().active || originals_dirty.load() ||
             oximetry_archive.scan_pending() || oximetry_archive.tracks_pending() ||
             (spool_availability_needed && activity.supports_as11_spools && activity.as11_rpc_available))
@@ -1342,7 +1340,6 @@ struct ReportTask::Runtime {
             generation_cleanup.waiting_for_storage() || generation_cleanup.deleting() ||
             oximetry_archive.scan_pending() || presentation_pending) return Continuation::None;
 
-        if (signal_tile_backfill_started && signal_tile_backfill.active()) return Continuation::Tiles;
         if (engine.building_signals()) return Continuation::Engine;
         return Continuation::None;
     }
@@ -1360,14 +1357,6 @@ struct ReportTask::Runtime {
         // its completion may already have been published.
     }
 
-    bool poll_tiles() {
-        const auto before = signal_tile_backfill.storage_wait();
-        const uint32_t revision = task_owner.storage_revision_.load();
-        const bool progress = signal_tile_backfill.poll();
-        observe_wait(Continuation::Tiles, before, signal_tile_backfill.storage_wait(), revision);
-        return progress;
-    }
-
     bool queued_inputs() const {
         return command_count || activity_pending || capture_pending || pending_summary_count ||
             pending_timezone_change || pending_session_ended.pending || pending_removals.owners ||
@@ -1382,7 +1371,6 @@ struct ReportTask::Runtime {
             !rebuild_started && !capture_build.valid() &&
             (activity.storage_low_space || !post_therapy_build.valid()) &&
             (activity.storage_low_space || !store_catalog_load_pending) &&
-            !signal_tile_backfill_started &&
             !store_catalog_loader.status().active();
 
         const auto space = storage_status ? storage_status->space_snapshot() : StorageSpaceSnapshot{};
@@ -1396,15 +1384,8 @@ struct ReportTask::Runtime {
         return worked;
     }
 
-    void cancel_signal_tile_backfill() {
-        signal_tile_backfill.reset();
-        signal_tile_backfill_started = false;
-    }
-
     void reset_background_pass() {
-        cancel_signal_tile_backfill();
         idle_cursor = 0;
-        tile_cursor = 0;
         idle_retry_at_ms = 0;
         idle_pass_failed = false;
         idle_generation = increment_generation(idle_generation);
@@ -1682,7 +1663,6 @@ struct ReportTask::Runtime {
         }
 
         (void)engine.cancel_background();
-        cancel_signal_tile_backfill();
 
         bool offset_valid = false;
         int32_t offset_minutes = 0;
@@ -1723,7 +1703,6 @@ struct ReportTask::Runtime {
         if (!session.pending && !timezone_changed) return false;
 
         (void)engine.cancel_background();
-        cancel_signal_tile_backfill();
         if (session.pending) {
             if (session.full_reconcile) {
                 schedule_reconcile(
@@ -2061,14 +2040,11 @@ struct ReportTask::Runtime {
         if (!catalog || store_catalog_load_pending ||
             post_therapy_build.valid() ||
             store_catalog_loader.status().active() ||
-            signal_tile_backfill_started ||
             local_background_work_blocked()) {
             return false;
         }
 
-        const bool building = idle_cursor < catalog->size();
-        size_t &cursor = building ? idle_cursor : tile_cursor;
-        if (cursor >= catalog->size()) {
+        if (idle_cursor >= catalog->size()) {
             if (!idle_pass_failed ||
                 !deadline_due(now_ms, idle_retry_at_ms)) {
                 return false;
@@ -2081,72 +2057,30 @@ struct ReportTask::Runtime {
             return false;
         }
 
-        const NightCatalogRecord *night = catalog->record(cursor);
+        const NightCatalogRecord *night = catalog->record(idle_cursor);
         if (night && layout_blocked(night->sleep_day)) {
-            ++cursor;
+            ++idle_cursor;
             return true;
         }
         if (night && night->unresolved_history) {
-            ++cursor;
-            if (!building) return true;
+            ++idle_cursor;
             record_failure("build_background", "report_history_time_unresolved", night->sleep_day);
             return true;
         }
         if (!night || !night->sleep_day.valid() ||
             !night->source_revision.valid()) {
-            ++cursor;
-            if (!building) return true;
+            ++idle_cursor;
             record_failure("queue_background", "report_catalog_night_invalid",
                            night ? night->sleep_day : SleepDayId{});
             return true;
         }
         const bool ready = store_catalog &&
             store_catalog->ready(night->sleep_day, night->source_revision);
-        if ((building && ready) || (!building && !ready)) {
-            ++cursor;
+        if (ready) {
+            ++idle_cursor;
             return true;
         }
 
-        if (!building) {
-            const ReportSignalStoreCatalogRecord *stored =
-                store_catalog->find(night->sleep_day);
-            if (stored && ReportSignalTile::cache_complete(stored->compression_version)) {
-                ++tile_cursor;
-                return true;
-            }
-            const auto space = storage_status ? storage_status->space_snapshot() : StorageSpaceSnapshot{};
-            if (activity.storage_low_space || !space.fits(1, StorageSpacePolicy::CompressionReserve)) {
-                defer_compression(StorageSpacePolicy::CompressionReserve + 1);
-                ++tile_cursor;
-                return true;
-            }
-            const auto *metadata = store_catalog->cached(night->sleep_day);
-            if (!metadata) {
-                // Use the existing engine read path; completion leaves this
-                // cursor in place until compression can consume the metadata.
-                return engine.request(ReportArtifactKey::result(
-                    night->sleep_day, night->source_revision),
-                    ReportRequestPriority::Idle, idle_generation).status !=
-                        ReportRequestEnqueueStatus::Full;
-            }
-            const uint64_t cost = ReportSignalTile::storage_upper_bound(metadata->view, space);
-            if (!space.fits(cost, StorageSpacePolicy::CompressionReserve)) {
-                defer_compression(cost > UINT64_MAX - StorageSpacePolicy::CompressionReserve
-                    ? UINT64_MAX : cost + StorageSpacePolicy::CompressionReserve);
-                ++tile_cursor;
-                return true;
-            }
-            if (!signal_tile_backfill.start(*metadata, idle_generation)) {
-                ++tile_cursor;
-                idle_pass_failed = true;
-                idle_retry_at_ms = now_ms + MATERIALIZE_RETRY_MS;
-                record_failure("compress_background", "report_tile_start_failed",
-                               night->sleep_day, MATERIALIZE_RETRY_MS);
-                return true;
-            }
-            signal_tile_backfill_started = true;
-            return true;
-        }
         ReportNightFailureStatus failure;
         if (find_failure(night->sleep_day, failure, 0) &&
             (!failure.retryable || failure.retry_after_ms != 0)) {
@@ -2176,48 +2110,6 @@ struct ReportTask::Runtime {
             ++idle_cursor;
             record_failure("queue_background", "report_request_rejected", night->sleep_day);
         }
-        return true;
-    }
-
-    bool observe_signal_tile_backfill(uint32_t now_ms) {
-        if (!signal_tile_backfill_started ||
-            signal_tile_backfill.active()) {
-            return false;
-        }
-
-        const bool succeeded = signal_tile_backfill.succeeded();
-        auto metadata = signal_tile_backfill.take_published_metadata();
-        if (metadata.metadata) accept_store_metadata(metadata);
-
-        signal_tile_backfill_started = false;
-        ++tile_cursor;
-        if (signal_tile_backfill.deferred()) {
-            const auto space = storage_status ? storage_status->space_snapshot() : StorageSpaceSnapshot{};
-            defer_compression(space.known
-                ? std::max(StorageSpacePolicy::CompressionReserve, space.free_bytes) +
-                  std::max<uint32_t>(space.allocation_unit_bound, 1)
-                : StorageSpacePolicy::CompressionReserve + 1);
-        } else if (!succeeded) {
-            idle_pass_failed = true;
-            idle_retry_at_ms = now_ms + MATERIALIZE_RETRY_MS;
-            record_failure("compress_background", signal_tile_backfill.error(),
-                           signal_tile_backfill.sleep_day(), MATERIALIZE_RETRY_MS);
-        }
-        signal_tile_backfill.reset();
-        return true;
-    }
-
-    void defer_compression(uint64_t needed) {
-        if (!compression_wait_bytes || needed < compression_wait_bytes) compression_wait_bytes = needed;
-    }
-
-    bool resume_compression() {
-        if (!compression_wait_bytes || signal_tile_backfill_started || !storage_status) return false;
-        const auto space = storage_status->space_snapshot();
-        if (!space.known || space.free_bytes < compression_wait_bytes) return false;
-
-        compression_wait_bytes = 0;
-        reset_background_pass();
         return true;
     }
 
@@ -2577,15 +2469,6 @@ struct ReportTask::Runtime {
         if (succeeded) {
             clear_failure(completed_day);
             clear_failure(completed_day, ReportRequestIntent::LoadMetadata);
-
-            // A foreground build may publish behind the idle pass's cursor.
-            const auto *saved = store_catalog ? store_catalog->find(completed_day) : nullptr;
-            size_t index;
-            if (tile_cursor && saved && !ReportSignalTile::cache_complete(saved->compression_version) &&
-                catalog && catalog->find(completed_day, &index) && index < tile_cursor) {
-                cancel_signal_tile_backfill();
-                tile_cursor = index;
-            }
         } else if (completion.outcome.disposition !=
                    OperationDisposition::Cancelled) {
             remember_failure(completion, now_ms);
@@ -2617,16 +2500,9 @@ struct ReportTask::Runtime {
                 ReportRequestPriority::Foreground &&
             (deferred || completion.outcome.disposition !=
                 OperationDisposition::Cancelled)) {
-            const bool building = catalog && idle_cursor < catalog->size();
-            size_t &cursor = building ? idle_cursor : tile_cursor;
-            const auto *current = catalog && cursor < catalog->size() ? catalog->record(cursor) : nullptr;
-            if (current && current->sleep_day == completed_day) {
-                const auto *stored = store_catalog ? store_catalog->find(completed_day) : nullptr;
-                if (building || !succeeded || !stored ||
-                    ReportSignalTile::cache_complete(stored->compression_version)) {
-                    ++cursor;
-                }
-            }
+            const auto *current = catalog && idle_cursor < catalog->size()
+                ? catalog->record(idle_cursor) : nullptr;
+            if (current && current->sleep_day == completed_day) ++idle_cursor;
             if (!succeeded && !retained && !deferred) {
                 idle_pass_failed = true;
                 idle_retry_at_ms = now_ms + MATERIALIZE_RETRY_MS;
@@ -2751,11 +2627,6 @@ struct ReportTask::Runtime {
         if (summary_acquisition.active() || catalog_refresh.active()) {
             out.operation = ReportTaskOperation::RefreshingCatalog;
             out.sleep_day = refresh_target.sleep_day;
-            return out;
-        }
-        if (signal_tile_backfill_started) {
-            out.operation = ReportTaskOperation::Building;
-            out.sleep_day = signal_tile_backfill.sleep_day();
             return out;
         }
         if (spool_availability_probe.status().active()) {
@@ -2951,7 +2822,7 @@ struct ReportTask::Runtime {
             catalog_refresh.active() || summary_acquisition.active() ||
             spool_availability_probe.status().active() ||
             pending_catalog_save != nullptr || pending_refresh.valid() ||
-            post_therapy_build.valid() || signal_tile_backfill_started ||
+            post_therapy_build.valid() ||
             rollover_session.raw_segment_start_ms != 0 ||
             source_change_count != 0 || pending_source_changes ||
             pending_catalog_save_source_change;
@@ -2982,8 +2853,7 @@ struct ReportTask::Runtime {
                     next.state = ReportTaskState::Queued;
                     break;
                 case ReportEngineState::Idle:
-                    next.state = signal_tile_backfill_started
-                        ? ReportTaskState::Building : ReportTaskState::Idle;
+                    next.state = ReportTaskState::Idle;
                     break;
             }
         }
@@ -3067,8 +2937,6 @@ struct ReportTask::Runtime {
             if (summary_archive.status().active) ++summary_archive_drops;
             summary_archive.forget_media();
             spool_availability_probe.cancel();
-            signal_tile_backfill.reset();
-            compression_wait_bytes = 0;
             store_catalog_loader.cancel();
             store_catalog_loader.reset();
             storage_pause_started = true;
@@ -3126,7 +2994,6 @@ struct ReportTask::Runtime {
             refresh_rollover = false;
             capture_checked_revision = 0;
             capture_sources_pending = false;
-            signal_tile_backfill_started = false;
             source_change_count = 0;
             store_catalog_load_pending = false;
             catalog_generation = 0;
@@ -3156,7 +3023,6 @@ struct ReportTask::Runtime {
     ReportEngine engine;
     ReportSummaryAcquisition summary_acquisition;
     ReportSpoolAvailabilityProbe spool_availability_probe;
-    ReportSignalTileBackfill signal_tile_backfill;
     NightCatalogRefreshService catalog_refresh;
     NightCatalogStoreService catalog_store;
     NightCatalogStoreService capture_sources;
@@ -3308,9 +3174,6 @@ struct ReportTask::Runtime {
     uint8_t store_catalog_load_retry_attempt = 0;
 
     size_t idle_cursor = 0;
-    size_t tile_cursor = 0;
-    bool signal_tile_backfill_started = false;
-    uint64_t compression_wait_bytes = 0;
     uint32_t idle_generation = 0x80000000u;
     uint32_t idle_retry_at_ms = 0;
     bool idle_pass_failed = false;
@@ -3423,7 +3286,6 @@ bool ReportTask::begin(StorageReadPort &read_port,
             scan_port, read_port, range_write_port, write_port, *delete_port, *path_port);
         runtime_->date_repair.begin(read_port, write_port, range_write_port, scan_port, *delete_port);
     }
-    runtime_->signal_tile_backfill.begin(read_port, range_write_port, write_port);
     runtime_->engine.begin(read_port, write_port, spool_port, range_write_port);
     runtime_->store_catalog = ReportSignalStoreCatalogBuilder::build(
         nullptr, 0);
@@ -3939,19 +3801,12 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                 storage_revision_.load() == runtime.waiting_revision) return false;
 
             bool progress = false;
-            bool needs_full = false;
-            if (owner == Runtime::Continuation::Engine) {
-                needs_full = runtime.poll_engine(now_ms, record_budget, progress);
-                needs_full |= !runtime.engine.building_signals();
-            } else {
-                progress = runtime.poll_tiles();
-                needs_full = !runtime.signal_tile_backfill.active();
-            }
+            const bool needs_full = runtime.poll_engine(now_ms, record_budget, progress) ||
+                                    !runtime.engine.building_signals();
             if (needs_full) {
                 runtime.continuation = Runtime::Continuation::None;
                 // Consume this publication before the next full pass can start another job.
-                if (owner == Runtime::Continuation::Engine) runtime.observe_engine(now_ms);
-                else runtime.observe_signal_tile_backfill(now_ms);
+                runtime.observe_engine(now_ms);
                 runtime.status_pending = true;
             }
             return progress || needs_full;
@@ -4145,7 +4000,7 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
         !runtime.catalog_store.staging() && !runtime.refresh_generation &&
         !runtime.catalog_refresh.active() && !runtime.store_catalog_loader.status().active() &&
         !runtime.capture_sources.active() && !runtime.summary_acquisition.active() &&
-        !runtime.signal_tile_backfill_started && !runtime.rebuild_started &&
+        !runtime.rebuild_started &&
         !runtime.generation_cleanup.deleting()) {
         if (runtime.engine.idle() &&
             runtime.catalog_store.prepare_layout(CATALOG_STORE_GENERATION) ==
@@ -4190,7 +4045,6 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
             runtime.rebuild_sources_ready = false;
             runtime.rebuild_previous_sources.reset();
             (void)runtime.engine.cancel_background();
-            runtime.cancel_signal_tile_backfill();
         } else if (!runtime.catalog) {
             (void)runtime.enqueue(command);
         } else {
@@ -4890,15 +4744,13 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
         !runtime.summary_acquisition.active() &&
         !runtime.engine.catalog_update_required();
 
-    worked = runtime.resume_compression() || worked;
-
     if (runtime.oximetry_archive.tracks_pending() &&
         summary_media_available && !runtime.activity.ota_install_active &&
         !runtime.activity.realtime_stream_active) {
         const auto before = runtime.oximetry_archive.catalog();
         const bool idle = startup_allowed && !local_blocked && !runtime.activity.storage_low_space &&
             !runtime.rebuild_started && !runtime.capture_build.valid() && !runtime.post_therapy_build.valid() &&
-            !runtime.signal_tile_backfill_started && !runtime.generation_cleanup.deleting() &&
+            !runtime.generation_cleanup.deleting() &&
             runtime.engine.idle();
         worked = runtime.oximetry_archive.poll_signals(now_ms, idle) || worked;
         if (before != runtime.oximetry_archive.catalog()) runtime.publish_state();
@@ -4929,22 +4781,6 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
     worked = runtime.schedule_capture(now_ms) || worked;
 
     bool internal_progress = false;
-    if (runtime.signal_tile_backfill_started) {
-        const bool competing_work =
-            runtime.local_background_work_blocked() ||
-            !runtime.engine.idle() ||
-            runtime.engine.catalog_update_required() ||
-            runtime.rebuild_started ||
-            runtime.capture_build.valid() ||
-            runtime.post_therapy_build.valid() || runtime.activity.storage_low_space;
-        if (competing_work) {
-            runtime.cancel_signal_tile_backfill();
-            worked = true;
-        } else if (runtime.signal_tile_backfill.active()) {
-            internal_progress = runtime.poll_tiles();
-        }
-        worked = runtime.observe_signal_tile_backfill(now_ms) || worked;
-    }
 
     if (!runtime.activity.storage_low_space) {
         worked = runtime.poll_generation_cleanup(
