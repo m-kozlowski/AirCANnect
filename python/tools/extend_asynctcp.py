@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build patched TCP/SSE sources without changing the installed libraries."""
+"""Build patched TCP/HTTP sources without changing the installed libraries."""
 
 from pathlib import Path
 
@@ -11,6 +11,7 @@ def build_source(env, node):
     patches = {
         "AsyncTCP.cpp": "asynctcp",
         "AsyncEventSource.cpp": "espasyncwebserver-sse",
+        "WebResponses.cpp": "espasyncwebserver-response",
     }[original.name]
     return build_patched_source(env, node, patches)
 
@@ -19,3 +20,4 @@ if "Import" in globals():
     Import("env")
     env.AddBuildMiddleware(build_source, "*/AsyncTCP/src/AsyncTCP.cpp")
     env.AddBuildMiddleware(build_source, "*/ESPAsyncWebServer/src/AsyncEventSource.cpp")
+    env.AddBuildMiddleware(build_source, "*/ESPAsyncWebServer/src/WebResponses.cpp")
