@@ -4,6 +4,7 @@
     const i18n = AirCANnect.i18n;
 
     let otaData = null;
+    let lastOtaEventId = "";
     const resmedOtaRate = {
       phase: "",
       total: 0,
@@ -63,10 +64,14 @@
         "ota", predicate, afterSerial, timeoutMs, timeoutMessage);
     }
 
-    async function loadEspOta() {
+    async function loadEspOta(prepareTimedOut = false) {
       try {
         const eventSerial = AirCANnect.snapshots.read("ota").serial;
-        const response = await AirCANnect.http.requestOk("/api/ota");
+        const query = prepareTimedOut ? "?" + new URLSearchParams({
+          prepare_timeout_event: lastOtaEventId || "0",
+          events_state: AirCANnect.events.readyState(),
+        }) : "";
+        const response = await AirCANnect.http.requestOk("/api/ota" + query);
         const data = await response.json();
         if (AirCANnect.snapshots.read("ota").serial === eventSerial) {
           AirCANnect.snapshots.publish("ota", data);
@@ -434,6 +439,7 @@
     }
 
     async function prepareOtaUpload(plan) {
+      lastOtaEventId = "";
       const eventSerial = AirCANnect.snapshots.read("ota").serial;
       const prepareResponse = await AirCANnect.http.requestOk("/api/ota/prepare?" +
         otaUploadQuery(plan), {method: "POST"});
@@ -508,7 +514,7 @@
           await otaInstallFromUrl(url);
       } catch (error) {
         AirCANnect.ui.message("otaMsg", i18n.message("ota.failed", {error: i18n.error(error)}), false, true);
-        loadEspOta();
+        loadEspOta(error?.ui?.key === "ota.prepare_timeout");
       } finally {
         if (!restarting) button.disabled = false;
       }
@@ -1394,7 +1400,7 @@
     AirCANnect.actions.register("resmed.cancel", () => resmedOtaCancel());
     AirCANnect.pages.onLoad("ota", () => loadOta());
     AirCANnect.snapshots.subscribe("ota", applyOtaSnapshot, false);
-    AirCANnect.events.subscribe("ota", () => {});
+    AirCANnect.events.subscribe("ota", (_data, event) => { lastOtaEventId = event.lastEventId; });
     AirCANnect.snapshots.subscribe(
       "resmed_ota", applyResmedOtaSnapshot, false);
     AirCANnect.events.subscribe("resmed_ota", () => {});

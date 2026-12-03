@@ -979,6 +979,7 @@
         }),
         actions: Object.freeze({register: registerAction, start: startActions, invoke: invokeAction}),
         events: Object.freeze({
+          readyState: () => eventSource?.readyState ?? 2,
           start: startEvents,
           stop: stopEvents,
           subscribe: subscribeEvent,

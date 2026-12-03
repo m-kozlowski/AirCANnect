@@ -152,6 +152,7 @@ private:
                                       uint32_t id, bool status_heartbeat);
     SseSendResult send_snapshot_to_clients(size_t channel_index,
                                            uint32_t id);
+    void observe_ota_ready_delivery(size_t connected_clients);
 
     // Dashboard live stream transport
     void poll_live_transport(size_t connected_clients,
@@ -231,6 +232,7 @@ private:
     StatusHttpController *status_ = nullptr;
     ExportHttpController *exports_ = nullptr;
     LiveHttpController *live_ = nullptr;
+    OtaHttpController *ota_http_ = nullptr;
     ConsoleCommandRouter *console_router_ = nullptr;
 
     // console and command queue
@@ -264,6 +266,17 @@ private:
     AsyncEventSource *events_ = nullptr;
     SseClientRef sse_clients_[AC_WEB_SSE_CLIENTS_MAX + 1];
     bool sse_enforce_needed_ = false;
+
+    struct {
+        uint32_t revision = 0;
+        size_t peak_clients = 0;
+        unsigned queued = 0;
+        uint32_t last_queued_event = 0;
+        unsigned backpressure = 0;
+        unsigned send_failed = 0;
+        unsigned lock_busy = 0;
+        bool cached = false;
+    } ota_ready_delivery_;
 
     // cached JSON snapshots
     LargeTextBuffer cached_status_json_;

@@ -298,10 +298,24 @@ bool OtaHttpController::begin(FirmwareInstaller &installer,
 void OtaHttpController::register_routes(HttpRouteRegistry &server) {
     server.on(AsyncURIMatcher::exact("/api/ota"), HTTP_GET,
               [this](AsyncWebServerRequest *request) {
-        send_esp_status(request,
-                        collect_ota_status(*installer_, *url_source_,
-                                           *update_checker_),
-                        200);
+        const OtaStatusSnapshot status = collect_ota_status(
+            *installer_, *url_source_, *update_checker_);
+
+        if (request->hasArg("prepare_timeout_event")) {
+            size_t event = 0, state = 0;
+            if (http_size_arg(request, "prepare_timeout_event", 0, UINT32_MAX, event) &&
+                http_size_arg(request, "events_state", 2, 2, state)) {
+                Log::logf(CAT_OTA, LOG_WARN,
+                          "browser prepare timeout last_ota_event=%lu SSE=%s "
+                          "pending=%u prepared=%u error=%s\n",
+                          static_cast<unsigned long>(event),
+                          state == 1 ? "open" : state == 0 ? "connecting" : "closed",
+                          status.http_prepare_pending ? 1u : 0u, status.http_prepared ? 1u : 0u,
+                          status.last_error.c_str());
+            }
+        }
+
+        send_esp_status(request, status, 200);
     });
 
     server.on(AsyncURIMatcher::exact("/api/ota/check"), HTTP_POST,
@@ -857,6 +871,13 @@ void OtaHttpController::publish_snapshot_if_needed(bool force) {
     if (!snapshot_.replace(snapshot_build_json_)) {
         snapshot_requested_.store(true, std::memory_order_release);
         return;
+    }
+
+    upload_ready_revision_ = status.http_prepared && status.method == "http"
+        ? snapshot_.revision() : 0;
+    if (upload_ready_revision_) {
+        Log::logf(CAT_OTA, LOG_INFO, "HTTP ready published rev=%lu\n",
+                  static_cast<unsigned long>(upload_ready_revision_));
     }
 
     published_status_ = std::move(status);
