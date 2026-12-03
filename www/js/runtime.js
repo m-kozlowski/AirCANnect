@@ -667,6 +667,12 @@
         eventBindings.clear();
       }
 
+      window.addEventListener("online", () => {
+        if (eventSource && eventSource.readyState === EventSource.CLOSED) {
+          startEvents(eventSource.url);
+        }
+      });
+
       function registerPageLoader(page, loader) {
         if (!pageLoaders.has(page)) pageLoaders.set(page, new Set());
         pageLoaders.get(page).add(loader);
