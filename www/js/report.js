@@ -498,17 +498,26 @@
     }
 
     async function loadReportCalendar() {
-      const month = reportCalView;
-      const id = String(month.getFullYear()) + AirCANnect.format.pad2(month.getMonth() + 1) + "01";
-      reportCalendarRows = [];
-      try {
-        const {body} = await fetchReportPage("?month=" + id);
-        if (reportCalView !== month) return;
-        reportCalendarRows = body?.calendar || [];
+      const request = ++reportCalendarRequest;
+      const month = reportCalendarMonth();
+      const show = body => {
+        if (request !== reportCalendarRequest || !body?.calendar) return;
+        reportCalendarPage = {month, rows: body.calendar};
         renderReportCalendar();
+      };
+
+      try {
+        const {body} = await fetchReportPage("?month=" + month + "01", saved => {
+          if (reportCalendarPage?.month !== month) show(saved);
+        });
+        show(body);
       } catch (error) {
-        if (reportCalView === month) AirCANnect.ui.message("reportMsg", i18n.error(error), false, true);
+        if (request === reportCalendarRequest) AirCANnect.ui.message("reportMsg", i18n.error(error), false, true);
       }
+    }
+
+    function reportCalendarMonth() {
+      return String(reportCalView.getFullYear()) + AirCANnect.format.pad2(reportCalView.getMonth() + 1);
     }
 
     function renderReportCalendar() {
@@ -517,15 +526,24 @@
       if (!label || !grid || !reportCalView) return;
       const year = reportCalView.getFullYear();
       const month = reportCalView.getMonth();
-      i18n.text(label, new Intl.DateTimeFormat(i18n.language(), {
-        month: "long", year: "numeric",
-      }).format(reportCalView));
-
+      const prefix = reportCalendarMonth();
+      const rows = reportCalendarPage?.month === prefix ? reportCalendarPage.rows :
+        [...reportTrendByDay.values(), ...(reportSummary?.nights || [])];
       const byDay = {};
-      for (const night of reportCalendarRows) byDay[Number(night.id.slice(-2))] = night;
+      for (const night of rows) {
+        if (night.id.startsWith(prefix)) byDay[Number(night.id.slice(-2))] = night;
+      }
       const selected = selectedReportNight();
       const selId = selected ? String(selected.id) : "";
 
+      const key = JSON.stringify([prefix, i18n.language(), selId,
+        Object.entries(byDay).map(([day, night]) => [day, night.duration_min])]);
+      if (key === reportCalendarRenderKey) return;
+      reportCalendarRenderKey = key;
+
+      i18n.text(label, new Intl.DateTimeFormat(i18n.language(), {
+        month: "long", year: "numeric",
+      }).format(reportCalView));
       i18n.text(grid, "");
       const weekday = new Intl.DateTimeFormat(i18n.language(), {weekday: "short"});
       for (let day = 0; day < 7; day++) {
@@ -5092,10 +5110,11 @@
       reportPollTimer = setTimeout(() => loadReportSummary(loadNight), 750);
     }
 
-    async function fetchReportPage(query) {
+    async function fetchReportPage(query, onSaved) {
       const url = "/api/report/summary" + query;
       const key = "page:" + url;
       const saved = (await readReportCache([key], "pages")).get(key);
+      if (saved && onSaved) onSaved(saved.body);
       const response = await AirCANnect.http.request(url, conditionalRequestOptions(saved)).catch(() => null);
       if (response?.status === 202) return {preparing: true};
       if (response?.status === 200) {
@@ -5427,7 +5446,9 @@
     let reportTrendByDay = new Map();
     let reportTrendEnd = "";
     let reportTrendRequest = 0;
-    let reportCalendarRows = [];
+    let reportCalendarPage = null;
+    let reportCalendarRequest = 0;
+    let reportCalendarRenderKey = "";
     let reportCacheOpening = null;
     let reportOffline = false;
     let reportResult = null;
