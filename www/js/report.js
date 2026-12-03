@@ -716,6 +716,7 @@
     }
 
     function resetReportData() {
+      abortReportBlockRequests();
       clearOximetryView();
       cancelReportPeriodRequest();
       reportSelectionResult = null;
@@ -907,6 +908,7 @@
     }
 
     function activateSignalStoreNight(nightId, revision, generation, store) {
+      abortReportBlockRequests();
       cancelReportRangeRequest();
 
       const nightPrefix = String(nightId) + ":";
@@ -2440,35 +2442,41 @@
       return file.end ?? file.start + file.count * file.step;
     }
 
-    async function sourcePlane(track, args, signal) {
+    async function sourcePlane(track, args, signal, block) {
       const f = track.file;
       const params = new URLSearchParams({part:"signal", night:track.view.night.id,
         slice:f.day, noon:f.noon, end:f.next_noon, source:f.source, id:f.id, start:f.start, mtime:f.modified,
         size:f.size || f.csv_bytes || 40 + f.count * 5, ...args});
       const key = (f.csv_bytes ? "source-plane-live-ms:" : "source-plane-2:") + params;
-      const pending = track.view.pending;
-      if (pending.has(key)) return pending.get(key);
-      const fetch = (async () => {
+      if (track.view !== oximetryView) throw new DOMException("Source changed", "AbortError");
+      const url = "/api/report/plot?" + params;
+      const needed = (tracks, from, to) => tracks.some(t => {
+        if (t.file !== f || t.from >= to || t.to <= from) return false;
+        const raw = to - from <= SIGNAL_STORE_RAW_CURVE_MAX_SPAN_MS;
+        if (!raw) return args.level === "10s" && t.channel === args.channel;
+        return block && block[2] < Math.min(to, t.to) && block[3] > Math.max(from, t.from) &&
+          !t.fallback?.get(block)?.[t.channel];
+      });
+
+      return shareReportBlock(url, signal, needed, async signal => {
         const saved = (await readReportCache([key])).get(key)?.body;
-        if (signal.aborted || track.view !== oximetryView)
-          throw new DOMException("Source changed", "AbortError");
+        signal.throwIfAborted();
         if (saved instanceof ArrayBuffer) return saved;
-        const res = await AirCANnect.http.request("/api/report/plot?" + params, {signal});
+        const res = await AirCANnect.http.request(url, {signal});
         if (!res.ok) throw new Error(AirCANnect.http.responseError(await res.text(),res.status));
         const body = await res.arrayBuffer();
+        signal.throwIfAborted();
         void writeReportCache([{key,value:{body},bytes:body.byteLength}]);
         return body;
-      })();
-      pending.set(key,fetch);
-      try { return await fetch; }
-      finally { pending.delete(key); }
+      });
     }
 
     async function visitSourceRows(track, block, signal, visit) {
       const [first, count] = block;
       for (let offset = 0; offset < count; offset += 4096) {
         const n = Math.min(4096, count-offset);
-        const data = new DataView(await sourcePlane(track, {level:"raw",first:first+offset,count:n}, signal));
+        const data = new DataView(await sourcePlane(track, {level:"raw",first:first+offset,count:n}, signal, block));
+        signal.throwIfAborted();
         if (data.byteLength !== n*16) throw new Error("incomplete_signal_block");
         for (let i = 0; i < data.byteLength; i += 16) {
           const t = track.file.start + data.getUint32(i,true);
@@ -2778,7 +2786,7 @@
       const source = options.includes(preferred) ? preferred : options[0] || "";
       const previous = oximetryView.source;
       const view = {night,source,sa2,files:files.filter(f=>f.device===source),options,records:[],
-        tracks:{},pending:new Map(),signal};
+        tracks:{},signal};
       oximetryView = view;
       const picker = document.getElementById("reportOximetrySource");
       if (picker) {
@@ -3569,6 +3577,57 @@
       reportRangeAbortController = null;
     }
 
+    function watchReportBlock(flight, signal) {
+      if (flight.owners.has(signal)) return;
+      const release = () => {
+        flight.owners.delete(signal);
+        if (!flight.owners.size) flight.controller.abort();
+      };
+      flight.owners.set(signal, release);
+      signal.addEventListener("abort", release, {once:true});
+    }
+
+    function shareReportBlock(url, owner, needed, read) {
+      owner.throwIfAborted();
+      let flight = reportPendingBlocks.get(url);
+      if (!flight || flight.controller.signal.aborted) {
+        flight = {controller:new AbortController(), owners:new Map(), needed};
+        reportPendingBlocks.set(url, flight);
+        flight.promise = read(flight.controller.signal).finally(() => {
+          for (const [signal, release] of flight.owners)
+            signal.removeEventListener("abort", release);
+          if (reportPendingBlocks.get(url) === flight) reportPendingBlocks.delete(url);
+        });
+      } else if (owner === reportRangeAbortController?.signal) {
+        // A statistics read may have opened this same oximetry chunk first.
+        flight.needed = needed;
+      }
+      watchReportBlock(flight, owner);
+      return flight.promise;
+    }
+
+    function abortReportBlockRequests() {
+      for (const flight of reportPendingBlocks.values()) flight.controller.abort();
+      reportPendingBlocks.clear();
+    }
+
+    function replaceReportRangeRequest(range) {
+      const previous = reportRangeAbortController;
+      reportRangeAbortController = new AbortController();
+      if (!previous) return;
+
+      // Claim shared transfers before releasing the old range, including its prefetch.
+      if (reportPendingBlocks.size) {
+        const tracks = signalStoreExpandedChartKeys().flatMap(key =>
+          signalStoreChartParts(reportChartDefinition(key)).flatMap(name => reportSignalTracks(name)));
+        for (const flight of reportPendingBlocks.values()) {
+          if (flight.owners.has(previous.signal) && flight.needed(tracks, range.from, range.to))
+            watchReportBlock(flight, reportRangeAbortController.signal);
+        }
+      }
+      previous.abort();
+    }
+
     function cancelReportRequests(preserveRange = false) {
       updateSessionTrend(null);
       cancelReportPeriodRequest();
@@ -4350,17 +4409,28 @@
 
     async function fetchSignalStoreBlocks(track, level, from, to, context) {
       const blockCount = (to - from) / SIGNAL_STORE_BLOCK_MS;
-      let url = "/api/report/plot?night=" +
+      const url = "/api/report/plot?night=" +
         encodeURIComponent(context.nightId) + "&part=signal&track=" +
         track.metadataIndex + "&from=" + from + "&to=" + to +
         "&level=" + encodeURIComponent(level.name) +
         "&v=" + context.generation + "." + encodeURIComponent(context.revision);
-      const loaded = await pollReportFetch({
-        active: context.active,
+      const needed = (tracks, lo, hi) => {
+        if (!tracks.includes(track)) return false;
+        const window = signalTrackWindow(track, lo, hi);
+        if (!window || window.level.name !== level.name) return false;
+        const margin = SIGNAL_STORE_PREFETCH_BLOCKS * SIGNAL_STORE_BLOCK_MS;
+        const end = Math.min(to, window.to + margin);
+        for (let b = Math.max(from, window.from - margin); b < end; b += SIGNAL_STORE_BLOCK_MS) {
+          if (signalStoreBlockPresent(track, (b - track.firstBlock) / SIGNAL_STORE_BLOCK_MS)) return true;
+        }
+        return false;
+      };
+      const loaded = await shareReportBlock(url, context.signal, needed, signal => pollReportFetch({
+        active: () => !signal.aborted,
         maxAttempts: REPORT_SIGNAL_POLL_MAX_ATTEMPTS,
         delayMs: REPORT_POLL_DELAY_MS,
         request: () => AirCANnect.http.requestBody(url, {
-          signal: context.signal,
+          signal,
         }),
         handle: async ({response, body}) => {
           if (response.status === 202) {
@@ -4393,7 +4463,6 @@
           }
 
           const buffer = body;
-          if (!context.active()) return null;
 
           const blockBytes = SIGNAL_STORE_BLOCK_MS / level.interval *
             (envelope ? 4 : 2);
@@ -4444,7 +4513,7 @@
           trimSignalStoreBlockCache();
           return {done: true, value: true};
         },
-      });
+      }));
       if (!loaded && context.active()) {
         throw i18n.failure("report.signal_not_ready");
       }
@@ -4522,17 +4591,21 @@
       });
     }
 
-    async function loadSignalStoreTrack(track, lo, hi, context) {
-      if (track.file) return loadSourceTrack(track,lo,hi,context);
+    function signalTrackWindow(track, lo, hi) {
       const trackEnd = track.firstBlock +
         track.blockSlots * SIGNAL_STORE_BLOCK_MS;
       const from = Math.max(track.firstBlock,
         Math.floor(lo / SIGNAL_STORE_BLOCK_MS) * SIGNAL_STORE_BLOCK_MS);
       const to = Math.min(trackEnd,
         Math.ceil(hi / SIGNAL_STORE_BLOCK_MS) * SIGNAL_STORE_BLOCK_MS);
-      if (!(to > from)) return [];
+      return to > from ? {from, to, trackEnd, level:signalStoreLevel(track, hi - lo, from, to)} : null;
+    }
 
-      const level = signalStoreLevel(track, hi - lo, from, to);
+    async function loadSignalStoreTrack(track, lo, hi, context) {
+      if (track.file) return loadSourceTrack(track,lo,hi,context);
+      const window = signalTrackWindow(track, lo, hi);
+      if (!window) return [];
+      const {from, to, trackEnd, level} = window;
       await ensureSignalStoreTrackBlocks(track, level, from, to, context);
       if (!context.active()) return [];
 
@@ -4961,7 +5034,7 @@
       if (!range) return;
       const key = signalStoreRangeKey(range.from, range.to);
       if (reportRangeView?.key !== key) {
-        cancelReportRangeRequest();
+        replaceReportRangeRequest(range);
         reportRangeView = {
           key,
           from: range.from,
@@ -5479,6 +5552,7 @@
     let reportHandledNightTicket = 0;
     let reportRequestedOximetryRevision = "";
     const reportSignalBlockCache = new Map();
+    const reportPendingBlocks = new Map();
     const reportEventClientCache = new Map();
     let reportRangeView = null;
     let reportRangeToken = 0;
