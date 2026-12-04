@@ -202,8 +202,6 @@ void StorageSyncEngine::reset_run_locked(bool keep_status) {
     pending_done_day_[0] = '\0';
     pending_state_bytes_.reset();
     day_load_resume_phase_ = WorkPhase::NextFile;
-    pending_state_uploaded_ = 0;
-    pending_state_skipped_ = 0;
     if (!keep_status) {
         const StorageSyncPersistentStatus preserved = status_;
         status_ = StorageSyncStatus();
@@ -960,11 +958,9 @@ bool StorageSyncEngine::next_file_locked() {
                     fail_locked("done_marker_path_failed");
                     return false;
                 }
-                phase_ = !state_batch_.empty()
-                    ? WorkPhase::FlushState
-                    : pending_done_day_[0]
-                        ? WorkPhase::WriteDoneMarker
-                        : WorkPhase::NextFile;
+                state_batch_.clear();
+                phase_ = pending_done_day_[0] ? WorkPhase::WriteDoneMarker
+                                              : WorkPhase::NextFile;
                 return true;
             }
             return plan_file_locked(item);
@@ -984,9 +980,8 @@ bool StorageSyncEngine::next_file_locked() {
             fail_locked("unexpected_planner_decision");
             return false;
         case StorageExportPlannerResult::Done:
-            if (!state_batch_.empty()) {
-                phase_ = WorkPhase::FlushState;
-            } else if (source_catalog_ && (oximetry_source_ = source_catalog_->next_oximetry_source(source_cursor_))) {
+            state_batch_.clear();
+            if (source_catalog_ && (oximetry_source_ = source_catalog_->next_oximetry_source(source_cursor_))) {
                 const int n = snprintf(source_state_dir_, sizeof(source_state_dir_), "%s/ox/%s",
                                        state_dir_, oximetry_source_);
                 if (n < 0 || size_t(n) >= sizeof(source_state_dir_)) {
@@ -1053,23 +1048,8 @@ bool StorageSyncEngine::queue_current_state_locked() {
         return false;
     }
 
-    if (current_file_.completion == FileCompletion::Uploaded) {
-        pending_state_uploaded_++;
-    } else {
-        pending_state_skipped_++;
-    }
-
-    const bool batch_state = current_file_.batch_state;
-    clear_current_file_locked();
-    phase_ = batch_state ? WorkPhase::NextFile : WorkPhase::FlushState;
+    phase_ = WorkPhase::FlushState;
     return true;
-}
-
-void StorageSyncEngine::commit_pending_file_counts_locked() {
-    status_.files_uploaded += pending_state_uploaded_;
-    status_.files_skipped += pending_state_skipped_;
-    pending_state_uploaded_ = 0;
-    pending_state_skipped_ = 0;
 }
 
 bool StorageSyncEngine::schedule_completed_datalog_day_locked(const char *day) {
@@ -1092,8 +1072,7 @@ bool StorageSyncEngine::schedule_completed_datalog_day_locked(const char *day) {
 bool StorageSyncEngine::prepare_state_file_locked() {
     if (pending_state_bytes_) return pending_state_path_[0] != '\0';
 
-    const char *state_path = state_batch_.first_state_path();
-    if (!state_path || !state_path[0]) return false;
+    const char *state_path = current_file_.state_path;
     const StorageExportInventoryView *inventory =
         inventory_session_.inventory_for_state_path(inventory_state_dir(), state_path);
     if (!inventory) return false;
@@ -1167,7 +1146,7 @@ bool StorageSyncEngine::plan_file_locked(const StorageExportPlannerItem &item) {
     copy_cstr(current_file_.state_path,
               sizeof(current_file_.state_path),
               item.state_path);
-    current_file_.batch_state =
+    current_file_.shared_receipt =
         item.state_write_mode == StorageExportStateWriteMode::Append;
     current_file_.local_state_complete = item.local_state_complete;
     if (current_file_.local_state_complete) {
@@ -1220,8 +1199,6 @@ void StorageSyncEngine::finish_run_locked() {
     pending_state_path_[0] = '\0';
     pending_done_day_[0] = '\0';
     pending_state_bytes_.reset();
-    pending_state_uploaded_ = 0;
-    pending_state_skipped_ = 0;
     clear_current_file_locked();
     ensured_remote_dir_[0] = '\0';
     const bool current_run_verify = run_kind_is_verify(current_run_kind_);
@@ -1376,8 +1353,6 @@ void StorageSyncEngine::fail_locked(const char *error) {
     pending_state_path_[0] = '\0';
     pending_done_day_[0] = '\0';
     pending_state_bytes_.reset();
-    pending_state_uploaded_ = 0;
-    pending_state_skipped_ = 0;
     ensured_remote_dir_[0] = '\0';
     status_.state = StorageSyncState::Error;
     status_.pending = false;
@@ -1627,13 +1602,6 @@ ExportStep StorageSyncEngine::step_validate_local_locked() {
 }
 
 ExportStep StorageSyncEngine::step_flush_state_locked() {
-    if (state_batch_.empty()) {
-        commit_pending_file_counts_locked();
-        phase_ = pending_done_day_[0] ? WorkPhase::WriteDoneMarker
-                                      : WorkPhase::NextFile;
-        return ExportStep::Working;
-    }
-
     const StorageFileClientResult io_result = state_io_.poll();
     if (io_result == StorageFileClientResult::Waiting) {
         return ExportStep::Waiting;
@@ -1645,22 +1613,20 @@ ExportStep StorageSyncEngine::step_flush_state_locked() {
     }
     if (io_result == StorageFileClientResult::Ready) {
         state_io_.reset();
-        state_batch_.erase_state_path(pending_state_path_);
+        // The day inventory predates this run; keep its new rows for the next file.
+        if (!current_file_.shared_receipt) state_batch_.erase_state_path(pending_state_path_);
         pending_state_path_[0] = '\0';
         pending_state_bytes_.reset();
-        if (state_batch_.empty()) {
-            commit_pending_file_counts_locked();
-            phase_ = pending_done_day_[0] ? WorkPhase::WriteDoneMarker
-                                          : WorkPhase::NextFile;
-        }
+
+        if (current_file_.completion == FileCompletion::Uploaded) status_.files_uploaded++;
+        else status_.files_skipped++;
+
+        clear_current_file_locked();
+        phase_ = WorkPhase::NextFile;
         return ExportStep::Working;
     }
 
-    const char *state_path = state_batch_.first_state_path();
-    if (!state_path || !state_path[0]) {
-        fail_locked("state_path_missing");
-        return ExportStep::Idle;
-    }
+    const char *state_path = current_file_.state_path;
     if (!inventory_session_.inventory_for_state_path(inventory_state_dir(), state_path)) {
         char day[9] = {};
         if (!storage_export_state_path_datalog_day(inventory_state_dir(),

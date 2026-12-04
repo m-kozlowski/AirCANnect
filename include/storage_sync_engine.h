@@ -185,7 +185,7 @@ private:
         uint64_t mtime = 0;
         uint64_t offset = 0;
         bool local_state_complete = false;
-        bool batch_state = false;
+        bool shared_receipt = false;
         FileCompletion completion = FileCompletion::None;
         StorageStreamReader local;
     };
@@ -278,7 +278,6 @@ private:
                                  char *out,
                                  size_t out_size) const;
     bool queue_current_state_locked();
-    void commit_pending_file_counts_locked();
     bool schedule_completed_datalog_day_locked(const char *day);
     bool prepare_state_file_locked();
     bool prepare_done_marker_locked();
@@ -349,8 +348,6 @@ private:
     char pending_state_path_[AC_STORAGE_SYNC_STATE_PATH_MAX] = {};
     char pending_done_day_[9] = {};
     std::shared_ptr<const LargeByteBuffer> pending_state_bytes_;
-    uint32_t pending_state_uploaded_ = 0;
-    uint32_t pending_state_skipped_ = 0;
 
     // durable result metadata
     char pending_metadata_path_[AC_STORAGE_SYNC_STATE_PATH_MAX] = {};
