@@ -14,7 +14,7 @@ public:
     void begin(ReportOximetryArchive &archive, StorageScanPort &scans,
                StorageReadPort &reads, StorageRangeWritePort &ranges,
                StorageAtomicWritePort &writes, StorageDeletePort &deletes, StoragePathPort &paths);
-    bool poll(bool allowed, bool pressure);
+    bool poll(bool allowed, bool pressure, uint32_t now_ms);
     bool active() const { return scan_.valid() || entries_ || delete_id_; }
     bool deleting() const { return delete_id_ != 0 || remove_directory_.valid(); }
     bool settled() const {
@@ -40,6 +40,8 @@ private:
     size_t cursor_ = 0;
     uint32_t delete_id_ = 0;
     bool due_ = false, pressure_ = false, current_ = false, manifest_ = false;
+    bool retry_ = false;
+    uint32_t failed_at_ms_ = 0;
     bool copies_only_ = false;
     ReportOximetryPlanes planes_;
     Phase phase_ = Phase::Select;

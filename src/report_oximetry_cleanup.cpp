@@ -104,11 +104,17 @@ bool ReportOximetryCleanup::cancel() {
 
 void ReportOximetryCleanup::forget_media() {
     originals_.reset();
-    copies_only_ = pressure_ = due_ = false;
+    copies_only_ = pressure_ = due_ = retry_ = false;
 }
 
-bool ReportOximetryCleanup::poll(bool allowed, bool pressure) try {
+bool ReportOximetryCleanup::poll(bool allowed, bool pressure, uint32_t now_ms) try {
     if (!archive_) return false;
+    if (retry_) {
+        if (active() && !cancel()) return false;
+        if (static_cast<uint32_t>(now_ms - failed_at_ms_) < 1000) return false;
+        retry_ = false;
+    }
+
     if (!allowed && !active() && pressure == pressure_) return false;
 
     const auto originals = archive_->originals();
@@ -148,8 +154,8 @@ bool ReportOximetryCleanup::poll(bool allowed, bool pressure) try {
             const auto s = scans_->request_scan({&root, 1, true, 1, inventory ? cache_directory : nullptr});
             if (s.admission == OperationAdmission::Busy) return false;
             if (!s.accepted()) {
-                if (inventory) due_ = false;
-                else next();
+                due_ = retry_ = true;
+                failed_at_ms_ = now_ms;
             } else scan_ = s.ticket;
             return true;
         }
@@ -157,8 +163,8 @@ bool ReportOximetryCleanup::poll(bool allowed, bool pressure) try {
         if (!scans_->take_completion(scan_, done)) return false;
         scan_ = {};
         if (done.outcome.disposition != OperationDisposition::Succeeded || !done.snapshot) {
-            if (inventory) due_ = false;
-            else next();
+            due_ = retry_ = true;
+            failed_at_ms_ = now_ms;
             return true;
         }
         if (inventory) {
@@ -295,7 +301,8 @@ bool ReportOximetryCleanup::poll(bool allowed, bool pressure) try {
     }
     return true;
 } catch (const std::bad_alloc &) {
-    if (cancel()) due_ = false;
+    due_ = retry_ = true;
+    failed_at_ms_ = now_ms;
     return false;
 }
 

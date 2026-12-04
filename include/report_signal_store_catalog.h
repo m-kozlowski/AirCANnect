@@ -48,6 +48,16 @@ public:
     size_t metadata_bytes() const;
 
 private:
+    // Reserve the retirement link with the snapshot, before it can reach
+    // readers. Retiring a published snapshot must not require more memory.
+    struct ReaderLink {
+        std::weak_ptr<const ReportSignalStoreCatalog> catalog;
+        std::shared_ptr<ReaderLink> next;
+    };
+    std::shared_ptr<ReaderLink> reader_ =
+        std::allocate_shared<ReaderLink>(LargeAllocator<ReaderLink>());
+    friend class ReportGenerationCleanup;
+
     using Records = std::vector<ReportSignalStoreCatalogRecord, LargeAllocator<ReportSignalStoreCatalogRecord>>;
     struct Block {
         int32_t key;

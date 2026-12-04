@@ -34,8 +34,8 @@ public:
     bool pending() const;
     bool pending_generations() const;
     bool settled() const {
-        return !pending() && !restart_ && deferred_.empty() && !day_.valid() &&
-               !scan_ticket_.valid() && !tracking_failed_ && oximetry_.settled();
+        return !pending() && !restart_ && !scan_after_readers_ && deferred_.empty() && !day_.valid() &&
+               !scan_ticket_.valid() && oximetry_.settled();
     }
     bool waiting_for_storage() const {
         return scan_ticket_.valid() || metadata_.status().active() ||
@@ -50,10 +50,11 @@ public:
     bool forget_media();
 
 private:
-    using Retired = std::weak_ptr<const ReportSignalStoreCatalog>;
     enum class ReclaimPhase { Idle, Metadata, Pin, Scan, Verify, Publish, Delete };
 
-    void release_readers();
+    void release_readers(const ReportSignalStoreCatalog *current = nullptr, bool forget = false);
+    void rescan_catalog();
+    size_t work_size() const;
     bool protected_generation(uint32_t generation) const;
 
     bool discard_scan();
@@ -72,13 +73,14 @@ private:
     // Published generations and reader lifetimes
     std::shared_ptr<const ReportSignalStoreCatalog> catalog_;
     std::shared_ptr<const NightCatalogLayoutIssues> layout_issues_;
-    std::vector<Retired, LargeAllocator<Retired>> retired_;
-    bool tracking_failed_ = false;
+    std::shared_ptr<ReportSignalStoreCatalog::ReaderLink> retired_;
 
     // Nights awaiting cleanup, including those deferred for readers
     std::vector<SleepDayId, LargeAllocator<SleepDayId>> pending_;
     std::vector<SleepDayId, LargeAllocator<SleepDayId>> deferred_;
     bool restart_ = false;
+    bool scan_catalog_ = false;
+    bool scan_after_readers_ = false;
     bool waiting_for_readers_ = false;
     size_t night_cursor_ = 0;
     SleepDayId day_;
