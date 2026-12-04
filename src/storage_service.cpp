@@ -42,6 +42,7 @@
 #include "storage_path.h"
 #include "storage_path_service.h"
 #include "storage_range_write_service.h"
+#include "storage_receipt_migration.h"
 #include "storage_read_file.h"
 #include "storage_scan_service.h"
 #include "storage_stream_service.h"
@@ -473,6 +474,7 @@ void queue_report_source_change(const JobSlot &job) {
 
 // Fold both ends of a user move or the removed children of a delete into one notice.
 void storage_path_changed(const char *path, bool refresh_catalogs) {
+    ReceiptMigration::path_changed(path);
     edf_overview.path_changed(path);
     if (!refresh_catalogs) return;
 
@@ -2687,6 +2689,7 @@ bool process_usb_mode() {
         if (!edf_drained) return false;
 
         if (!OximetryCsv::release_media()) return true;
+        ReceiptMigration::release_media();
 
         if (!released) {
             (void)process_close_all();
@@ -2787,6 +2790,8 @@ void task_entry(void *) {
         const bool capture_running = storage_therapy_active.load() &&
                                       !capture_paused.load();
         delete_service.set_paused(!delete_work_allowed.load() || capture_running);
+        if (!Storage::mounted()) ReceiptMigration::release_media();
+        else if (!delete_work_allowed.load() || capture_running) ReceiptMigration::pause();
 
         if (read_release_requested.exchange(false, std::memory_order_acq_rel)) {
             if (active_read_index != SIZE_MAX) {
@@ -2925,6 +2930,9 @@ void task_entry(void *) {
                     did_work = true;
                 } else if (Storage::poll(capacity_update_allowed.load() &&
                                          !capture_running)) {
+                    did_work = true;
+                } else if (storage_mounted && !capture_running && !StorageUsb::suspended() &&
+                           delete_work_allowed.load() && ReceiptMigration::step(now_ms)) {
                     did_work = true;
                 }
             }
