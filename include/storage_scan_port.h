@@ -20,6 +20,22 @@ struct StorageScanRoot {
     bool recursive = false;
 };
 
+struct StorageScanEntryView {
+    const char *path = nullptr;
+    bool directory = false;
+    uint8_t root_index = 0;
+    uint64_t size = 0;
+    uint64_t modified = 0;
+};
+
+class StorageScanVisitor {
+public:
+    virtual ~StorageScanVisitor() = default;
+    // Called on the Storage worker. The path is borrowed for this call only.
+    // Return true to retain this entry in the scan snapshot.
+    virtual bool collect(const StorageScanEntryView &entry) noexcept = 0;
+};
+
 struct StorageScanCommand {
     // request_scan() copies every root before returning.
     const StorageScanRoot *roots = nullptr;
@@ -31,19 +47,14 @@ struct StorageScanCommand {
     enum class Visit { Skip, Descend, Collect };
     using Filter = Visit (*)(size_t depth, const char *name, bool directory);
     Filter filter = nullptr;
+    // An optional bounded result in place of collecting every path.
+    // Inspect only after successful completion; an abandoned job retains it.
+    std::shared_ptr<StorageScanVisitor> visitor = {};
 
     bool valid() const {
         return roots && root_count > 0 &&
                root_count <= AC_STORAGE_SCAN_ROOT_MAX && generation != 0;
     }
-};
-
-struct StorageScanEntryView {
-    const char *path = nullptr;
-    bool directory = false;
-    uint8_t root_index = 0;
-    uint64_t size = 0;
-    uint64_t modified = 0;
 };
 
 class StorageScanSnapshot {

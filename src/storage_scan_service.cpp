@@ -40,6 +40,7 @@ struct StorageScanService::Job {
     bool abandoned = false;
     bool include_directories = false;
     StorageScanCommand::Filter filter = nullptr;
+    std::shared_ptr<StorageScanVisitor> visitor;
     OperationTicket ticket;
     Root roots[AC_STORAGE_SCAN_ROOT_MAX];
     size_t root_count = 0;
@@ -150,6 +151,7 @@ OperationSubmission StorageScanService::request_scan(
     job_->ticket = next_ticket_locked(command.generation);
     job_->include_directories = command.include_directories;
     job_->filter = command.filter;
+    job_->visitor = command.visitor;
     job_->root_count = command.root_count;
     for (size_t i = 0; i < command.root_count; ++i) {
         copy_cstr(job_->roots[i].path,
@@ -275,6 +277,10 @@ bool StorageScanService::append_entry_locked(const char *path,
                                              uint64_t size,
                                              uint64_t modified) {
     if (!job_->snapshot || !path || !path[0]) return false;
+
+    if (job_->visitor && !job_->visitor->collect({path, directory, root_index, size, modified})) {
+        return true;
+    }
 
     StorageScanSnapshot &snapshot = *job_->snapshot;
     const size_t path_length = strlen(path) + 1;

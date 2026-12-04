@@ -10,7 +10,6 @@
 namespace aircannect {
 namespace {
 
-constexpr size_t ENTRY_BUDGET = 32;
 constexpr uint32_t RETRY_MS = 10000;
 
 int session_file_index(EdfInventoryFileKind kind) {
@@ -31,14 +30,30 @@ bool datalog_day(const char *path) {
            SleepDayId::from_yyyymmdd(path + 9, day);
 }
 
+StorageScanCommand::Visit visit_older_files(size_t depth, const char *name, bool directory) {
+    using Visit = StorageScanCommand::Visit;
+    SleepDayId day;
+    if (depth == 1 && directory && SleepDayId::from_yyyymmdd(name, day)) return Visit::Descend;
+    return depth == 2 && !directory ? Visit::Collect : Visit::Skip;
+}
+
 }  // namespace
 
-bool EdfRecordingOverview::Session::note_file(const char *path, uint64_t bytes) {
+bool EdfRecordingOverview::Session::note_file(const char *path, uint64_t bytes, char *selected_day) {
     EdfInventoryEntry entry;
     if (!edf_inventory_describe_path(path, entry)) return false;
 
     const int slot = session_file_index(entry.kind);
     if (slot < 0) return false;
+
+    if (selected_day) {
+        const int by_day = strcmp(entry.sleep_day, selected_day);
+        if (by_day < 0) return false;
+        if (by_day > 0) {
+            *this = {};
+            copy_cstr(selected_day, sizeof(entry.sleep_day), entry.sleep_day);
+        }
+    }
 
     const int order = strcmp(entry.session_stamp, stamp);
     if (order < 0) return false;
@@ -53,6 +68,18 @@ bool EdfRecordingOverview::Session::note_file(const char *path, uint64_t bytes) 
     present |= bit;
     sizes[slot] = bytes;
     return true;
+}
+
+bool EdfRecordingOverview::ScanResult::collect(const StorageScanEntryView &entry) noexcept {
+    if (phase != Phase::Root) {
+        if (!entry.directory) session.note_file(entry.path, entry.size, day);
+        return false;
+    }
+
+    if (entry.directory && datalog_day(entry.path) && strcmp(entry.path + 9, day) > 0) {
+        copy_cstr(day, sizeof(day), entry.path + 9);
+    }
+    return false;
 }
 
 void EdfRecordingOverview::publish_session(bool refreshing) {
@@ -109,12 +136,8 @@ bool EdfRecordingOverview::discard_scan() {
     if (ticket_.valid() && !scan_.abandon(ticket_)) return false;
 
     ticket_ = {};
-    days_.reset();
-    files_.reset();
-    candidate_ = {};
-    cursor_ = 0;
+    result_.reset();
     day_[0] = '\0';
-    next_day_[0] = '\0';
     phase_ = Phase::Root;
     restart_ = false;
     return true;
@@ -134,11 +157,19 @@ bool EdfRecordingOverview::request_scan(uint32_t now_ms) {
         snprintf(path, sizeof(path), "/DATALOG/%s", day_);
     }
 
-    const StorageScanRoot root{path, false};
+    const StorageScanRoot root{path, phase_ == Phase::OlderDays};
     StorageScanCommand command;
     command.roots = &root;
     command.root_count = 1;
     command.include_directories = phase_ == Phase::Root;
+    if (phase_ == Phase::OlderDays) command.filter = visit_older_files;
+    try {
+        if (!result_) result_ = std::make_shared<ScanResult>(phase_);
+    } catch (const std::bad_alloc &) {
+        fail("edf_overview_scan_alloc_failed", now_ms);
+        return true;
+    }
+    command.visitor = result_;
     command.generation = ++generation_;
     if (!command.generation) command.generation = ++generation_;
 
@@ -156,58 +187,6 @@ bool EdfRecordingOverview::request_scan(uint32_t now_ms) {
         ++snapshot_.revision;
     }
     return true;
-}
-
-void EdfRecordingOverview::select_day() {
-    for (size_t budget = ENTRY_BUDGET; cursor_ < days_->size() && budget;
-         --budget, ++cursor_) {
-        StorageScanEntryView entry;
-        if (!days_->entry(cursor_, entry) || !entry.directory ||
-            !datalog_day(entry.path)) {
-            continue;
-        }
-
-        const char *day = entry.path + 9;
-        if ((!day_[0] || strcmp(day, day_) < 0) &&
-            strcmp(day, next_day_) > 0) {
-            copy_cstr(next_day_, sizeof(next_day_), day);
-        }
-    }
-    if (cursor_ < days_->size()) return;
-
-    if (next_day_[0]) {
-        copy_cstr(day_, sizeof(day_), next_day_);
-        next_day_[0] = '\0';
-        phase_ = Phase::Day;
-    } else {
-        latest_ = {};
-        publish_session(false);
-        days_.reset();
-        phase_ = Phase::Idle;
-    }
-    cursor_ = 0;
-}
-
-void EdfRecordingOverview::read_day() {
-    for (size_t budget = ENTRY_BUDGET; cursor_ < files_->size() && budget;
-         --budget, ++cursor_) {
-        StorageScanEntryView entry;
-        if (files_->entry(cursor_, entry) && !entry.directory) {
-            candidate_.note_file(entry.path, entry.size);
-        }
-    }
-    if (cursor_ < files_->size()) return;
-
-    files_.reset();
-    cursor_ = 0;
-    if (candidate_.present) {
-        latest_ = candidate_;
-        publish_session(false);
-        days_.reset();
-        phase_ = Phase::Idle;
-    } else {
-        phase_ = Phase::SelectDay;
-    }
 }
 
 bool EdfRecordingOverview::poll(bool mounted, bool allow_scan, uint32_t now_ms) {
@@ -248,20 +227,21 @@ bool EdfRecordingOverview::poll(bool mounted, bool allow_scan, uint32_t now_ms) 
             !completion.snapshot) {
             fail(completion.error[0] ? completion.error : "edf_overview_scan_failed",
                  now_ms);
-        } else if (phase_ == Phase::Root) {
-            days_ = std::move(completion.snapshot);
-            phase_ = Phase::SelectDay;
+        } else if (phase_ == Phase::Root && result_->day[0]) {
+            copy_cstr(day_, sizeof(day_), result_->day);
+            phase_ = Phase::Day;
+        } else if (phase_ == Phase::Day && !result_->session.present) {
+            phase_ = Phase::OlderDays;
         } else {
-            files_ = std::move(completion.snapshot);
-            candidate_ = {};
+            latest_ = result_->session;
+            publish_session(false);
+            phase_ = Phase::Idle;
         }
+        result_.reset();
         return true;
     }
 
-    if (phase_ == Phase::SelectDay) select_day();
-    else if (files_) read_day();
-    else return request_scan(now_ms);
-    return true;
+    return request_scan(now_ms);
 }
 
 }  // namespace aircannect
