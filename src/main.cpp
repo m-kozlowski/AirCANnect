@@ -1831,7 +1831,11 @@ static void poll_usb_storage() {
         return;
     }
 
-    if (state == StorageUsbState::Restoring) StorageUsb::resume_local();
+    if (state == StorageUsbState::Restoring) {
+        StorageUsb::resume_local();
+        export_coordinator.storage_returned();
+    }
+
     const bool requested = StorageUsb::suspended();
     if (!requested && !suspended) return;
 

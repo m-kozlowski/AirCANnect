@@ -40,6 +40,7 @@ public:
     // external requests
     bool request(const ExportRequest &request);
     bool request_sync();
+    void storage_returned();
     void rearm_idle_backfill(ExportEndpoint endpoint);
     void oximetry_published(const ReportOximetryChange &change);
 

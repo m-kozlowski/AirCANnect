@@ -343,6 +343,12 @@ void ExportCoordinator::queue_startup_checks(const ExportTaskControlSnapshot &st
     }
 }
 
+void ExportCoordinator::storage_returned() {
+    // release_media() discarded any unfinished check. A successful one is
+    // still recorded by the endpoint itself.
+    for (auto &state : endpoints_) state.check_requested_generation = 0;
+}
+
 void ExportCoordinator::rearm_idle_backfill(ExportEndpoint id) {
     schedule(id).backfill_queued_generation = 0;
     if (status_snapshot_.endpoint(id).configured) idle_backfill_due_ms_ = 0;
