@@ -613,10 +613,7 @@ ExportStep SleepHqSyncEngine::step_load_inventory_locked() {
         return ExportStep::Working;
     }
     if (oximetry_source_) return begin_export_work_locked();
-    if (!prepare_remote_reconcile_locked(error, sizeof(error))) {
-        fail_locked(error[0] ? error : "remote_reconcile_failed");
-        return ExportStep::Idle;
-    }
+    reset_remote_reconcile_locked();
 
     phase_ = WorkPhase::ReadIdentification;
     return ExportStep::Working;
@@ -688,71 +685,7 @@ void SleepHqSyncEngine::clear_remote_files_locked() {
     remote_file_lookup_failed_ = false;
 }
 
-bool SleepHqSyncEngine::reserve_remote_dates_locked(size_t needed) {
-    if (needed <= remote_date_capacity_) return true;
-    size_t next = remote_date_capacity_ == 0 ? 16 : remote_date_capacity_ * 2;
-    while (next < needed) next *= 2;
-    RemoteMachineDateCache *items = static_cast<RemoteMachineDateCache *>(
-        Memory::alloc_large(sizeof(RemoteMachineDateCache) * next, false));
-    if (!items) {
-        Log::logf(CAT_EXPORT, LOG_ERROR,
-                  "[SLEEPHQ] remote date cache allocation failed entries=%u bytes=%u\n",
-                  static_cast<unsigned>(next),
-                  static_cast<unsigned>(sizeof(RemoteMachineDateCache) *
-                                        next));
-        return false;
-    }
-    for (size_t i = 0; i < next; ++i) {
-        new (&items[i]) RemoteMachineDateCache();
-    }
-    for (size_t i = 0; i < remote_date_count_; ++i) {
-        items[i] = remote_dates_[i];
-    }
-    if (remote_dates_) Memory::free(remote_dates_);
-    remote_dates_ = items;
-    remote_date_capacity_ = next;
-    return true;
-}
-
-bool SleepHqSyncEngine::cache_remote_date_locked(const char *day, bool exists) {
-    if (!day || !day[0]) return false;
-    for (size_t i = 0; i < remote_date_count_; ++i) {
-        RemoteMachineDateCache &entry = remote_dates_[i];
-        if (strcmp(entry.day, day) == 0) {
-            entry.exists = exists;
-            return true;
-        }
-    }
-    if (!reserve_remote_dates_locked(remote_date_count_ + 1)) return false;
-    RemoteMachineDateCache &entry = remote_dates_[remote_date_count_++];
-    copy_cstr(entry.day, sizeof(entry.day), day);
-    entry.exists = exists;
-    return true;
-}
-
-bool SleepHqSyncEngine::cached_remote_date_exists_locked(const char *day,
-                                                      bool &exists) const {
-    if (!day || !day[0]) return false;
-    for (size_t i = 0; i < remote_date_count_; ++i) {
-        const RemoteMachineDateCache &entry = remote_dates_[i];
-        if (strcmp(entry.day, day) == 0) {
-            exists = entry.exists;
-            return true;
-        }
-    }
-    return false;
-}
-
-void SleepHqSyncEngine::clear_remote_dates_locked() {
-    if (remote_dates_) {
-        for (size_t i = 0; i < remote_date_capacity_; ++i) {
-            remote_dates_[i].~RemoteMachineDateCache();
-        }
-        Memory::free(remote_dates_);
-    }
-    remote_dates_ = nullptr;
-    remote_date_count_ = 0;
-    remote_date_capacity_ = 0;
+void SleepHqSyncEngine::reset_remote_reconcile_locked() {
     remote_machine_id_ = 0;
     remote_machine_next_page_ = 1;
     remote_machine_pages_loaded_ = 0;
@@ -935,7 +868,7 @@ void SleepHqSyncEngine::reset_run_locked(bool keep_status) {
     clear_current_file_locked();
     clear_staged_locked();
     clear_remote_files_locked();
-    clear_remote_dates_locked();
+    reset_remote_reconcile_locked();
     state_batch_.clear();
     state_io_.reset();
     rebuild_marker_file_.reset();
@@ -2561,20 +2494,6 @@ void SleepHqSyncEngine::note_remote_machine_missing_locked() {
               remote_serial_);
 }
 
-bool SleepHqSyncEngine::prepare_remote_reconcile_locked(char *error,
-                                                     size_t error_size) {
-    remote_machine_id_ = 0;
-    remote_machine_next_page_ = 1;
-    remote_machine_pages_loaded_ = 0;
-    remote_reconcile_enabled_ = false;
-    remote_reconcile_all_missing_ = false;
-    remote_serial_[0] = '\0';
-    remote_date_count_ = 0;
-
-    copy_cstr(error, error_size, "");
-    return true;
-}
-
 bool SleepHqSyncEngine::resolve_pending_datalog_day_locked(
     bool &needs_lookup,
     char *error,
@@ -2599,28 +2518,6 @@ bool SleepHqSyncEngine::resolve_pending_datalog_day_locked(
         return begin_remote_missing_datalog_day_locked(error, error_size);
     }
 
-    bool exists = false;
-    if (cached_remote_date_exists_locked(pending_remote_day_, exists)) {
-        if (!exists) {
-            return begin_remote_missing_datalog_day_locked(error, error_size);
-        }
-        const bool resolved = export_planner_.resolve_datalog_day_decision(
-            false, error, error_size);
-        if (resolved) {
-            pending_remote_day_[0] = '\0';
-            pending_remote_day_local_complete_ = false;
-            phase_ = WorkPhase::NextFile;
-        }
-        return resolved;
-    }
-
-    char iso_date[11] = {};
-    if (!datalog_day_to_iso_date(pending_remote_day_,
-                                 iso_date,
-                                 sizeof(iso_date))) {
-        copy_cstr(error, error_size, "bad_datalog_day");
-        return false;
-    }
     needs_lookup = true;
     return true;
 }
@@ -3113,6 +3010,18 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
         return status_.pending ? ExportStep::Waiting : ExportStep::Idle;
     }
 
+    if (phase == WorkPhase::FetchRemoteFiles &&
+        (!result.ok || !remote_files_.merge_from(result.remote_files))) {
+        remote_files_.clear();
+        remote_file_lookup_failed_ = true;
+        Log::logf(CAT_EXPORT, LOG_WARN,
+                  "[SLEEPHQ] remote file lookup skipped; uploading local file: %s\n",
+                  result.ok ? "cache_alloc" : result.error);
+
+        phase_ = WorkPhase::UploadFile;
+        return ExportStep::Working;
+    }
+
     if (!result.ok) {
         current_file_.close(false);
         if (phase == WorkPhase::ReadIdentification) {
@@ -3157,18 +3066,6 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
             pending_remote_day_[0] = '\0';
             pending_remote_day_local_complete_ = false;
             phase_ = WorkPhase::NextFile;
-            return ExportStep::Working;
-        }
-
-        if (phase == WorkPhase::FetchRemoteFiles) {
-            Log::logf(CAT_EXPORT,
-                      LOG_WARN,
-                      "[SLEEPHQ] remote file lookup failed; falling back to upload: %s\n",
-                      result.error[0]
-                          ? result.error
-                          : "remote_file_list_failed");
-            remote_file_lookup_failed_ = true;
-            phase_ = WorkPhase::UploadFile;
             return ExportStep::Working;
         }
 
@@ -3260,12 +3157,6 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
             return ExportStep::Working;
 
         case WorkPhase::ResolveDatalogDay: {
-            if (!cache_remote_date_locked(pending_remote_day_,
-                                          result.remote_date_exists)) {
-                fail_locked("remote_date_cache_alloc");
-                return ExportStep::Idle;
-            }
-
             char error[AC_SLEEPHQ_ERROR_MAX] = {};
             if (!result.remote_date_exists) {
                 if (!begin_remote_missing_datalog_day_locked(
@@ -3324,10 +3215,6 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
             return ExportStep::Working;
 
         case WorkPhase::FetchRemoteFiles:
-            if (!remote_files_.merge_from(result.remote_files)) {
-                fail_locked("remote_file_cache_alloc");
-                return ExportStep::Idle;
-            }
             remote_file_next_page_++;
             remote_file_cache_complete_ = !result.has_more;
             Log::logf(CAT_EXPORT,

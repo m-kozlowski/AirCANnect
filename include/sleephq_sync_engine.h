@@ -195,11 +195,6 @@ private:
         }
     };
 
-    struct RemoteMachineDateCache {
-        char day[9] = {};
-        bool exists = false;
-    };
-
     struct MachineListContext {
         const char *serial = nullptr;
         uint32_t machine_id = 0;
@@ -315,11 +310,7 @@ private:
     void clear_remote_files_locked();
 
     // remote machine/date reconcile
-    bool reserve_remote_dates_locked(size_t needed);
-    bool cache_remote_date_locked(const char *day, bool exists);
-    bool cached_remote_date_exists_locked(const char *day,
-                                          bool &exists) const;
-    void clear_remote_dates_locked();
+    void reset_remote_reconcile_locked();
     bool build_datalog_rebuild_marker_path_locked(const char *day,
                                                   char *out,
                                                   size_t out_size) const;
@@ -336,7 +327,6 @@ private:
         const BackgroundOperationControl &operation,
         char *error,
         size_t error_size);
-    bool prepare_remote_reconcile_locked(char *error, size_t error_size);
     void note_remote_machine_missing_locked();
 
     // work phases
@@ -430,9 +420,6 @@ private:
         deferred_files_;
 
     // remote reconcile
-    RemoteMachineDateCache *remote_dates_ = nullptr;
-    size_t remote_date_count_ = 0;
-    size_t remote_date_capacity_ = 0;
     uint32_t remote_machine_id_ = 0;
     uint32_t remote_machine_next_page_ = 1;
     uint32_t remote_machine_pages_loaded_ = 0;
