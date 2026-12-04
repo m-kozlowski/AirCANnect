@@ -274,12 +274,17 @@ std::shared_ptr<const ReportSummaryPage> ReportCatalogJson::page(SleepDayId anch
                 end = start + 3 * 86400000;
             }
 
-            const auto &slices = ox.slices;
-            auto it = std::lower_bound(slices.begin(), slices.end(), start / 1000 - ox.max_window_s,
-                [&](size_t i, int64_t lower) { return (*oximetry)[i].noon_s < lower; });
-            for (; it != slices.end(); ++it) {
-                const auto &r = (*oximetry)[*it];
-                if (r.noon_s * 1000 >= end) break;
+            std::vector<size_t, LargeAllocator<size_t>> slices;
+            if (oximetry) oximetry->visit_window(start, end, [&](size_t i, const auto &r) {
+                if (r.noon_s * 1000 < end && r.next_noon_s * 1000 > start)
+                    slices.push_back(i);
+            });
+            std::sort(slices.begin(), slices.end(), [&](size_t a, size_t b) {
+                const auto &left = (*oximetry)[a], &right = (*oximetry)[b];
+                return left.noon_s != right.noon_s ? left.noon_s < right.noon_s : a < b;
+            });
+            for (const auto i : slices) {
+                const auto &r = (*oximetry)[i];
                 if (!night) {
                     char day[9]{};
                     anchor.format_yyyymmdd(day, sizeof(day));

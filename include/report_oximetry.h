@@ -68,7 +68,6 @@ private:
     std::optional<ReportOximetryRecording> active_track_;
     bool active_manifest_ = false;
     std::shared_ptr<const ReportOximetryCatalog> ring_sources_;
-    std::vector<size_t, LargeAllocator<size_t>> ring_by_start_;
     int64_t offset_start_ms_ = 0, offset_end_ms_ = 0;
     std::shared_ptr<const ReportOximetryCatalog> originals_;
     ReportOximetryChange pending_{true, true}, scanning_;

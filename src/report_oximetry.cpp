@@ -6,7 +6,6 @@
 #include <charconv>
 #include <cstring>
 #include <ctime>
-#include <functional>
 #include "calendar_utils.h"
 #include "little_endian.h"
 #include "edf_time.h"
@@ -129,6 +128,75 @@ std::string ReportOximetryRecording::path() const {
            std::string(csv_bytes ? id + 5 : id, 8) + "/" + id + (csv_bytes ? ".csv" : ".bin");
 }
 
+void ReportOximetryCatalog::rebase(size_t p) {
+    size_t at = p ? blocks_[p-1].first + blocks_[p-1].data->size() : 0;
+    for (; p < blocks_.size(); ++p) {
+        blocks_[p].first = at;
+        at += blocks_[p].data->size();
+    }
+    size_ = at;
+}
+
+size_t ReportOximetryCatalog::next_unprepared(size_t first) {
+    if (first >= size_) return size_;
+    for (size_t p = page(first); p < blocks_.size(); ++p) {
+        auto &slot = blocks_[p];
+        if (!slot.track_mask) {
+            slot.track_mask = 1u << BlockRows;
+            for (size_t i = 0; i < slot.data->size(); ++i)
+                if ((*slot.data)[i].needs_tracks()) slot.track_mask |= 1u << i;
+        }
+        const auto skip = first > slot.first ? first - slot.first : 0;
+        const uint16_t pending = slot.track_mask & (~0u << skip);
+        if (pending) return slot.first + __builtin_ctz(pending);
+    }
+    return size_;
+}
+
+void ReportOximetryCatalog::insert_sorted(const Row &r) {
+    const auto key = std::make_pair(r.key(), r.noon_s);
+    auto it = std::lower_bound(begin(), end(), key, [](const auto &row, const auto &wanted) {
+        return std::make_pair(row.key(), row.noon_s) < wanted;
+    });
+    if (it == end()) {
+        push_back(r);
+        return;
+    }
+
+    const size_t index = it - begin(), p = page(index);
+    auto &rows = writable(p);
+    if (it->key() == r.key() && it->noon_s == r.noon_s) {
+        rows[index - blocks_[p].first] = r;
+        blocks_[p].bounds.reset();
+        return;
+    }
+    rows.insert(rows.begin() + (index - blocks_[p].first), r);
+    blocks_[p].bounds.reset();
+    if (rows.size() > BlockRows) {
+        auto middle = rows.begin() + BlockRows / 2;
+        auto tail = std::allocate_shared<Block>(LargeAllocator<Block>(), middle, rows.end());
+        rows.erase(middle, rows.end());
+        blocks_.insert(blocks_.begin() + p + 1, {0, std::move(tail), {}});
+    }
+    rebase(p);
+}
+
+void ReportOximetryCatalog::erase_rows(size_t first, size_t past) {
+    if (past <= first) return;
+    const size_t begin_page = page(first);
+    for (size_t p = page(past - 1) + 1; p-- > begin_page;) {
+        const auto start = blocks_[p].first, n = blocks_[p].data->size();
+        const size_t a = first > start ? first - start : 0, b = std::min(past - start, n);
+        if (a == 0 && b == n) blocks_.erase(blocks_.begin() + p);
+        else {
+            auto &rows = writable(p);
+            rows.erase(rows.begin() + a, rows.begin() + b);
+            blocks_[p].bounds.reset();
+        }
+    }
+    rebase(begin_page);
+}
+
 void ReportOximetryCatalog::index_recording_days() {
     if (empty()) {
         days_.reset();
@@ -136,18 +204,32 @@ void ReportOximetryCatalog::index_recording_days() {
     }
 
     auto index = std::allocate_shared<ReportRecordingDays>(LargeAllocator<ReportRecordingDays>());
-    for (size_t i = 0; i < size(); ++i) {
-        const auto &r = (*this)[i];
-        SleepDayId day;
-        if (!SleepDayId::from_yyyymmdd(r.day, day)) continue;
-        index->days.set(day, true);
-        index->slices.push_back(i);
-        index->max_window_s = std::max(index->max_window_s, r.next_noon_s - r.noon_s);
+    for (auto &slot : blocks_) {
+        if (!slot.bounds) {
+            auto bounds = std::allocate_shared<Bounds>(LargeAllocator<Bounds>());
+            for (const auto &r : *slot.data) {
+                SleepDayId day;
+                if (SleepDayId::from_yyyymmdd(r.day, day)) bounds->days.set(day, true);
+                bounds->start = std::min(bounds->start, r.start_ms);
+                bounds->end = std::max(bounds->end, r.report_end_ms());
+            }
+            slot.bounds = std::move(bounds);
+        }
+        for (const auto &group : slot.bounds->days.blocks) {
+            auto &days = index->days.blocks;
+            auto it = days.begin() + (index->days.locate(group.key) - days.cbegin());
+            if (it != days.end() && it->key == group.key) it->bits |= group.bits;
+            else days.insert(it, group);
+        }
+        index->ranges.push_back({slot.bounds->start, slot.bounds->end, 0,
+                                 slot.first, slot.first + slot.data->size()});
     }
 
-    std::sort(index->slices.begin(), index->slices.end(), [&](size_t a, size_t b) {
-        return (*this)[a].noon_s < (*this)[b].noon_s;
+    std::sort(index->ranges.begin(), index->ranges.end(), [](const auto &a, const auto &b) {
+        return a.start < b.start;
     });
+    int64_t latest = INT64_MIN;
+    for (auto &range : index->ranges) range.latest_end = latest = std::max(latest, range.end);
     days_ = std::move(index);
 }
 
@@ -178,7 +260,6 @@ void ReportOximetryArchive::reset() {
     active_track_.reset();
     preparing_.reset();
     ring_sources_.reset();
-    decltype(ring_by_start_)().swap(ring_by_start_);
     originals_.reset();
     prepare_pending_ = offsets_dirty_ = false;
     signal_retry_at_ = 0;
@@ -206,17 +287,13 @@ void ReportOximetryArchive::night_offsets_changed(int64_t start_ms, int64_t end_
 bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
     if (offsets_dirty_ && ring_sources_) {
         std::shared_ptr<ReportOximetryCatalog> revised;
-        const auto first = std::lower_bound(ring_by_start_.begin(), ring_by_start_.end(), offset_start_ms_,
-            [&](size_t i, int64_t start) { return (*ring_sources_)[i].start_ms < start; });
-        for (auto it = first; it != ring_by_start_.end(); ++it) {
-            const auto i = *it;
-            const auto &r = (*ring_sources_)[i];
-            if (r.start_ms >= offset_end_ms_) break;
+        ring_sources_->visit_window(offset_start_ms_, offset_end_ms_, [&](size_t i, const auto &r) {
+            if (r.csv_bytes || r.start_ms < offset_start_ms_) return;
             const auto offset = ring_offset(r.start_ms, nights);
-            if (r.offset_minutes == offset) continue;
+            if (r.offset_minutes == offset) return;
             if (!revised) revised = ring_sources_->fork();
             revised->edit(i).offset_minutes = offset;
-        }
+        });
         if (revised) ring_sources_ = std::move(revised);
     }
     offsets_dirty_ = false;
@@ -251,16 +328,6 @@ bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
         files_ = std::move(result.snapshot);
         ring_changed_ = scanning_.ring;
         building_ = std::allocate_shared<ReportOximetryCatalog>(LargeAllocator<ReportOximetryCatalog>());
-        if (scanning_.source[0] && published_) {
-            for (const auto &r : *published_) {
-                const char *directory_day = r.csv_bytes ? r.id + 5 : r.id;
-                const bool in_scope = !strcmp(scanning_.source, r.source) &&
-                    (!scanning_.directory_day[0] || !strncmp(scanning_.directory_day, directory_day, 8));
-                const bool clock_only = scanning_.clock_file[0] && !scanning_.directory_day[0];
-                if ((in_scope && !clock_only) || r.start_ms < r.noon_s * 1000) continue;
-                building_->push_back(r);
-            }
-        }
         return true;
     }
 
@@ -286,6 +353,23 @@ bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
                 if (old) old->append(*staged_clocks_.front());
                 else clock_tables_.push_back(staged_clocks_.front());
             }
+            const auto previous = preparing_ ? preparing_ : published_;
+            const bool scoped = previous && scanning_.source[0];
+            const bool clock_only = new_clock && !scanning_.directory_day[0];
+            const auto *clock = clock_table(clock_tables_, scanning_.source);
+            if (new_clock && scoped) {
+                const auto range = previous->stem_range(scanning_.source);
+                for (auto it = range.first; it != range.second && !it->csv_bytes; ++it) {
+                    if (it->start_ms < it->noon_s * 1000 ||
+                        (!clock_only && !strncmp(scanning_.directory_day, it->id, 8))) continue;
+                    auto row = *it;
+                    ReportRingClockTable::resolve(clock, row);
+                    if (row.start_ms != it->start_ms || row.observation_ms != it->observation_ms ||
+                        row.listed != it->listed || strcmp(row.peer, it->peer) || strcmp(row.serial, it->serial)) {
+                        building_->push_back(row);
+                    }
+                }
+            }
             const size_t originals = building_->size();
             for (size_t i = 0; i < originals; ++i) {
                 auto slice = (*building_)[i];
@@ -309,19 +393,15 @@ bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
             building_->sort([](const auto &a, const auto &b) {
                 return a.key() == b.key() ? a.noon_s < b.noon_s : a.key() < b.key();
             });
-            building_->index_recording_days();
-
             // A new clock can move a recording. Reuse prepared tracks only
             // when the source bytes and their night window still match.
-            const auto previous = preparing_ ? preparing_ : published_;
             if (previous) {
-                auto old = previous->begin();
                 for (size_t i = 0; i < building_->size(); ++i) {
                     auto &r = building_->edit(i);
                     r.invalid_tracks = false;
                     r.last_track_warning = 0;
-                    while (old != previous->end() && (old->key() < r.key() ||
-                           (old->key() == r.key() && old->noon_s < r.noon_s))) ++old;
+                    r.planes.reset();
+                    const auto old = previous->find_slice(r.source, r.id, r.noon_s);
                     if (old != previous->end() && old->same_track(r)) {
                         r.planes = old->planes;
                         r.invalid_tracks = old->invalid_tracks;
@@ -329,24 +409,41 @@ bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
                     }
                 }
             }
-            if (active_track_ && std::none_of(building_->begin(), building_->end(),
-                [&](const auto &r) { return active_track_->same_track(r); })) {
-                signals_->reset();
-                active_track_.reset();
+            if (scoped) {
+                auto revised = previous->fork();
+                const auto erase = [&](std::string_view prefix) {
+                    const auto range = revised->stem_range(scanning_.source, prefix);
+                    revised->erase_rows(range.first - revised->begin(), range.second - revised->begin());
+                };
+                if (!clock_only) {
+                    erase(scanning_.directory_day);
+                    if (scanning_.directory_day[0]) erase(std::string("live-") + scanning_.directory_day);
+                }
+                // Only changed clock projections outside the listed directory
+                // are in the delta. Remove their old noon slices as a unit.
+                for (auto it = building_->begin(); it != building_->end();) {
+                    const auto group = building_->stem_range(it->source, it->id);
+                    if (new_clock && !it->csv_bytes &&
+                        (clock_only || strncmp(scanning_.directory_day, it->id, 8))) erase(it->id);
+                    for (; it != group.second; ++it) revised->insert_sorted(*it);
+                }
+                building_ = std::move(revised);
+            }
+            building_->index_recording_days();
+            if (active_track_) {
+                const auto it = building_->find_slice(active_track_->source, active_track_->id,
+                                                      active_track_->noon_s);
+                if (it == building_->end() || !active_track_->same_track(*it)) {
+                    signals_->reset();
+                    active_track_.reset();
+                }
             }
             preparing_.reset();
-            prepare_pending_ = std::any_of(building_->begin(), building_->end(),
-                std::mem_fn(&ReportOximetryRecording::needs_tracks));
+            resolve_oximetry_devices(*building_);
+            prepare_pending_ = building_->next_unprepared(0) < building_->size();
             manifest_only_ = true;
             signal_retry_at_ = 0;
-            resolve_oximetry_devices(*building_);
             if (ring_changed_) {
-                decltype(ring_by_start_) by_start;
-                for (size_t i = 0; i < building_->size(); ++i)
-                    if (!(*building_)[i].csv_bytes) by_start.push_back(i);
-                std::sort(by_start.begin(), by_start.end(), [&](size_t a, size_t b) {
-                    return (*building_)[a].start_ms < (*building_)[b].start_ms;
-                });
                 if (replace_clocks) {
                     for (const auto &old : clock_tables_) {
                         if (scanning_.source[0] && old->source() != scanning_.source)
@@ -354,7 +451,6 @@ bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
                     }
                     clock_tables_.swap(staged_clocks_);
                 }
-                ring_by_start_.swap(by_start);
                 ring_sources_ = building_;
             }
             originals_ = building_;
@@ -482,16 +578,11 @@ bool ReportOximetryArchive::poll_signals(uint32_t now_ms, bool background_allowe
         signal_retry_at_ = 0;
     }
 
-    while (!active_track_ && signal_index_ < preparing_->size()) {
-        const auto &r = (*preparing_)[signal_index_];
-        if (r.needs_tracks()) break;
-        ++signal_index_;
-    }
+    if (!active_track_) signal_index_ = preparing_->next_unprepared(signal_index_);
     if (signal_index_ == preparing_->size()) {
+        prepare_pending_ = signal_retry_at_ != 0 ||
+            (manifest_only_ && preparing_->next_unprepared(0) < preparing_->size());
         published_ = std::move(preparing_);
-        prepare_pending_ = signal_retry_at_ != 0 || (manifest_only_ &&
-            std::any_of(published_->begin(), published_->end(),
-                std::mem_fn(&ReportOximetryRecording::needs_tracks)));
         manifest_only_ = false;
         return true;
     }

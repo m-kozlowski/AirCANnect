@@ -21,8 +21,11 @@ struct ReportOximetryPlanes;
 
 struct ReportRecordingDays {
     ReportCalendarDays days;
-    std::vector<size_t, LargeAllocator<size_t>> slices;
-    int64_t max_window_s = 0;
+    struct Range {
+        int64_t start, end, latest_end;
+        size_t first, past;
+    };
+    std::vector<Range, LargeAllocator<Range>> ranges;
 };
 
 struct ReportOximetryRecording : OximetryCsv::Header {
@@ -72,6 +75,18 @@ class ReportOximetryCatalog {
     using Block = std::vector<Row, LargeAllocator<Row>>;
     using BlockPtr = std::shared_ptr<Block>;
     static constexpr size_t BlockRows = 16;
+    struct Bounds {
+        ReportCalendarDays days;
+        int64_t start = INT64_MAX, end = INT64_MIN;
+    };
+    struct Slot {
+        size_t first;
+        BlockPtr data;
+        std::shared_ptr<const Bounds> bounds;
+        uint16_t identity_rows = 0;
+        uint32_t track_mask = 0; // Bit 16 means the lower 16 bits are known.
+    };
+    friend void resolve_oximetry_devices(ReportOximetryCatalog &catalog);
 
     template<class Owner> class Cursor {
     public:
@@ -121,10 +136,41 @@ public:
     const_iterator begin() const { return {*this, 0}; }
     const_iterator end() const { return {*this, static_cast<std::ptrdiff_t>(size_)}; }
 
+    auto stem_range(std::string_view source, std::string_view prefix = {}) const {
+        const auto key = std::make_pair(source, prefix);
+        const auto first = std::lower_bound(begin(), end(), key,
+            [](const Row &r, const auto &wanted) { return r.key() < wanted; });
+        const auto past = std::upper_bound(first, end(), key, [&](const auto &wanted, const Row &r) {
+            return wanted < std::make_pair(std::string_view(r.source),
+                                           std::string_view(r.id).substr(0, prefix.size()));
+        });
+        return std::make_pair(first, past);
+    }
+
     // Built after the scan assigns final row positions and civil noon windows.
     // Updating track availability does not change either.
     void index_recording_days();
     const ReportRecordingDays *recording_days() const { return days_.get(); }
+
+    template<class Visitor>
+    void visit_window(int64_t start, int64_t end, Visitor visitor) const {
+        if (start >= end) return;
+        const auto inspect = [&](size_t i) {
+            const auto &r = row(i);
+            if (r.start_ms < end && r.report_end_ms() > start) visitor(i, r);
+        };
+        if (!days_) {
+            for (size_t i = 0; i < size_; ++i) inspect(i);
+            return;
+        }
+        const auto &ranges = days_->ranges;
+        auto it = std::upper_bound(ranges.begin(), ranges.end(), start,
+            [](int64_t t, const auto &range) { return t < range.latest_end; });
+        for (; it != ranges.end() && it->start < end; ++it) {
+            if (it->end <= start) continue;
+            for (size_t i = it->first; i < it->past; ++i) inspect(i);
+        }
+    }
 
     const_iterator find_slice(std::string_view source, std::string_view id, int64_t noon) const {
         const auto key = std::make_pair(std::make_pair(source, id), noon);
@@ -137,38 +183,64 @@ public:
     std::shared_ptr<ReportOximetryCatalog> fork() const {
         return std::allocate_shared<ReportOximetryCatalog>(LargeAllocator<ReportOximetryCatalog>(), *this);
     }
-    Row &edit(size_t i) { return writable(i / BlockRows)[i % BlockRows]; }
+    Row &edit(size_t i) {
+        const auto p = page(i);
+        return writable(p)[i - blocks_[p].first];
+    }
+
+    // Replace sorted rows of a scoped scan without moving any unrelated page.
+    void insert_sorted(const Row &r);
+    void erase_rows(size_t first, size_t past);
+    size_t next_unprepared(size_t first);
 
     template<class... Args> Row &emplace_back(Args&&... args) {
-        if (size_ % BlockRows == 0) {
+        if (blocks_.empty() || blocks_.back().data->size() == BlockRows) {
             auto page = std::allocate_shared<Block>(LargeAllocator<Block>());
             page->emplace_back(std::forward<Args>(args)...);
-            blocks_.push_back(std::move(page));
+            blocks_.push_back({size_, std::move(page), {}});
         } else {
-            writable(size_ / BlockRows).emplace_back(std::forward<Args>(args)...);
+            blocks_.back().bounds.reset();
+            writable(blocks_.size() - 1).emplace_back(std::forward<Args>(args)...);
         }
         ++size_;
-        return blocks_.back()->back();
+        return blocks_.back().data->back();
     }
     void push_back(const Row &r) { emplace_back(r); }
 
     template<class Less> void sort(Less less) {
-        for (size_t i = 0; i < blocks_.size(); ++i) writable(i);
+        for (size_t i = 0; i < blocks_.size(); ++i) {
+            blocks_[i].bounds.reset();
+            writable(i);
+        }
         using Iter = Cursor<ReportOximetryCatalog>;
         std::sort(Iter(*this, 0), Iter(*this, size_), less);
     }
 
 private:
     Block &writable(size_t page) {
-        auto &block = blocks_[page];
+        blocks_[page].identity_rows = 0;
+        blocks_[page].track_mask = 0;
+        auto &block = blocks_[page].data;
         if (block.use_count() != 1)
             block = std::allocate_shared<Block>(LargeAllocator<Block>(), *block);
         return *block;
     }
-    Row &row(size_t i) { return (*blocks_[i / BlockRows])[i % BlockRows]; }
-    const Row &row(size_t i) const { return (*blocks_[i / BlockRows])[i % BlockRows]; }
+    size_t page(size_t i) const {
+        const auto end = std::upper_bound(blocks_.begin(), blocks_.end(), i,
+            [](size_t index, const Slot &slot) { return index < slot.first; });
+        return size_t(end - blocks_.begin() - 1);
+    }
+    void rebase(size_t p);
+    Row &row(size_t i) {
+        const auto &slot = blocks_[page(i)];
+        return (*slot.data)[i - slot.first];
+    }
+    const Row &row(size_t i) const {
+        const auto &slot = blocks_[page(i)];
+        return (*slot.data)[i - slot.first];
+    }
 
-    std::vector<BlockPtr, LargeAllocator<BlockPtr>> blocks_;
+    std::vector<Slot, LargeAllocator<Slot>> blocks_;
     size_t size_ = 0;
     std::shared_ptr<const ReportRecordingDays> days_;
 };
