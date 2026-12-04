@@ -27,6 +27,7 @@ struct StorageScanService::Job {
     struct Root {
         char path[AC_STORAGE_PATH_MAX] = {};
         bool recursive = false;
+        std::shared_ptr<const StorageScanChildren> children;
     };
 
     struct WalkFrame {
@@ -45,6 +46,7 @@ struct StorageScanService::Job {
     Root roots[AC_STORAGE_SCAN_ROOT_MAX];
     size_t root_count = 0;
     size_t root_index = 0;
+    size_t child_index = 0;
     WalkFrame walk[SCAN_MAX_DEPTH];
     size_t walk_depth = 0;
     std::shared_ptr<StorageScanSnapshot> snapshot;
@@ -158,6 +160,7 @@ OperationSubmission StorageScanService::request_scan(
                   sizeof(job_->roots[i].path),
                   command.roots[i].path);
         job_->roots[i].recursive = command.roots[i].recursive;
+        job_->roots[i].children = command.roots[i].children;
     }
 
     std::shared_ptr<StorageScanSnapshot> snapshot(
@@ -326,12 +329,31 @@ bool StorageScanService::push_directory_locked(const char *path,
 
 bool StorageScanService::start_next_root_locked(const char *&error) {
     while (job_->root_index < job_->root_count) {
-        const size_t root_index = job_->root_index++;
+        const size_t root_index = job_->root_index;
         const Job::Root &root = job_->roots[root_index];
 
+        char child_path[AC_STORAGE_PATH_MAX] = {};
+        const char *path = root.path;
+        if (root.children) {
+            if (job_->child_index == root.children->size()) {
+                ++job_->root_index;
+                job_->child_index = 0;
+                continue;
+            }
+            const char *name = (*root.children)[job_->child_index++].c_str();
+            if (!storage_valid_child_name(name) ||
+                !storage_append_child_path(path, name, child_path, sizeof(child_path))) {
+                error = "scan_child_path_invalid";
+                return false;
+            }
+            path = child_path;
+        } else {
+            ++job_->root_index;
+        }
+
         struct stat info{};
-        if (!Storage::file_stat(root.path, info)) {
-            if (errno == ENOENT) continue;
+        if (!Storage::file_stat(path, info)) {
+            if (errno == ENOENT) return true;
             error = "scan_root_stat_failed";
             return false;
         }
@@ -344,7 +366,7 @@ bool StorageScanService::start_next_root_locked(const char *&error) {
 
         if (directory) {
             if (job_->include_directories &&
-                !append_entry_locked(root.path,
+                !append_entry_locked(path,
                                      true,
                                      static_cast<uint8_t>(root_index),
                                      0,
@@ -352,13 +374,13 @@ bool StorageScanService::start_next_root_locked(const char *&error) {
                 error = "scan_snapshot_alloc_failed";
                 return false;
             }
-            return push_directory_locked(root.path,
+            return push_directory_locked(path,
                                          root.recursive,
                                          static_cast<uint8_t>(root_index),
                                          error);
         }
 
-        if (!append_entry_locked(root.path,
+        if (!append_entry_locked(path,
                                  false,
                                  static_cast<uint8_t>(root_index),
                                  size,

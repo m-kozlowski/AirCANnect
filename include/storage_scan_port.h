@@ -3,7 +3,10 @@
 #include <memory>
 #include <stddef.h>
 #include <stdint.h>
+#include <string>
+#include <vector>
 
+#include "large_allocator.h"
 #include "operation_outcome.h"
 #include "storage_path.h"
 
@@ -15,9 +18,13 @@ class StorageScanSnapshotFixture;
 
 static constexpr size_t AC_STORAGE_SCAN_ROOT_MAX = 8;
 
+using StorageScanChildren = std::vector<std::string, LargeAllocator<std::string>>;
+
 struct StorageScanRoot {
     const char *path = nullptr;
     bool recursive = false;
+    // When set, scan only these named children, keeping the logical root index.
+    std::shared_ptr<const StorageScanChildren> children = {};
 };
 
 struct StorageScanEntryView {

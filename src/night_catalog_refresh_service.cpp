@@ -917,6 +917,26 @@ OperationAdmission NightCatalogRefreshService::request_refresh(
             target.all_datalog_days ? "/DATALOG" : runtime_->datalog_root, true};
         roots[root_count++] = {
             target.all_datalog_days ? EDF_SESSION_METADATA_ROOT : runtime_->metadata_root, true};
+        if (target.all_datalog_days) {
+            try {
+                auto days = std::allocate_shared<StorageScanChildren>(LargeAllocator<StorageScanChildren>());
+                size_t count = 0;
+                const auto *night = runtime_->previous_catalog->find(target.sleep_day);
+                const auto *files = night ? runtime_->previous_catalog->files(*night, count) : nullptr;
+                for (size_t i = 0; i < count; ++i) {
+                    EdfInventoryEntry source;
+                    if (!edf_inventory_describe_path(runtime_->previous_catalog->path(files[i]), source))
+                        continue;
+                    auto pos = std::lower_bound(days->begin(), days->end(), source.sleep_day);
+                    if (pos == days->end() || *pos != source.sleep_day) days->emplace(pos, source.sleep_day);
+                }
+                roots[DATALOG_SCAN_ROOT].children = days;
+                roots[SESSION_METADATA_SCAN_ROOT].children = std::move(days);
+            } catch (const std::bad_alloc &) {
+                reset_transient();
+                return OperationAdmission::Rejected;
+            }
+        }
         roots[root_count++] = {"/STR.edf", false};
 
         // A source-change hint may refer to the first historical import.
@@ -1104,46 +1124,11 @@ bool prepare_scan_sources(NightCatalogRefreshRuntime &runtime,
         return false;
     }
 
-    using DayText = std::array<char, 9>;
-    LargeScratchArray<DayText> datalog_days;
-    size_t datalog_day_count = 0;
-    if (runtime.target.all_datalog_days) {
-        const auto *night = runtime.previous_catalog->find(runtime.target.sleep_day);
-        size_t count = 0;
-        const auto *files = night ? runtime.previous_catalog->files(*night, count) : nullptr;
-        if (!datalog_days.allocate(count)) return false;
-
-        for (size_t i = 0; i < count; ++i) {
-            EdfInventoryEntry source;
-            if (!edf_inventory_describe_path(
-                    runtime.previous_catalog->path(files[i]), source)) continue;
-            memcpy(datalog_days.append()->data(), source.sleep_day, 8);
-        }
-
-        if (datalog_days.size() > 0) {
-            auto *end = datalog_days.data() + datalog_days.size();
-            std::sort(datalog_days.data(), end);
-            datalog_day_count = std::unique(datalog_days.data(), end) - datalog_days.data();
-        }
-    }
-
     StorageScanEntryView entry;
     for (size_t i = 0; i < runtime.scan->size(); ++i) {
         scan_entry_kinds.data()[i] =
             static_cast<uint8_t>(ScanSourceKind::None);
         if (!runtime.scan->entry(i, entry) || entry.directory) continue;
-
-        if (runtime.target.all_datalog_days &&
-            (entry.root_index == DATALOG_SCAN_ROOT ||
-             entry.root_index == SESSION_METADATA_SCAN_ROOT)) {
-            const size_t prefix = entry.root_index == DATALOG_SCAN_ROOT
-                ? strlen("/DATALOG/") : strlen(EDF_SESSION_METADATA_ROOT) + 1;
-            if (strlen(entry.path) < prefix + 9) continue;
-            DayText day{};
-            memcpy(day.data(), entry.path + prefix, 8);
-            if (datalog_day_count == 0 || !std::binary_search(
-                    datalog_days.data(), datalog_days.data() + datalog_day_count, day)) continue;
-        }
 
         if (entry.root_index == DATALOG_SCAN_ROOT &&
             path_is_report_edf(entry.path)) {
