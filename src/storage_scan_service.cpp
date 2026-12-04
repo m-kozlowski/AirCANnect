@@ -341,8 +341,9 @@ bool StorageScanService::start_next_root_locked(const char *&error) {
                 continue;
             }
             const char *name = (*root.children)[job_->child_index++].c_str();
-            if (!storage_valid_child_name(name) ||
-                !storage_append_child_path(path, name, child_path, sizeof(child_path))) {
+            if (!*name || *name == '/' || name[strlen(name) - 1] == '/' ||
+                !storage_append_child_path(path, name, child_path, sizeof(child_path)) ||
+                !storage_user_path_valid(child_path)) {
                 error = "scan_child_path_invalid";
                 return false;
             }

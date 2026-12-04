@@ -170,4 +170,18 @@ StorageExportInventorySession::inventory_for_state_path(
     return datalog_day_.get();
 }
 
+OperationAdmission StorageExportInventorySession::replace_receipt(
+    StorageFileClient &writer, const char *key, std::shared_ptr<const LargeByteBuffer> bytes,
+    uint32_t generation) const {
+    if (!catalog_) return OperationAdmission::Rejected;
+    StorageDayReceipt receipt;
+    const auto *owner = catalog_.get();
+    if (receipt.parse(catalog_->state_dir(), key) && datalog_day_ &&
+        !strcmp(receipt.day, datalog_day_->loaded_datalog_day())) owner = datalog_day_.get();
+
+    char path[AC_STORAGE_PATH_MAX];
+    if (!owner->receipt_path(key, path, sizeof(path))) return OperationAdmission::Rejected;
+    return writer.request_replace(path, std::move(bytes), generation);
+}
+
 }  // namespace aircannect

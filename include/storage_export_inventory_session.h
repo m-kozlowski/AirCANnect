@@ -6,6 +6,7 @@
 
 #include "storage_export_inventory.h"
 #include "storage_export_planner.h"
+#include "storage_file_client.h"
 
 namespace aircannect {
 
@@ -43,6 +44,9 @@ public:
     }
     const StorageExportInventoryView *inventory_for_state_path(
         const char *state_dir, const char *state_path) const;
+    OperationAdmission replace_receipt(StorageFileClient &writer, const char *key,
+                                       std::shared_ptr<const LargeByteBuffer> bytes,
+                                       uint32_t generation) const;
 
 private:
     void advance_generation();

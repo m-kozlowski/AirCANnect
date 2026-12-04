@@ -52,6 +52,19 @@ bool storage_export_datalog_day_from_path(const char *path,
 bool storage_export_datalog_day_from_descendant(const char *path,
                                                 char *out,
                                                 size_t out_size);
+
+enum class ReceiptPart : uint8_t { Directory, State, Done };
+
+struct StorageDayReceipt {
+    char day[9]{};
+    ReceiptPart part = ReceiptPart::Directory;
+    bool flat = false;
+
+    static bool tree(const char *state_dir, char *out, size_t capacity);
+    bool parse(const char *root, const char *path);
+    bool path(const char *root, char *out, size_t capacity) const;
+};
+
 bool storage_export_build_done_path(const char *state_dir,
                                     const char *day,
                                     char *out,

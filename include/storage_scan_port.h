@@ -23,7 +23,7 @@ using StorageScanChildren = std::vector<std::string, LargeAllocator<std::string>
 struct StorageScanRoot {
     const char *path = nullptr;
     bool recursive = false;
-    // When set, scan only these named children, keeping the logical root index.
+    // When set, visit these relative paths, keeping the logical root index.
     std::shared_ptr<const StorageScanChildren> children = {};
 };
 

@@ -1678,7 +1678,7 @@ ExportStep StorageSyncEngine::step_flush_state_locked() {
         fail_locked("state_file_build_failed");
         return ExportStep::Idle;
     }
-    const OperationAdmission admission = state_io_.request_replace(
+    const OperationAdmission admission = inventory_session_.replace_receipt(state_io_,
         pending_state_path_,
         pending_state_bytes_,
         next_storage_generation_locked());
@@ -1725,7 +1725,7 @@ ExportStep StorageSyncEngine::step_write_done_marker_locked() {
         fail_locked("done_marker_build_failed");
         return ExportStep::Idle;
     }
-    const OperationAdmission admission = state_io_.request_replace(
+    const OperationAdmission admission = inventory_session_.replace_receipt(state_io_,
         pending_state_path_,
         pending_state_bytes_,
         next_storage_generation_locked());
