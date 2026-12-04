@@ -104,7 +104,7 @@ const char *SleepHqOximetryPlan::next_source() {
         bool needed = collecting_;
         do {
             const auto &f = files_[cursor_++];
-            needed |= f.upload != OximetryArchiveFile::Other && !f.confirmed;
+            needed |= f.resume_import || (f.upload != OximetryArchiveFile::Other && !f.confirmed);
         } while (cursor_ < files_.size() && !strcmp(source, files_[cursor_].record->source) &&
                  (!scoped_ || day == directory_day(*files_[cursor_].record)));
         if (needed) return source;

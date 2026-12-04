@@ -1235,7 +1235,8 @@ bool SleepHqSyncEngine::next_file_locked() {
         case StorageExportPlannerResult::Item:
             if (oximetry_source_) {
                 if (item.kind == StorageExportPlannerItemKind::DatalogDayComplete) {
-                    if (status_.import_id && staged_count_) phase_ = WorkPhase::ProcessImport;
+                    if (status_.import_id && staged_count_ && !replan_after_import_)
+                        phase_ = WorkPhase::ProcessImport;
                     return true;
                 }
                 if (oximetry_plan_.collecting()) {
@@ -3250,7 +3251,14 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
             staged_validation_index_ = 0;
             if (oximetry_source_ && oximetry_plan_.collecting() &&
                 resumed_import_accepts_files_ && staged_count_) {
-                phase_ = WorkPhase::ProcessImport;
+                // Reserve the accepted recordings during selection across sources.
+                // The upload pass reopens this journal even if nothing else is eligible.
+                for (size_t i = 0; i < staged_count_; ++i)
+                    oximetry_plan_.inspect(staged_[i].path, true);
+
+                oximetry_plan_.resume_source_on_upload();
+                replan_after_import_ = false;
+                complete_import_batch_reset_locked();
                 return ExportStep::Working;
             }
             if (!prepare_inflight_write_locked(

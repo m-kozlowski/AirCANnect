@@ -21,6 +21,7 @@ public:
     const char *next_source();
     const char *inventory_day() const { return inventory_day_[0] ? inventory_day_ : nullptr; }
     void start_uploads();
+    void resume_source_on_upload() { files_[cursor_ - 1].resume_import = true; }
     bool inspect(const char *path, bool confirmed);
     const ReportOximetryRecording *ring_csv(const char *path);
     void upload_name(const char *path, char (&name)[UploadNameSize], SavedSensor saved = nullptr);
@@ -33,6 +34,7 @@ private:
         const ReportOximetryRecording *record;
         OximetryArchiveFile upload = OximetryArchiveFile::Other;
         bool confirmed = false;
+        bool resume_import = false;
     };
     File *find(const char *path, OximetryArchiveFile &kind);
 
