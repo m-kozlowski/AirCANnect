@@ -592,7 +592,8 @@ bool SleepHqSyncEngine::begin_run_locked(uint32_t now_ms) {
 ExportStep SleepHqSyncEngine::step_load_inventory_locked() {
     char error[AC_SLEEPHQ_ERROR_MAX] = {};
     const StorageExportInventoryLoadResult result =
-        inventory_session_.poll_catalog(state_dir_, error, sizeof(error), oximetry_source_);
+        inventory_session_.poll_catalog(state_dir_, error, sizeof(error), oximetry_source_, false,
+            oximetry_source_ ? oximetry_plan_.inventory_day() : current_datalog_day_filter_);
     if (result == StorageExportInventoryLoadResult::Waiting) {
         return ExportStep::Waiting;
     }
@@ -647,7 +648,7 @@ ExportStep SleepHqSyncEngine::step_load_datalog_day_locked() {
     char error[AC_SLEEPHQ_ERROR_MAX] = {};
     const StorageExportInventoryLoadResult result =
         inventory_session_.poll_datalog_day(
-            export_planner_, error, sizeof(error));
+            state_dir_, oximetry_source_, export_planner_, error, sizeof(error));
     if (result == StorageExportInventoryLoadResult::Waiting) {
         return ExportStep::Waiting;
     }

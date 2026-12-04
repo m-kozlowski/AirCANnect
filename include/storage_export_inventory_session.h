@@ -22,13 +22,15 @@ public:
 
     StorageExportInventoryLoadResult poll_catalog(
         const char *state_dir, char *error_out, size_t error_out_size,
-        const char *oximetry_source = nullptr, bool discover_oximetry = false);
+        const char *oximetry_source = nullptr, bool discover_oximetry = false,
+        const char *only_day = nullptr);
     StorageExportDayRequestResult request_datalog_day(
         const char *day,
         StorageExportPlanner &planner,
         char *error_out,
         size_t error_out_size);
     StorageExportInventoryLoadResult poll_datalog_day(
+        const char *state_dir, const char *oximetry_source,
         StorageExportPlanner &planner,
         char *error_out,
         size_t error_out_size);

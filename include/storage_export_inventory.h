@@ -142,9 +142,10 @@ public:
                                uint32_t generation,
                                uint64_t now_epoch = 0,
                                const char *oximetry_source = nullptr,
-                               bool discover_oximetry = false);
-    OperationAdmission request_datalog_day(const char *day,
-                                           uint32_t generation);
+                               bool discover_oximetry = false,
+                               const char *only_day = nullptr);
+    OperationAdmission request_datalog_day(const char *state_dir, const char *oximetry_source,
+                                           const char *day, uint32_t generation);
     StorageExportInventoryLoadResult poll(char *error_out,
                                           size_t error_out_size);
     void reset();
@@ -164,6 +165,8 @@ private:
     enum class Phase : uint8_t {
         Idle,
         Scan,
+        RequestCommonReceipts,
+        CommonReceiptScan,
         SelectStateFile,
         ReadStateFile,
         ParseStateFile,
@@ -177,6 +180,7 @@ private:
     void parse_state_line();
     bool select_next_state_file();
     bool state_file_matches_request(const char *path) const;
+    bool configure_roots(const char *state_dir, const char *oximetry_source);
     void reset_operation();
     void fail(const char *error);
 
@@ -201,6 +205,7 @@ private:
     char requested_day_[9] = {};
     char daily_root_[AC_STORAGE_PATH_MAX] = {};
     bool oximetry_ = false;
+    std::shared_ptr<const StorageScanChildren> common_receipts_;
     char state_path_[AC_STORAGE_PATH_MAX] = {};
     char state_line_[AC_STORAGE_PATH_MAX + 96] = {};
     char error_[AC_STORAGE_ERROR_MAX] = {};

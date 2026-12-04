@@ -50,26 +50,50 @@ void SleepHqOximetryPlan::begin(Catalog catalog, std::string_view preference, st
         preference = selected;
     }
 
-    for (const auto &r : *catalog_) {
-        if (r.start_ms < r.noon_s * 1000 || (r.csv_bytes && !r.export_clock_known)) continue;
-        if (preference != "auto" && preference != r.device) continue;
-        files_.push_back({&r});
+    const auto selected = [&](const auto &r) {
+        return r.start_ms >= r.noon_s * 1000 && (!r.csv_bytes || r.export_clock_known) &&
+            (preference == "auto" || preference == r.device);
+    };
+    if (!scoped_) {
+        for (const auto &r : *catalog_) if (selected(r)) files_.push_back({&r});
+        return;
     }
 
-    if (scoped_) {
-        // The ring's directory date can differ from live's, even for the
-        // same interval. Read its receipts too before choosing a recording.
-        decltype(files_) changed;
-        for (const auto &f : files_) {
-            if (directory_day(*f.record) == day) changed.push_back(f);
+    // Archive keys are sorted by source and file stem, not by corrected UTC.
+    // Seek the two possible stem prefixes within each source.
+    const std::string live_prefix = "live-" + std::string(day);
+    for (auto begin = catalog_->begin(); begin != catalog_->end();) {
+        const std::string_view source(begin->source);
+        for (auto prefix : {day, std::string_view(live_prefix)}) {
+            const auto range = catalog_->stem_range(source, prefix);
+            for (auto it = range.first; it != range.second; ++it) {
+                if (selected(*it)) files_.push_back({&*it});
+            }
         }
-        files_.erase(std::remove_if(files_.begin(), files_.end(), [&](const File &f) {
-            if (directory_day(*f.record) == day) return false;
-            return std::none_of(changed.begin(), changed.end(), [&](const File &c) {
-                return !strcmp(c.record->device, f.record->device) && overlaps(*c.record, *f.record);
-            });
-        }), files_.end());
+        begin = catalog_->stem_range(source).second;
     }
+
+    // A shifted ring clock can put the counterpart in any directory day.
+    // Include its receipt, but not every recording of the last five years.
+    decltype(files_) counterparts;
+    for (const auto &f : files_) {
+        const auto &seed = *f.record;
+        catalog_->visit_window(seed.start_ms, seed.end_ms(), [&](size_t, const auto &r) {
+            if (directory_day(r) == day || !selected(r) || strcmp(r.device, seed.device) ||
+                !overlaps(r, seed)) return;
+            const auto it = std::lower_bound(counterparts.begin(), counterparts.end(), &r,
+                [](const File &f, const auto *row) {
+                    return std::make_pair(f.record->key(), f.record->noon_s) <
+                           std::make_pair(row->key(), row->noon_s);
+                });
+            if (it == counterparts.end() || it->record != &r) counterparts.insert(it, {&r});
+        });
+    }
+    files_.insert(files_.end(), counterparts.begin(), counterparts.end());
+    std::sort(files_.begin(), files_.end(), [](const File &a, const File &b) {
+        return std::make_pair(a.record->key(), a.record->noon_s) <
+               std::make_pair(b.record->key(), b.record->noon_s);
+    });
 }
 
 const char *SleepHqOximetryPlan::next_source() {

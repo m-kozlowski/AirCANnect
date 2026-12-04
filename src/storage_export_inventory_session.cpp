@@ -32,10 +32,11 @@ StorageExportInventorySession::poll_catalog(const char *state_dir,
                                             char *error_out,
                                             size_t error_out_size,
                                             const char *oximetry_source,
-                                            bool discover_oximetry) {
+                                            bool discover_oximetry,
+                                            const char *only_day) {
     if (!catalog_requested_) {
         const OperationAdmission admission =
-            loader_.request(state_dir, next_generation_, 0, oximetry_source, discover_oximetry);
+            loader_.request(state_dir, next_generation_, 0, oximetry_source, discover_oximetry, only_day);
         if (admission == OperationAdmission::Busy) {
             return StorageExportInventoryLoadResult::Waiting;
         }
@@ -94,6 +95,7 @@ StorageExportInventorySession::request_datalog_day(
 
 StorageExportInventoryLoadResult
 StorageExportInventorySession::poll_datalog_day(
+    const char *state_dir, const char *oximetry_source,
     StorageExportPlanner &planner,
     char *error_out,
     size_t error_out_size) {
@@ -104,7 +106,7 @@ StorageExportInventorySession::poll_datalog_day(
 
     if (!day_requested_) {
         const OperationAdmission admission = loader_.request_datalog_day(
-            requested_day_, next_generation_);
+            state_dir, oximetry_source, requested_day_, next_generation_);
         if (admission == OperationAdmission::Busy) {
             return StorageExportInventoryLoadResult::Waiting;
         }

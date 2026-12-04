@@ -746,7 +746,7 @@ ExportStep StorageSyncEngine::step_load_datalog_day_locked() {
     char error[AC_STORAGE_ERROR_MAX] = {};
     const StorageExportInventoryLoadResult result =
         inventory_session_.poll_datalog_day(
-            export_planner_, error, sizeof(error));
+            inventory_state_dir(), oximetry_source_, export_planner_, error, sizeof(error));
     if (result == StorageExportInventoryLoadResult::Waiting) {
         return ExportStep::Waiting;
     }
