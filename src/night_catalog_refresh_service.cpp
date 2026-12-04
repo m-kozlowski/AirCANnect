@@ -639,9 +639,7 @@ struct NightCatalogRefreshRuntime {
 
     bool known_day(SleepDayId day) const {
         if (previous_catalog && previous_catalog->find(day)) return true;
-        for (size_t i = 0; summary && i < summary->size(); ++i)
-            if (summary->records()[i].sleep_day == day) return true;
-        return false;
+        return summary && summary->contains(day);
     }
 
     std::shared_ptr<const NightCatalog> previous_catalog;
@@ -1049,9 +1047,9 @@ bool discover_days(NightCatalogRefreshRuntime &runtime,
         }
 
         std::sort(runtime.saved_days.begin(), runtime.saved_days.end());
-        for (size_t i = 0; runtime.summary && i < runtime.summary->size(); ++i) {
-            runtime.days.push_back(runtime.summary->records()[i].sleep_day);
-        }
+        if (runtime.summary) runtime.summary->visit([&](const auto &row) {
+            runtime.days.push_back(row.sleep_day);
+        });
         for (const auto &record : runtime.archived_days) runtime.days.push_back(record.day);
 
         for (size_t i = 0; runtime.previous_catalog &&
@@ -2248,16 +2246,16 @@ bool begin_catalog_build(NightCatalogRefreshRuntime &runtime,
     input.str_record_count = runtime.str_record_count;
     input.retained_str_catalog = runtime.previous_sources
         ? runtime.previous_sources.get() : runtime.previous_catalog.get();
-    input.summary_records = runtime.summary ? runtime.summary->records() : nullptr;
-    input.summary_record_count = runtime.summary ? runtime.summary->size() : 0;
+    // Targeted refresh retains at most the selected night's own Summary.
+    input.summary_records = runtime.summary ? runtime.summary->first() : nullptr;
+    input.summary_record_count = input.summary_records ? 1 : 0;
     if (runtime.sweep) {
         try {
-            for (size_t i = 0; runtime.summary && i < runtime.summary->size(); ++i) {
-                const auto &summary = runtime.summary->records()[i];
-                if (summary.sleep_day == runtime.current_day) runtime.night_summary.push_back(summary);
-            }
+            if (runtime.summary) runtime.summary->visit_day(runtime.current_day, [&](const auto &row) {
+                runtime.night_summary.push_back(row);
+            });
             if (runtime.recovered_summary) {
-                auto record = runtime.recovered_summary->records()[0];
+                auto record = *runtime.recovered_summary->first();
                 if (runtime.archived_day(runtime.current_day) ||
                     (runtime.saved_day() && runtime.summary)) record.expired = true;
                 runtime.night_summary.push_back(record);
@@ -2542,13 +2540,7 @@ bool NightCatalogRefreshService::poll() {
             if (runtime_->sweep && !runtime_->summary_pass &&
                 runtime_->edf_session_count == 0 && (runtime_->archived_day(runtime_->current_day) ||
                 runtime_->saved_day() ||
-                (runtime_->summary && runtime_->summary->size() > 0 &&
-                std::any_of(runtime_->summary->records(),
-                            runtime_->summary->records() + runtime_->summary->size(),
-                            [&](const NightCatalogSummaryInput &record) {
-                                return record.sleep_day == runtime_->current_day &&
-                                       record.session_count != 0;
-                            })))) {
+                (runtime_->summary && runtime_->summary->contains(runtime_->current_day, true)))) {
                 try {
                     runtime_->deferred_summary_days.push_back(runtime_->current_day);
                 } catch (const std::bad_alloc &) {
@@ -2832,7 +2824,7 @@ bool NightCatalogRefreshService::poll() {
                     return true;
                 }
                 if (decoded && parsed.snapshot && parsed.snapshot->size() == 1 &&
-                    parsed.snapshot->records()[0].sleep_day == day)
+                    parsed.snapshot->first()->sleep_day == day)
                     runtime_->recovered_summary = std::move(parsed.snapshot);
                 else set_warning(status_, "night_catalog_archived_summary_invalid");
             }

@@ -8,9 +8,6 @@
 #include <string.h>
 
 #include "calendar_utils.h"
-#include "checked_size.h"
-#include "large_scratch_array.h"
-#include "memory_manager.h"
 #include "report_daily_metrics.h"
 #include "report_parser.h"
 
@@ -97,68 +94,24 @@ void fill_metrics(const ReportSummaryRecord &record,
     metrics.has_duration_min = record.duration_min > 0;
     metrics.duration_min = record.duration_min;
 }
-bool copy_catalog_record(const NightCatalog &catalog,
-                         const NightCatalogRecord &source,
-                         bool expired,
-                         NightCatalogSummaryInput &target,
-                         NightCatalogTimeRange *sessions,
-                         size_t session_capacity,
-                         size_t &sessions_written) {
-    size_t session_count = 0;
-    const NightCatalogTimeRange *source_sessions =
-        catalog.sessions(source, session_count);
-    if (session_count > session_capacity ||
-        (session_count > 0 && !source_sessions)) {
-        return false;
-    }
-
+NightCatalogSummaryInput catalog_input(const NightCatalog &catalog,
+                                       const NightCatalogRecord &source,
+                                       bool expired) {
+    NightCatalogSummaryInput target;
     target.sleep_day = source.sleep_day;
     target.day_start_ms = source.day_start_ms;
     target.day_end_ms = source.day_end_ms;
-    target.sessions = session_count > 0 ? sessions : nullptr;
-    target.session_count = session_count;
+    target.sessions = catalog.sessions(source, target.session_count);
     target.identity = source.summary_identity;
     target.timezone_offset_minutes = source.timezone_offset_minutes;
     target.timezone_offset_valid = source.timezone_offset_valid;
     target.expired = expired;
     target.time_conflict = source.unresolved_history;
+
     night_catalog_copy_metrics(source.metrics, NightCatalogMetricSource::Summary,
-                                target.metrics);
-
-    if (session_count > 0) {
-        memcpy(sessions,
-               source_sessions,
-               session_count * sizeof(NightCatalogTimeRange));
-    }
-    sessions_written = session_count;
-    return true;
+                               target.metrics);
+    return target;
 }
-
-class SummaryDayIndex {
-public:
-    bool build(const NightCatalogSummarySnapshot &summary) {
-        if (!days_.allocate(summary.size())) return false;
-
-        for (size_t i = 0; i < summary.size(); ++i) {
-            SleepDayId *day = days_.append();
-            if (!day) return false;
-            *day = summary.records()[i].sleep_day;
-        }
-        if (days_.size() > 0) {
-            std::sort(days_.data(), days_.data() + days_.size());
-        }
-        return true;
-    }
-
-    bool contains(SleepDayId sleep_day) const {
-        if (days_.size() == 0) return false;
-        return std::binary_search(days_.data(), days_.data() + days_.size(),
-                                  sleep_day);
-    }
-
-private:
-    LargeScratchArray<SleepDayId> days_;
-};
 
 }  // namespace
 
@@ -219,436 +172,236 @@ bool NightCatalogSummarySnapshot::append_parsed_record(
     void *context,
     const ReportSummaryRecord &source) {
     ParseContext *parse = static_cast<ParseContext *>(context);
-    if (!parse || !parse->records) return false;
-
     MaterializedRecord record;
     if (!materialize_record(source, record)) {
         ++parse->rejected;
         return true;
     }
 
+    NightCatalogSummaryInput input;
+    input.sleep_day = record.sleep_day;
+    input.day_start_ms = record.day_start_ms;
+    input.day_end_ms = record.day_end_ms;
+    input.sessions = record.sessions;
+    input.session_count = record.session_count;
+    input.metrics = record.metrics;
+    input.identity = record.identity;
+    input.timezone_offset_minutes = record.timezone_offset_minutes;
+    input.timezone_offset_valid = true;
+
     try {
-        parse->records->push_back(record);
+        parse->snapshot->append(input);
+        return true;
     } catch (const std::bad_alloc &) {
         parse->allocation_failed = true;
         return false;
     }
-    return true;
 }
 
-NightCatalogSummarySnapshot::~NightCatalogSummarySnapshot() {
-    Memory::free(storage_);
+const NightCatalogSummaryInput *NightCatalogSummarySnapshot::first() const {
+    return pages_.empty() ? nullptr : &pages_.begin()->second->front().input;
 }
 
-bool NightCatalogSummarySnapshot::allocate(size_t record_count,
-                                           size_t session_count) {
-    size_t record_bytes = 0;
-    size_t session_offset = 0;
-    size_t session_bytes = 0;
-    size_t total_bytes = 0;
-    if (!CheckedSize::multiply(record_count,
-                               sizeof(NightCatalogSummaryInput),
-                               record_bytes) ||
-        !CheckedSize::align_up(record_bytes,
-                               alignof(NightCatalogTimeRange),
-                               session_offset) ||
-        !CheckedSize::multiply(session_count,
-                               sizeof(NightCatalogTimeRange),
-                               session_bytes) ||
-        !CheckedSize::add_to(total_bytes, session_offset) ||
-        !CheckedSize::add_to(total_bytes, session_bytes)) {
-        return false;
-    }
-
-    if (total_bytes > 0) {
-        storage_ = static_cast<uint8_t *>(
-            Memory::calloc_large(1, total_bytes, false));
-        if (!storage_) return false;
-    }
-
-    storage_bytes_ = total_bytes;
-    records_ = reinterpret_cast<NightCatalogSummaryInput *>(storage_);
-    sessions_ = reinterpret_cast<NightCatalogTimeRange *>(
-        storage_ ? storage_ + session_offset : nullptr);
-    record_count_ = record_count;
-    session_count_ = session_count;
-
-    for (size_t i = 0; i < record_count_; ++i) {
-        new (&records_[i]) NightCatalogSummaryInput();
-    }
-    for (size_t i = 0; i < session_count_; ++i) {
-        new (&sessions_[i]) NightCatalogTimeRange();
-    }
-    return true;
+bool NightCatalogSummarySnapshot::contains(SleepDayId day, bool require_sessions) const {
+    bool found = false;
+    visit_day(day, [&](const auto &row) {
+        found |= !require_sessions || row.session_count != 0;
+    });
+    return found;
 }
 
-bool NightCatalogSummarySnapshot::initialize_from_materialized(
-    const MaterializedRecord *records,
-    size_t record_count) {
-    if (record_count > 0 && !records) return false;
+NightCatalogSummarySnapshot::Page &NightCatalogSummarySnapshot::edit(SleepDayId day) {
+    auto &page = pages_[page_number(day)];
+    if (!page) page = std::allocate_shared<Page>(LargeAllocator<Page>());
+    else if (!page.unique()) page = std::allocate_shared<Page>(LargeAllocator<Page>(), *page);
+    return *page;
+}
 
-    size_t session_count = 0;
-    for (size_t i = 0; i < record_count; ++i) {
-        if (session_count > std::numeric_limits<size_t>::max() -
-                                records[i].session_count) {
-            return false;
-        }
-        session_count += records[i].session_count;
+void NightCatalogSummarySnapshot::append(const NightCatalogSummaryInput &input) {
+    Row row{input, {}};
+    if (input.session_count) {
+        row.intervals = std::allocate_shared<Intervals>(LargeAllocator<Intervals>(),
+            input.sessions, input.sessions + input.session_count);
     }
-    if (!allocate(record_count, session_count)) return false;
+    row.input.sessions = row.intervals ? row.intervals->data() : nullptr;
 
-    size_t next_session = 0;
-    for (size_t i = 0; i < record_count; ++i) {
-        const MaterializedRecord &source = records[i];
-        NightCatalogSummaryInput &target = records_[i];
-        target.sleep_day = source.sleep_day;
-        target.day_start_ms = source.day_start_ms;
-        target.day_end_ms = source.day_end_ms;
-        target.sessions = source.session_count > 0
-            ? sessions_ + next_session
-            : nullptr;
-        target.session_count = source.session_count;
-        target.metrics = source.metrics;
-        target.identity = source.identity;
-        target.timezone_offset_minutes = source.timezone_offset_minutes;
-        target.timezone_offset_valid = true;
-
-        if (source.session_count > 0) {
-            memcpy(sessions_ + next_session,
-                   source.sessions,
-                   source.session_count * sizeof(NightCatalogTimeRange));
-            next_session += source.session_count;
-        }
-    }
-    return next_session == session_count;
+    edit(input.sleep_day).push_back(std::move(row));
+    ++record_count_;
 }
 
 std::shared_ptr<const NightCatalogSummarySnapshot>
-NightCatalogSummarySnapshot::build(const ReportSummaryRecord *records,
-                                   size_t record_count,
-                                   char *error,
-                                   size_t error_size) {
-    if (record_count > 0 && !records) {
+NightCatalogSummarySnapshot::build(const ReportSummaryRecord *records, size_t count,
+                                   char *error, size_t error_size) {
+    if (count && !records) {
         set_error(error, error_size, "summary_records_missing");
         return {};
     }
 
-    MaterializedRecords materialized;
     try {
-        for (size_t i = 0; i < record_count; ++i) {
-            MaterializedRecord parsed;
-            if (!materialize_record(records[i], parsed)) continue;
-            materialized.push_back(parsed);
+        std::shared_ptr<NightCatalogSummarySnapshot> snapshot(new NightCatalogSummarySnapshot);
+        ParseContext parse{snapshot.get()};
+        for (size_t i = 0; i < count; ++i) {
+            if (!append_parsed_record(&parse, records[i])) {
+                set_error(error, error_size, "summary_snapshot_alloc_failed");
+                return {};
+            }
         }
+        set_error(error, error_size, "");
+        return snapshot;
     } catch (const std::bad_alloc &) {
         set_error(error, error_size, "summary_snapshot_alloc_failed");
         return {};
     }
-
-    std::shared_ptr<NightCatalogSummarySnapshot> snapshot(
-        new (std::nothrow) NightCatalogSummarySnapshot());
-    if (!snapshot || !snapshot->initialize_from_materialized(
-                         materialized.data(), materialized.size())) {
-        set_error(error, error_size, "summary_snapshot_alloc_failed");
-        return {};
-    }
-
-    set_error(error, error_size, "");
-    return snapshot;
 }
 
 std::shared_ptr<const NightCatalogSummarySnapshot>
-NightCatalogSummarySnapshot::copy(const NightCatalogSummaryInput *records,
-                                  size_t record_count) {
-    if (record_count > 0 && !records) return {};
-
-    size_t session_count = 0;
-    for (size_t i = 0; i < record_count; ++i) {
-        const NightCatalogSummaryInput &record = records[i];
-        if (!record.sleep_day.valid() || record.identity == 0 ||
-            record.day_end_ms <= record.day_start_ms ||
-            (record.timezone_offset_valid &&
-             (record.timezone_offset_minutes < -24 * 60 ||
-              record.timezone_offset_minutes > 24 * 60)) ||
-            (record.session_count > 0 && !record.sessions) ||
-            session_count > std::numeric_limits<size_t>::max() -
-                                record.session_count) {
-            return {};
+NightCatalogSummarySnapshot::copy(const NightCatalogSummaryInput *records, size_t count) {
+    if (count && !records) return {};
+    try {
+        std::shared_ptr<NightCatalogSummarySnapshot> snapshot(new NightCatalogSummarySnapshot);
+        for (size_t i = 0; i < count; ++i) {
+            const auto &record = records[i];
+            if (!record.sleep_day.valid() || !record.identity ||
+                record.day_end_ms <= record.day_start_ms ||
+                (record.timezone_offset_valid && (record.timezone_offset_minutes < -1440 ||
+                                                  record.timezone_offset_minutes > 1440)) ||
+                (record.session_count && !record.sessions) ||
+                record.session_count > SIZE_MAX / sizeof(NightCatalogTimeRange)) return {};
+            snapshot->append(record);
         }
-        session_count += record.session_count;
-    }
-
-    std::shared_ptr<NightCatalogSummarySnapshot> snapshot(
-        new (std::nothrow) NightCatalogSummarySnapshot());
-    if (!snapshot || !snapshot->allocate(record_count, session_count)) {
+        return snapshot;
+    } catch (const std::bad_alloc &) {
         return {};
     }
-
-    size_t next_session = 0;
-    for (size_t i = 0; i < record_count; ++i) {
-        snapshot->records_[i] = records[i];
-        snapshot->records_[i].sessions = records[i].session_count > 0
-            ? snapshot->sessions_ + next_session
-            : nullptr;
-        if (records[i].session_count > 0) {
-            memcpy(snapshot->sessions_ + next_session,
-                   records[i].sessions,
-                   records[i].session_count *
-                       sizeof(NightCatalogTimeRange));
-            next_session += records[i].session_count;
-        }
-    }
-    return snapshot;
 }
 
 std::shared_ptr<const NightCatalogSummarySnapshot>
 NightCatalogSummarySnapshot::parse(const ReportSpoolResult &result,
-                                   char *error,
-                                   size_t error_size) {
-    MaterializedRecords materialized;
-    ParseContext parse;
-    parse.records = &materialized;
-    size_t rejected = 0;
-    if (!report_parse_summary_spool(
-            result,
-            NightCatalogSummarySnapshot::append_parsed_record,
-            &parse,
-            error,
-            error_size, &rejected)) {
-        if (parse.allocation_failed) {
-            set_error(error, error_size, "summary_snapshot_alloc_failed");
+                                   char *error, size_t error_size) {
+    try {
+        std::shared_ptr<NightCatalogSummarySnapshot> snapshot(new NightCatalogSummarySnapshot);
+        ParseContext parse{snapshot.get()};
+        size_t rejected = 0;
+        if (!report_parse_summary_spool(result, append_parsed_record, &parse,
+                                        error, error_size, &rejected)) {
+            if (parse.allocation_failed) set_error(error, error_size, "summary_snapshot_alloc_failed");
+            return {};
         }
-        return {};
-    }
-
-    std::shared_ptr<NightCatalogSummarySnapshot> snapshot(
-        new (std::nothrow) NightCatalogSummarySnapshot());
-    if (!snapshot || !snapshot->initialize_from_materialized(
-                         materialized.data(), materialized.size())) {
+        snapshot->rejected_records_ = rejected + parse.rejected;
+        return snapshot;
+    } catch (const std::bad_alloc &) {
         set_error(error, error_size, "summary_snapshot_alloc_failed");
         return {};
     }
-
-    snapshot->rejected_records_ = rejected + parse.rejected;
-    set_error(error, error_size, "");
-    return snapshot;
 }
 
 std::shared_ptr<const NightCatalogSummarySnapshot>
 NightCatalogSummarySnapshot::from_catalog(const NightCatalog &catalog) {
-    size_t record_count = 0;
-    size_t session_count = 0;
-    for (size_t i = 0; i < catalog.size(); ++i) {
-        const NightCatalogRecord *record = catalog.record(i);
-        if (!record ||
-            (record->source_flags &
-             NIGHT_CATALOG_SOURCE_SUMMARY_FALLBACK) == 0 ||
-            record->summary_identity == 0) {
-            continue;
-        }
+    try {
+        std::shared_ptr<NightCatalogSummarySnapshot> snapshot(new NightCatalogSummarySnapshot);
+        for (size_t i = 0; i < catalog.size(); ++i) {
+            const auto *source = catalog.record(i);
+            if (!source || !(source->source_flags & NIGHT_CATALOG_SOURCE_SUMMARY_FALLBACK) ||
+                !source->summary_identity) continue;
 
-        size_t count = 0;
-        (void)catalog.sessions(*record, count);
-        if (session_count > std::numeric_limits<size_t>::max() - count) {
-            return {};
+            snapshot->append(catalog_input(catalog, *source,
+                (source->source_flags & NIGHT_CATALOG_SOURCE_SUMMARY_EXPIRED) != 0));
         }
-        ++record_count;
-        session_count += count;
-    }
-
-    std::shared_ptr<NightCatalogSummarySnapshot> snapshot(
-        new (std::nothrow) NightCatalogSummarySnapshot());
-    if (!snapshot || !snapshot->allocate(record_count, session_count)) {
+        return snapshot;
+    } catch (const std::bad_alloc &) {
         return {};
     }
-
-    size_t next_record = 0;
-    size_t next_session = 0;
-    for (size_t i = 0; i < catalog.size(); ++i) {
-        const NightCatalogRecord *source = catalog.record(i);
-        if (!source ||
-            (source->source_flags &
-             NIGHT_CATALOG_SOURCE_SUMMARY_FALLBACK) == 0 ||
-            source->summary_identity == 0) {
-            continue;
-        }
-
-        size_t written = 0;
-        const bool expired =
-            (source->source_flags &
-             NIGHT_CATALOG_SOURCE_SUMMARY_EXPIRED) != 0;
-        NightCatalogTimeRange *session_target = next_session < session_count
-            ? snapshot->sessions_ + next_session
-            : nullptr;
-        if (!copy_catalog_record(catalog,
-                                 *source,
-                                 expired,
-                                 snapshot->records_[next_record],
-                                 session_target,
-                                 session_count - next_session,
-                                 written)) {
-            return {};
-        }
-        ++next_record;
-        next_session += written;
-    }
-
-    return snapshot;
 }
 
 std::shared_ptr<const NightCatalogSummarySnapshot>
-NightCatalogSummarySnapshot::replace_night(
-    const NightCatalogSummarySnapshot &current,
-    const NightCatalog &single_night,
-    uint64_t expected_summary_identity) {
-    const NightCatalogRecord *night = single_night.size() == 1
-        ? single_night.record(0) : nullptr;
+NightCatalogSummarySnapshot::replace_night(const NightCatalogSummarySnapshot &current,
+                                          const NightCatalog &single_night,
+                                          uint64_t expected_identity) {
+    const auto *night = single_night.size() == 1 ? single_night.record(0) : nullptr;
     if (!night || !night->sleep_day.valid()) return {};
 
-    size_t retained_count = 0;
-    for (size_t i = 0; i < current.size(); ++i) {
-        const NightCatalogSummaryInput &record = current.records()[i];
-        if (record.sleep_day != night->sleep_day) {
-            ++retained_count;
-        } else if (record.identity != expected_summary_identity) {
-            return copy(current.records(), current.size());
-        }
-    }
+    try {
+        std::shared_ptr<NightCatalogSummarySnapshot> next(new NightCatalogSummarySnapshot);
+        next->pages_ = current.pages_;
+        next->record_count_ = current.size();
 
-    const auto replacement = from_catalog(single_night);
-    if (!replacement ||
-        !CheckedSize::add_to(retained_count, replacement->size())) {
+        bool newer = false;
+        current.visit_day(night->sleep_day, [&](const auto &row) {
+            newer |= row.identity != expected_identity;
+        });
+        if (newer) return next;
+
+        if (current.contains(night->sleep_day)) {
+            auto &page = next->edit(night->sleep_day);
+            const auto end = std::remove_if(page.begin(), page.end(), [&](const Row &row) {
+                return row.input.sleep_day == night->sleep_day;
+            });
+            next->record_count_ -= page.end() - end;
+            page.erase(end, page.end());
+            if (page.empty()) next->pages_.erase(page_number(night->sleep_day));
+        }
+        if ((night->source_flags & NIGHT_CATALOG_SOURCE_SUMMARY_FALLBACK) && night->summary_identity) {
+            next->append(catalog_input(single_night, *night,
+                (night->source_flags & NIGHT_CATALOG_SOURCE_SUMMARY_EXPIRED) != 0));
+        }
+        return next;
+    } catch (const std::bad_alloc &) {
         return {};
     }
-
-    LargeScratchArray<NightCatalogSummaryInput> records;
-    if (!records.allocate(retained_count)) return {};
-
-    bool inserted = false;
-    for (size_t i = 0; i < current.size(); ++i) {
-        const NightCatalogSummaryInput &record = current.records()[i];
-        if (record.sleep_day != night->sleep_day) {
-            *records.append() = record;
-        } else if (!inserted && replacement->size() != 0) {
-            *records.append() = replacement->records()[0];
-            inserted = true;
-        }
-    }
-    if (!inserted && replacement->size() != 0) {
-        *records.append() = replacement->records()[0];
-    }
-
-    return copy(records.data(), records.size());
 }
 
 std::shared_ptr<const NightCatalogSummarySnapshot>
-NightCatalogSummarySnapshot::preserve_expired_history(
-    const NightCatalogSummarySnapshot &current,
-    const NightCatalog &previous_catalog) {
-    SummaryDayIndex current_days;
-    if (!current_days.build(current)) return {};
+NightCatalogSummarySnapshot::preserve_expired_history(const NightCatalogSummarySnapshot &current,
+                                                      const NightCatalog &previous_catalog) {
+    try {
+        std::shared_ptr<NightCatalogSummarySnapshot> next(new NightCatalogSummarySnapshot);
+        next->pages_ = current.pages_;
+        next->record_count_ = current.size();
 
-    size_t record_count = current.size();
-    size_t session_count = 0;
-    const NightCatalogSummaryInput *current_records = current.records();
-    for (size_t i = 0; i < current.size(); ++i) {
-        const NightCatalogSummaryInput &record = current_records[i];
-        if (record.session_count > 0 && !record.sessions) return {};
-        if (session_count > std::numeric_limits<size_t>::max() -
-                                record.session_count) {
-            return {};
-        }
-        session_count += record.session_count;
-    }
+        for (size_t i = 0; i < previous_catalog.size(); ++i) {
+            const auto *previous = previous_catalog.record(i);
+            if (!previous || !expirable_summary_history(*previous)) continue;
+            const auto day = previous->sleep_day;
 
-    for (size_t i = 0; i < previous_catalog.size(); ++i) {
-        const NightCatalogRecord *record = previous_catalog.record(i);
-        if (!record || !expirable_summary_history(*record) ||
-            current_days.contains(record->sleep_day)) {
-            continue;
-        }
+            if (!current.contains(day)) {
+                next->append(catalog_input(previous_catalog, *previous, true));
+                continue;
+            }
+            if (previous->unresolved_history ||
+                (previous->source_flags & NIGHT_CATALOG_SOURCE_SPOOL_FALLBACK)) continue;
 
-        size_t count = 0;
-        (void)previous_catalog.sessions(*record, count);
-        if (record_count == std::numeric_limits<size_t>::max() ||
-            session_count > std::numeric_limits<size_t>::max() - count) {
-            return {};
-        }
-        ++record_count;
-        session_count += count;
-    }
+            // Multiple Summary observations of one day keep their original order.
+            const auto &source = *current.pages_.at(page_number(day));
+            for (size_t n = 0; n < source.size(); ++n) {
+                const auto &row = source[n].input;
+                if (row.sleep_day != day) continue;
+                const int64_t shift = previous->day_start_ms - row.day_start_ms;
+                if (shift <= -86400000LL || shift >= 86400000LL) continue;
+                if (!shift && row.day_end_ms == previous->day_end_ms &&
+                    row.timezone_offset_minutes == previous->timezone_offset_minutes &&
+                    row.timezone_offset_valid == previous->timezone_offset_valid) continue;
 
-    std::shared_ptr<NightCatalogSummarySnapshot> snapshot(
-        new (std::nothrow) NightCatalogSummarySnapshot());
-    if (!snapshot || !snapshot->allocate(record_count, session_count)) {
-        return {};
-    }
-
-    size_t next_record = 0;
-    size_t next_session = 0;
-    for (size_t i = 0; i < current.size(); ++i) {
-        const NightCatalogSummaryInput &source = current_records[i];
-        NightCatalogSummaryInput &target = snapshot->records_[next_record++];
-        target = source;
-        target.sessions = source.session_count > 0
-            ? snapshot->sessions_ + next_session
-            : nullptr;
-        if (source.session_count > 0) {
-            memcpy(snapshot->sessions_ + next_session,
-                   source.sessions,
-                   source.session_count * sizeof(NightCatalogTimeRange));
-        }
-
-        const auto *previous = previous_catalog.find(source.sleep_day);
-        if (previous && !previous->unresolved_history &&
-            !(previous->source_flags & NIGHT_CATALOG_SOURCE_SPOOL_FALLBACK) &&
-            expirable_summary_history(*previous)) {
-            const int64_t adjustment = previous->day_start_ms - source.day_start_ms;
-            // Retain the saved projection, including days without sessions.
-            // Only Summary coordinates move, never measured signal/event times.
-            if (adjustment > -86400000LL && adjustment < 86400000LL) {
-                target.day_start_ms = previous->day_start_ms;
-                target.day_end_ms = previous->day_end_ms;
-                target.timezone_offset_minutes = previous->timezone_offset_minutes;
-                target.timezone_offset_valid = previous->timezone_offset_valid;
-                for (size_t j = 0; j < source.session_count; ++j) {
-                    auto &session = snapshot->sessions_[next_session + j];
-                    session.start_ms += adjustment;
-                    session.end_ms += adjustment;
+                auto &target = next->edit(day)[n];
+                target.input.day_start_ms = previous->day_start_ms;
+                target.input.day_end_ms = previous->day_end_ms;
+                target.input.timezone_offset_minutes = previous->timezone_offset_minutes;
+                target.input.timezone_offset_valid = previous->timezone_offset_valid;
+                if (shift && target.intervals) {
+                    auto adjusted = std::allocate_shared<Intervals>(
+                        LargeAllocator<Intervals>(), *target.intervals);
+                    for (auto &session : *adjusted) {
+                        session.start_ms += shift;
+                        session.end_ms += shift;
+                    }
+                    target.input.sessions = adjusted->data();
+                    target.intervals = std::move(adjusted);
                 }
             }
         }
-        next_session += source.session_count;
-    }
-
-    for (size_t i = 0; i < previous_catalog.size(); ++i) {
-        const NightCatalogRecord *source = previous_catalog.record(i);
-        if (!source || !expirable_summary_history(*source) ||
-            current_days.contains(source->sleep_day)) {
-            continue;
-        }
-
-        size_t written = 0;
-        NightCatalogTimeRange *session_target = next_session < session_count
-            ? snapshot->sessions_ + next_session
-            : nullptr;
-        if (!copy_catalog_record(previous_catalog,
-                                 *source,
-                                 true,
-                                 snapshot->records_[next_record],
-                                 session_target,
-                                 session_count - next_session,
-                                 written)) {
-            return {};
-        }
-        ++next_record;
-        next_session += written;
-    }
-
-    if (next_record != record_count || next_session != session_count) {
+        return next;
+    } catch (const std::bad_alloc &) {
         return {};
     }
-    return snapshot;
 }
 
 }  // namespace aircannect
