@@ -134,7 +134,10 @@ public:
         auto file = std::make_shared<ObservedFile>(fs, path, mode, sequential);
         if (opened_stat) {
             *opened_stat = {};
-            if (static_cast<bool>(*file)) *opened_stat = file->_stat;
+            if (static_cast<bool>(*file)) {
+                file->_getStat();  // FAT descriptor metadata has no modification time.
+                *opened_stat = file->_stat;
+            }
         }
         return file;
     }
