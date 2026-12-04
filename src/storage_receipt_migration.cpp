@@ -1,10 +1,13 @@
 #include "storage_receipt_migration.h"
 
 #include <cstring>
+#include <list>
+#include <strings.h>
 
 #include "debug_log.h"
 #include "fatfs_cleanup.h"
 #include "fatfs_cursor.h"
+#include "large_allocator.h"
 #include "large_object.h"
 #include "oximetry_archive.h"
 #include "storage_export_plan.h"
@@ -15,6 +18,28 @@ namespace aircannect::ReceiptMigration {
 namespace {
 
 bool missing(FRESULT r) { return r == FR_NO_FILE || r == FR_NO_PATH; }
+
+struct SkippedScope {
+    char name[AC_STORAGE_PATH_MAX]{};
+
+    bool contains(const char *path) const {
+        char tree[AC_STORAGE_PATH_MAX];
+        if (!StorageDayReceipt::tree(name, tree, sizeof(tree))) return false;
+        const bool endpoint = strstr(name, "/ox/") == nullptr;
+        for (const char *base : {static_cast<const char *>(tree), name}) {
+            const size_t n = strlen(base);
+            if (strncasecmp(base, path, n) != 0) continue;
+            const char *suffix = path + n;
+            if (!*suffix) return true;
+            if (*suffix == '/' && !(endpoint &&
+                (!strcasecmp(suffix, "/ox") || !strncasecmp(suffix, "/ox/", 4)))) return true;
+        }
+        return false;
+    }
+};
+
+using Scopes = std::list<SkippedScope, LargeAllocator<SkippedScope>>;
+Scopes skipped, changed;
 
 struct Directory {
     FF_DIR handle{};
@@ -43,7 +68,7 @@ struct Pass {
     const TCHAR *peer_paths[FF_DELETE_BATCH_MAX]{};
     UINT peer_count = 0;
     unsigned copied = 0, published = 0, removed = 0;
-    bool dirty = false;
+    bool dirty = false, targeted = false;
     uint8_t bytes[4096];
 
     ~Pass() {
@@ -66,12 +91,12 @@ struct Pass {
     }
 
     FRESULT start_scope(const char *path) {
+        phase = Clean;
         copy_cstr(scope, sizeof(scope), path);
         char tree[AC_STORAGE_PATH_MAX];
         if (!StorageDayReceipt::tree(scope, tree, sizeof(tree))) return FR_INVALID_NAME;
         const int n = snprintf(journal_path, sizeof(journal_path), "%c:%s/migrate.tmp", volume[0], tree);
         if (n <= 0 || size_t(n) >= sizeof(journal_path)) return FR_INVALID_NAME;
-        phase = Clean;
         scratch[0] = 0;
         cursor = cluster = 0;
         scan_end = false;
@@ -256,7 +281,41 @@ struct Pass {
         if (copied || published || removed)
             Log::logf(CAT_STORAGE, LOG_INFO, "[RECEIPTS] scope=%s copied=%u days=%u removed=%u\n",
                       scope, copied, published, removed);
-        phase = Sources;
+        phase = targeted ? Finished : Sources;
+    }
+
+    void skip_failed(FRESULT error) {
+        if (phase == Endpoints || phase == Sources) {
+            const bool source_listing = phase == Sources;
+            Log::logf(CAT_STORAGE, LOG_WARN,
+                      "[RECEIPTS] cannot list %s FAT=%u; skipping directory\n",
+                      source_listing ? endpoint : (backend ? "sleephq" : "smb"), unsigned(error));
+            if (source_listing) sources.close();
+            else { endpoints.close(); ++backend; }
+            phase = Endpoints;
+            return;
+        }
+
+        flat.close();
+        close_files();
+        if (journal.obj.fs) f_close(&journal);
+        journal = {};
+        dirty = false;
+
+        bool watching = true;
+        if (targeted) skipped.splice(skipped.end(), changed, changed.begin());
+        else {
+            try {
+                skipped.emplace_back();
+                copy_cstr(skipped.back().name, sizeof(skipped.back().name), scope);
+            } catch (const std::bad_alloc &) {
+                watching = false;
+            }
+        }
+        Log::logf(CAT_STORAGE, LOG_WARN,
+                  "[RECEIPTS] scope=%s phase=%u FAT=%u; skipped until %s\n",
+                  scope, unsigned(phase), unsigned(error), watching ? "path change or mount" : "mount (no memory)");
+        phase = targeted ? Finished : Sources;
     }
 
     FRESULT next_file() {
@@ -267,6 +326,7 @@ struct Pass {
             const auto r = cluster ? f_opendir_cursor(&flat.handle, volume, root, cluster,
                                                        0, cursor, &replaced)
                                    : f_opendir(&flat.handle, root);
+            if (targeted && phase == Copy && missing(r)) { finish_scope(); return FR_OK; }
             if (r != FR_OK) return r;
         }
         FF_LISTED_FILE seen{};
@@ -393,9 +453,15 @@ void release_media() {
     pass = nullptr;
     complete = false;
     retry = 0;
+    skipped.clear();
+    changed.clear();
 }
 
 void path_changed(const char *path) {
+    for (auto it = skipped.begin(); it != skipped.end();) {
+        auto current = it++;
+        if (current->contains(path)) changed.splice(changed.end(), skipped, current);
+    }
     if (!pass || pass->phase == Pass::Endpoints || pass->phase == Pass::Sources) return;
     StorageDayReceipt receipt;
     if (receipt.parse(pass->scope, path) && receipt.flat) pass->dirty = true;
@@ -406,22 +472,27 @@ void pause() {
 }
 
 bool step(uint32_t now_ms) {
-    if (complete || (retry && int32_t(now_ms - retry) < 0)) return false;
+    if ((complete && changed.empty()) || (retry && int32_t(now_ms - retry) < 0)) return false;
     if (!pass) {
         const int drive = Storage::mounted_fat_drive();
         if (drive < 0) return false;
         pass = LargeObject::create<Pass>();
         if (!pass) { retry = now_ms + 60000; return false; }
         snprintf(pass->volume, sizeof(pass->volume), "%d:/", drive);
+        if (complete) {
+            pass->targeted = true;
+            const auto r = pass->start_scope(changed.front().name);
+            if (r != FR_OK) pass->skip_failed(r);
+        }
     }
-    const auto r = pass->tick();
-    if (r != FR_OK) {
-        Log::logf(CAT_STORAGE, LOG_WARN, "[RECEIPTS] scope=%s phase=%u FAT=%u; will retry\n",
-                  pass->scope, unsigned(pass->phase), unsigned(r));
-        release_media();
-        retry = now_ms + 60000;
-    } else if (pass->phase == Pass::Finished) {
-        release_media();
+    if (pass->phase != Pass::Finished) {
+        const auto r = pass->tick();
+        if (r != FR_OK) pass->skip_failed(r);
+        else if (pass->targeted && pass->phase == Pass::Finished) changed.pop_front();
+    }
+    if (pass->phase == Pass::Finished) {
+        LargeObject::destroy(pass);
+        pass = nullptr;
         complete = true;
     }
     return true;
