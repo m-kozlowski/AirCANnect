@@ -1,6 +1,7 @@
 #include "report_signal_store_catalog.h"
 
 #include <algorithm>
+#include <iterator>
 #include <new>
 #include <utility>
 
@@ -41,20 +42,37 @@ ReportSignalStoreCatalogRecord ReportSignalStoreCatalogBuilder::project(
     return record;
 }
 
-void ReportSignalStoreCatalog::assign(const ReportSignalStoreCatalogRecord *rows, size_t count) {
-    for (size_t first = 0; first < count;) {
-        const auto key = rows[first].sleep_day.epoch_days() >> 5;
-        size_t end = first + 1;
-        while (end < count && (rows[end].sleep_day.epoch_days() >> 5) == key) ++end;
-        blocks_.push_back({key, first, std::allocate_shared<Records>(
-            LargeAllocator<Records>(), rows + first, rows + end)});
-        first = end;
+bool ReportSignalStoreCatalog::put(const ReportSignalStoreCatalogRecord &record, bool replace) {
+    const auto day = record.sleep_day;
+    const auto key = day.epoch_days() >> 5;
+    const size_t i = block_for(day);
+
+    if (i == blocks_.size() || blocks_[i].key != key) {
+        const size_t first = i == blocks_.size() ? size() : blocks_[i].first;
+        auto rows = std::allocate_shared<Records>(LargeAllocator<Records>());
+        blocks_.insert(blocks_.begin() + i, {key, first, std::move(rows)});
     }
-    record_count_ = count;
+
+    auto &rows = blocks_[i].rows;
+    if (!rows.unique()) rows = std::allocate_shared<Records>(LargeAllocator<Records>(), *rows);
+
+    auto pos = std::lower_bound(rows->begin(), rows->end(), day,
+        [](const auto &row, SleepDayId id) { return id < row.sleep_day; });
+    if (pos != rows->end() && pos->sleep_day == day) {
+        if (replace) *pos = record;
+        return replace;
+    }
+
+    rows->insert(pos, record);
+    ++record_count_;
+    for (size_t j = i + 1; j < blocks_.size(); ++j) ++blocks_[j].first;
+    return true;
 }
 
 size_t ReportSignalStoreCatalog::storage_bytes() const {
-    return blocks_.capacity() * sizeof(Block) + record_count_ * sizeof(ReportSignalStoreCatalogRecord);
+    size_t bytes = blocks_.capacity() * sizeof(Block);
+    for (const auto &block : blocks_) bytes += block.rows->capacity() * sizeof(ReportSignalStoreCatalogRecord);
+    return bytes;
 }
 
 size_t ReportSignalStoreCatalog::block_for(SleepDayId day) const {
@@ -151,33 +169,36 @@ ReportSignalStoreCatalogBuilder::build(
 
     auto catalog = std::allocate_shared<ReportSignalStoreCatalog>(
         LargeAllocator<ReportSignalStoreCatalog>());
-    ReportSignalStoreCatalog::Records rows;
-    rows.reserve(input_count);
     for (size_t i = 0; i < input_count; ++i) {
-        if (!inputs[i].metadata) return {};
-        rows.push_back(project(inputs[i]));
+        if (!inputs[i].metadata || !catalog->put(project(inputs[i]), false)) return {};
         catalog->remember(inputs[i]);
     }
-    std::sort(rows.begin(), rows.end(), [](const auto &a, const auto &b) { return b.sleep_day < a.sleep_day; });
-    for (size_t i = 1; i < rows.size(); ++i)
-        if (rows[i-1].sleep_day == rows[i].sleep_day) return {};
-    catalog->assign(rows.data(), rows.size());
     return catalog;
 } catch (const std::bad_alloc &) {
     return {};
 }
 
-std::shared_ptr<const ReportSignalStoreCatalog>
-ReportSignalStoreCatalogBuilder::build_records(
-    const ReportSignalStoreCatalogRecord *records, size_t count,
-    const ReportSignalStoreCatalog *known) try {
-    auto catalog = std::allocate_shared<ReportSignalStoreCatalog>(
-        LargeAllocator<ReportSignalStoreCatalog>());
-    catalog->assign(records, count);
-    if (known) catalog->copy_cache(*known);
-    return catalog;
+bool ReportSignalStoreCatalogBuilder::begin_load(const ReportSignalStoreCatalog *known) try {
+    loading_ = std::allocate_shared<ReportSignalStoreCatalog>(LargeAllocator<ReportSignalStoreCatalog>());
+    if (known) {
+        loading_->blocks_ = known->blocks_;
+        loading_->record_count_ = known->record_count_;
+        loading_->copy_cache(*known);
+    }
+    return true;
 } catch (const std::bad_alloc &) {
-    return {};
+    loading_.reset();
+    return false;
+}
+
+bool ReportSignalStoreCatalogBuilder::add_loaded(const ReportSignalStoreMetadata &metadata) try {
+    return loading_ && loading_->put(project(metadata), false);
+} catch (const std::bad_alloc &) {
+    return false;
+}
+
+std::shared_ptr<const ReportSignalStoreCatalog> ReportSignalStoreCatalogBuilder::take_loaded() {
+    return std::move(loading_);
 }
 
 std::shared_ptr<const ReportSignalStoreCatalog>
@@ -185,36 +206,10 @@ ReportSignalStoreCatalogBuilder::upsert(
     const ReportSignalStoreCatalog &source,
     const ReportSignalStoreCatalogInput &input) try {
     if (!input.metadata) return {};
-    const auto input_record = project(input);
-
-    using Records = ReportSignalStoreCatalog::Records;
-    auto catalog = std::allocate_shared<ReportSignalStoreCatalog>(LargeAllocator<ReportSignalStoreCatalog>());
-    catalog->blocks_ = source.blocks_;
-    catalog->record_count_ = source.record_count_;
-
-    const size_t i = source.block_for(input_record.sleep_day);
-    const int32_t key = input_record.sleep_day.epoch_days() >> 5;
-    auto rows = std::allocate_shared<Records>(LargeAllocator<Records>());
-    if (i < source.blocks_.size() && source.blocks_[i].key == key) {
-        const auto &prior = *source.blocks_[i].rows;
-        rows->reserve(prior.size() + (source.find(input_record.sleep_day) ? 0 : 1));
-        rows->assign(prior.begin(), prior.end());
-        catalog->blocks_[i].rows = rows;
-    } else {
-        const size_t first = i < source.blocks_.size() ? source.blocks_[i].first : source.size();
-        catalog->blocks_.insert(catalog->blocks_.begin() + i, {key, first, rows});
-    }
-
-    auto pos = std::lower_bound(rows->begin(), rows->end(), input_record.sleep_day,
-        [](const auto &row, SleepDayId day) { return day < row.sleep_day; });
-    if (pos != rows->end() && pos->sleep_day == input_record.sleep_day) *pos = input_record;
-    else {
-        rows->insert(pos, input_record);
-        ++catalog->record_count_;
-        for (size_t j = i + 1; j < catalog->blocks_.size(); ++j) ++catalog->blocks_[j].first;
-    }
-
-    catalog->copy_cache(source);
+    ReportSignalStoreCatalogBuilder builder;
+    if (!builder.begin_load(&source)) return {};
+    auto catalog = std::move(builder.loading_);
+    catalog->put(project(input), true);
     catalog->remember(input);
     return catalog;
 } catch (const std::bad_alloc &) {
@@ -228,16 +223,35 @@ ReportSignalStoreCatalogBuilder::reconcile(
     if (!source) return {};
 
     // Stale metadata retains generation history, but ready() checks revision.
-    ReportSignalStoreCatalog::Records retained;
-    bool removed = false;
-    for (size_t i = 0; i < source->size(); ++i) {
-        const auto &row = *source->record(i);
-        if (!night_catalog.find(row.sleep_day)) {
-            if (!removed) for (size_t j = 0; j < i; ++j) retained.push_back(*source->record(j));
-            removed = true;
-        } else if (removed) retained.push_back(row);
+    std::shared_ptr<ReportSignalStoreCatalog> result;
+    const auto present = [&](const auto &row) { return night_catalog.find(row.sleep_day) != nullptr; };
+    for (auto it = source->blocks_.begin(); it != source->blocks_.end(); ++it) {
+        const auto &block = *it;
+        const auto &previous = *block.rows;
+        auto missing = std::find_if_not(previous.begin(), previous.end(), present);
+        auto rows = block.rows;
+
+        if (missing != previous.end()) {
+            if (!result) {
+                result = std::allocate_shared<ReportSignalStoreCatalog>(LargeAllocator<ReportSignalStoreCatalog>());
+                result->blocks_.assign(source->blocks_.begin(), it);
+                result->record_count_ = block.first;
+            }
+
+            using Records = ReportSignalStoreCatalog::Records;
+            rows = std::allocate_shared<Records>(LargeAllocator<Records>(), previous.begin(), missing);
+            std::copy_if(missing + 1, previous.end(), std::back_inserter(*rows), present);
+        }
+
+        if (result && !rows->empty()) {
+            result->blocks_.push_back({block.key, result->size(), rows});
+            result->record_count_ += rows->size();
+        }
     }
-    return removed ? build_records(retained.data(), retained.size(), source.get()) : source;
+
+    if (!result) return source;
+    result->copy_cache(*source);
+    return result;
 } catch (const std::bad_alloc &) {
     return {};
 }

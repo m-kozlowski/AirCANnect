@@ -4,7 +4,6 @@
 #include <string.h>
 #include <utility>
 
-#include "large_scratch_array.h"
 #include "report_signal_store.h"
 #include "string_util.h"
 
@@ -13,7 +12,7 @@ namespace aircannect {
 struct ReportSignalStoreCatalogLoadService::Runtime {
     std::shared_ptr<const NightCatalog> source;
     std::shared_ptr<const ReportSignalStoreCatalog> known;
-    std::unique_ptr<LargeScratchArray<ReportSignalStoreCatalogRecord>> inputs;
+    ReportSignalStoreCatalogBuilder builder;
     std::shared_ptr<const ReportSignalStoreCatalog> completed;
     size_t cursor = 0;
 };
@@ -56,10 +55,7 @@ OperationAdmission ReportSignalStoreCatalogLoadService::start(
         }
     }
 
-    runtime_->inputs = std::make_unique<
-        LargeScratchArray<ReportSignalStoreCatalogRecord>>();
-    if (!runtime_->inputs ||
-        !runtime_->inputs->allocate(runtime_->source->size())) {
+    if (!runtime_->builder.begin_load(runtime_->known.get())) {
         fail("report_store_catalog_allocation_failed");
         return OperationAdmission::Rejected;
     }
@@ -83,7 +79,6 @@ bool ReportSignalStoreCatalogLoadService::start_current() {
     const auto *known = night && runtime_->known
         ? runtime_->known->find(night->sleep_day) : nullptr;
     if (known) {
-        *runtime_->inputs->append() = *known;
         ++runtime_->cursor;
         ++status_.nights_checked;
         ++status_.nights_loaded;
@@ -120,13 +115,11 @@ bool ReportSignalStoreCatalogLoadService::finish_current() {
 
     if (load.state == StorageBoundedFileLoadState::Ready) {
         const auto metadata = loader_.take_completed();
-        auto *input = runtime_->inputs->append();
-        if (!input) {
-            fail("report_store_catalog_capacity_exceeded");
+        // Keep prior generations in the index without retaining their bytes.
+        if (!runtime_->builder.add_loaded(metadata)) {
+            fail("report_store_catalog_build_failed");
             return true;
         }
-        // Keep prior generations in the index without retaining their bytes.
-        *input = ReportSignalStoreCatalogBuilder::project(metadata);
         ++status_.nights_loaded;
         loader_.reset();
     } else if (load.state == StorageBoundedFileLoadState::Missing ||
@@ -153,13 +146,12 @@ bool ReportSignalStoreCatalogLoadService::finish_current() {
 }
 
 bool ReportSignalStoreCatalogLoadService::finish_catalog() {
-    if (!runtime_ || !runtime_->inputs) {
+    if (!runtime_) {
         fail("report_store_catalog_state_invalid");
         return false;
     }
 
-    runtime_->completed = ReportSignalStoreCatalogBuilder::build_records(
-        runtime_->inputs->data(), runtime_->inputs->size(), runtime_->known.get());
+    runtime_->completed = runtime_->builder.take_loaded();
     if (!runtime_->completed) {
         fail("report_store_catalog_build_failed");
         return false;
@@ -186,6 +178,7 @@ void ReportSignalStoreCatalogLoadService::fail(const char *error) {
     copy_cstr(failure, sizeof(failure), error);
 
     loader_.reset();
+    if (runtime_) runtime_->builder = {};
     status_.state = ReportSignalStoreCatalogLoadState::Failed;
     copy_cstr(status_.error, sizeof(status_.error), failure);
 }
@@ -214,7 +207,6 @@ ReportSignalStoreCatalogLoadService::take_completed() {
         std::move(runtime_->completed);
     runtime_->source.reset();
     runtime_->known.reset();
-    runtime_->inputs.reset();
     runtime_->cursor = 0;
     status_ = {};
     return completed;

@@ -52,9 +52,9 @@ private:
     struct Block {
         int32_t key;
         size_t first;
-        std::shared_ptr<const Records> rows;
+        std::shared_ptr<Records> rows;
     };
-    void assign(const ReportSignalStoreCatalogRecord *records, size_t count);
+    bool put(const ReportSignalStoreCatalogRecord &record, bool replace);
     size_t block_for(SleepDayId day) const;
     void remember(const ReportSignalStoreMetadata &metadata);
     void copy_cache(const ReportSignalStoreCatalog &source);
@@ -70,12 +70,18 @@ private:
 
 class ReportSignalStoreCatalogBuilder {
 public:
+    ReportSignalStoreCatalogBuilder() = default;
+    ReportSignalStoreCatalogBuilder(const ReportSignalStoreCatalogBuilder &) = delete;
+    ReportSignalStoreCatalogBuilder &operator=(const ReportSignalStoreCatalogBuilder &) = delete;
+    ReportSignalStoreCatalogBuilder &operator=(ReportSignalStoreCatalogBuilder &&) = default;
+
     static ReportSignalStoreCatalogRecord project(
         const ReportSignalStoreMetadata &metadata);
-    // Discovery supplies records in the source catalog's descending day order.
-    static std::shared_ptr<const ReportSignalStoreCatalog> build_records(
-        const ReportSignalStoreCatalogRecord *records, size_t count,
-        const ReportSignalStoreCatalog *known = nullptr);
+    // Discovery publishes only after all missing metadata has been checked.
+    bool begin_load(const ReportSignalStoreCatalog *known);
+    bool add_loaded(const ReportSignalStoreMetadata &metadata);
+    std::shared_ptr<const ReportSignalStoreCatalog> take_loaded();
+
     static std::shared_ptr<const ReportSignalStoreCatalog> build(
         const ReportSignalStoreCatalogInput *inputs,
         size_t input_count);
@@ -85,6 +91,9 @@ public:
     static std::shared_ptr<const ReportSignalStoreCatalog> reconcile(
         std::shared_ptr<const ReportSignalStoreCatalog> source,
         const NightCatalog &catalog);
+
+private:
+    std::shared_ptr<ReportSignalStoreCatalog> loading_;
 };
 
 }  // namespace aircannect
