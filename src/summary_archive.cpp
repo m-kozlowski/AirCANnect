@@ -581,7 +581,8 @@ struct SummaryArchive::Impl {
             return fail("summary_archive_encode");
 
         output = LargeByteBuffer::freeze(std::move(bytes));
-        observation = {};
+        // A newly closed session can need this response before its journal head is durable.
+        if (observation.reason != SummaryFetchReason::PostTherapy) observation = {};
         progress = 0;
         phase = Phase::Write;
         return true;
@@ -652,6 +653,7 @@ struct SummaryArchive::Impl {
         blobs.merge(added);
         added.clear();
         output.reset();
+        observation = {};
         status.active = false;
         status.sequence = sequence;
         status.committed_bytes = end;
@@ -719,14 +721,23 @@ void SummaryArchive::forget_media() {
     if (impl_) impl_->forget();
 }
 
-void SummaryArchive::visit_committed_days(void *context, VisitRecord visit) const {
+void SummaryArchive::visit_committed_days(void *context, VisitRecord visit, SleepDayId only) const {
     if (!impl_ || !impl_->loaded || !visit) return;
 
     const auto path = impl_->path + ".journal";
-    for (const auto &entry : impl_->known_days) {
+    auto it = only.valid() ? impl_->known_days.find(only.epoch_days()) : impl_->known_days.begin();
+    for (; it != impl_->known_days.end(); ++it) {
+        const auto &entry = *it;
         const auto &blob = impl_->blobs.at(entry.second);
         visit(context, path, entry.first, blob.offset, blob.size);
+        if (only.valid()) break;
     }
+}
+
+std::shared_ptr<const LargeByteBuffer> SummaryArchive::pending_session_payload() const {
+    if (!impl_ || !impl_->status.active ||
+        impl_->observation.reason != SummaryFetchReason::PostTherapy) return {};
+    return impl_->observation.payload;
 }
 
 const SummaryArchiveStatus &SummaryArchive::status() const {

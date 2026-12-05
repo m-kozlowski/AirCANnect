@@ -4,6 +4,7 @@
 #include <string>
 
 #include "large_byte_buffer.h"
+#include "sleep_day_id.h"
 #include "storage_atomic_write_port.h"
 #include "storage_range_write_port.h"
 #include "storage_read_port.h"
@@ -81,7 +82,9 @@ public:
     // The path is borrowed for the duration of the visit.
     using VisitRecord = void (*)(void *, const std::string &, int32_t,
                                  uint64_t, uint32_t);
-    void visit_committed_days(void *context, VisitRecord visit) const;
+    void visit_committed_days(void *context, VisitRecord visit,
+                              SleepDayId only = {}) const;
+    std::shared_ptr<const LargeByteBuffer> pending_session_payload() const;
 
 private:
     struct Impl;

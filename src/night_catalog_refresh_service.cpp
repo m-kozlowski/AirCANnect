@@ -26,6 +26,7 @@
 #include "memory_manager.h"
 #include "string_util.h"
 #include "summary_archive.h"
+#include "edf_str_settings.h"
 
 #ifdef ARDUINO
 #include "debug_log.h"
@@ -548,6 +549,7 @@ struct NightCatalogRefreshRuntime {
         decltype(archived_days){}.swap(archived_days);
         decltype(saved_days){}.swap(saved_days);
         journal_path.clear();
+        pending_session_summary.reset();
         previous_catalog.reset();
         layout_issues.reset();
         target = {};
@@ -659,6 +661,7 @@ struct NightCatalogRefreshRuntime {
     std::vector<ArchivedDay, LargeAllocator<ArchivedDay>> archived_days;
     std::vector<SleepDayId, LargeAllocator<SleepDayId>> saved_days;
     std::string journal_path;
+    std::shared_ptr<const LargeByteBuffer> pending_session_summary;
     std::shared_ptr<const NightCatalogSummarySnapshot> recovered_summary;
 
     const ArchivedDay *archived_day(SleepDayId day) const {
@@ -1011,7 +1014,8 @@ OperationAdmission NightCatalogRefreshService::request_refresh(
     const SummaryArchive *archive,
     bool discover_saved_summary,
     std::shared_ptr<const ReportCalendarDays> indexed_days,
-    bool fresh_summary, bool resume_history) {
+    bool fresh_summary, bool resume_history,
+    std::shared_ptr<const LargeByteBuffer> queued_session_summary) {
     if (!runtime_ || !scan_port_ || !read_port_ || active()) {
         return OperationAdmission::Busy;
     }
@@ -1060,17 +1064,23 @@ OperationAdmission NightCatalogRefreshService::request_refresh(
         return OperationAdmission::Accepted;
     }
 
-    if (runtime_->sweep && archive && runtime_->summary) {
+    const auto *prior = target.valid() ? runtime_->previous_catalog->find(target.sleep_day) : nullptr;
+    if (archive && ((runtime_->sweep && runtime_->summary) ||
+                    (target.valid() && (!prior || !prior->session_count)))) {
+        if (target.valid()) {
+            runtime_->pending_session_summary = queued_session_summary
+                ? std::move(queued_session_summary) : archive->pending_session_payload();
+        }
         try {
             archive->visit_committed_days(runtime_, [](void *context, const std::string &path,
                 int32_t epoch_day, uint64_t offset, uint32_t length) {
                 auto &r = *static_cast<NightCatalogRefreshRuntime *>(context);
                 SleepDayId day;
-                if (!SleepDayId::from_epoch_days(epoch_day, day) || r.known_day(day)) return;
+                if (!SleepDayId::from_epoch_days(epoch_day, day) || (r.sweep && r.known_day(day))) return;
 
                 if (r.journal_path.empty()) r.journal_path = path;
                 r.archived_days.push_back({day, offset, length});
-            });
+            }, target.sleep_day);
         } catch (const std::bad_alloc &) {
             fail("night_catalog_summary_alloc_failed", true);
             return OperationAdmission::Rejected;
@@ -1339,7 +1349,8 @@ bool prepare_scan_sources(NightCatalogRefreshRuntime &runtime,
     size_t metadata_file_count = 0;
     size_t fallback_file_count = 0;
     size_t read_bytes = runtime.uses_str_directory() ? EDF_HEADER_READ_MAX : SOURCE_READ_BUFFER_BYTES;
-    if (const auto *record = runtime.archived_day(runtime.current_day))
+    if (const auto *record = runtime.archived_day(runtime.target.valid()
+            ? runtime.target.sleep_day : runtime.current_day))
         read_bytes = std::max(read_bytes, static_cast<size_t>(record->length));
     LargeScratchArray<uint8_t> scan_entry_kinds;
     if (!scan_entry_kinds.allocate(runtime.scan->size())) {
@@ -2495,7 +2506,8 @@ bool begin_catalog_build(NightCatalogRefreshRuntime &runtime,
     input.retained_str_catalog = runtime.previous_sources
         ? runtime.previous_sources.get() : runtime.previous_catalog.get();
     // Targeted refresh retains at most the selected night's own Summary.
-    input.summary_records = runtime.summary ? runtime.summary->first() : nullptr;
+    const auto &summary = runtime.recovered_summary ? runtime.recovered_summary : runtime.summary;
+    input.summary_records = summary ? summary->first() : nullptr;
     input.summary_record_count = input.summary_records ? 1 : 0;
     if (runtime.sweep) {
         const auto *old = runtime.previous_catalog ? runtime.previous_catalog->find(runtime.current_day) : nullptr;
@@ -3070,10 +3082,11 @@ bool NightCatalogRefreshService::poll() {
                 }
             }
 
-            if (const auto *record = runtime_->archived_day(day);
-                record && !runtime_->edf_session_count && !runtime_->recovered_summary) {
+            const auto *record = runtime_->archived_day(day);
+            auto observed = std::move(runtime_->pending_session_summary);
+            if ((observed || record) && !runtime_->edf_session_count && !runtime_->recovered_summary) {
                 auto &cursor = runtime_->source_read;
-                if (!cursor.ticket.valid() && !cursor.prepared.valid()) {
+                if (!observed && !cursor.ticket.valid() && !cursor.prepared.valid()) {
                     StorageReadCommand command;
                     command.path = runtime_->journal_path;
                     command.offset = record->offset;
@@ -3086,8 +3099,8 @@ bool NightCatalogRefreshService::poll() {
                     return true;
                 }
 
-                const auto state = cursor.poll(*read_port_, runtime_->read_buffer,
-                                               runtime_->read_buffer_bytes, record->length);
+                const auto state = observed ? SourceReadState::Ready :
+                    cursor.poll(*read_port_, runtime_->read_buffer, runtime_->read_buffer_bytes, record->length);
                 if (state == SourceReadState::Waiting) return false;
                 if (state != SourceReadState::Ready) {
                     fail("night_catalog_summary_read_failed", true);
@@ -3097,14 +3110,28 @@ bool NightCatalogRefreshService::poll() {
                 struct Parsed {
                     std::shared_ptr<const NightCatalogSummarySnapshot> snapshot;
                     bool attempted = false;
+                    const EdfSessionMetadata *ended = nullptr;
                 } parsed;
+                if (runtime_->target.valid()) {
+                    for (size_t i = 0; i < runtime_->session_metadata_count; ++i) {
+                        const auto &entry = runtime_->session_metadata[i];
+                        const auto &meta = entry.metadata;
+                        if (entry.decoded && meta.finalized && meta.canonical_sleep_day == day &&
+                            (!parsed.ended || meta.raw_therapy_end_ms > parsed.ended->raw_therapy_end_ms))
+                            parsed.ended = &meta;
+                    }
+                }
                 const auto parse = [](void *context, const ReportSummaryRecord &raw) {
                     auto &p = *static_cast<Parsed *>(context);
+                    if (p.ended && !edf_str_summary_contains_session(raw, p.ended->canonical_sleep_day.epoch_days(),
+                            p.ended->raw_therapy_start_ms, p.ended->raw_therapy_end_ms,
+                            p.ended->timezone_offset_minutes)) return true;
                     p.attempted = true;
                     p.snapshot = NightCatalogSummarySnapshot::build(&raw, 1);
                     return p.snapshot != nullptr;
                 };
-                const bool decoded = report_parse_summary_records(runtime_->read_buffer, record->length,
+                const bool decoded = (!runtime_->target.valid() || parsed.ended) && report_parse_summary_records(
+                    observed ? observed->data() : runtime_->read_buffer, observed ? observed->size() : record->length,
                     parse, &parsed, nullptr, 0);
                 if (parsed.attempted && !parsed.snapshot) {
                     fail("night_catalog_summary_alloc_failed", true);

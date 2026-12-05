@@ -2406,7 +2406,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         if (catalog_pages.present_days() && !select_work_scope(day)) return false;
 
         const NightCatalogRecord *night = catalog ? catalog->find(day) : nullptr;
-        if (!night || !local_source_available(*night)) {
+        if (!night) {
             post_therapy_build = {};
             return true;
         }
@@ -5100,7 +5100,7 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                     const auto *night = !scope ? nullptr : post_therapy_day.valid()
                         ? scope->find(post_therapy_day) : scope->record(0);
                     runtime.post_therapy_build =
-                        night && local_source_available(*night)
+                        night && (local_source_available(*night) || (post_therapy_day.valid() && night->session_count))
                         ? ReportArtifactKey::result(
                               night->sleep_day, night->source_revision)
                         : ReportArtifactKey{};
@@ -5305,6 +5305,18 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
             runtime.summary_acquisition.status().generation ==
                 runtime.pending_refresh.generation;
 
+        std::shared_ptr<const LargeByteBuffer> queued_session_summary;
+        if (target_day.valid() && runtime.pending_refresh.post_therapy) {
+            if (!runtime.lock(0)) return worked;
+            for (size_t i = runtime.pending_summary_count; i > 0; --i) {
+                const auto &observation = runtime.pending_summary[i - 1];
+                if (observation.reason != SummaryFetchReason::PostTherapy || !observation.payload) continue;
+                queued_session_summary = observation.payload;
+                break;
+            }
+            runtime.unlock();
+        }
+
         // Keep the Summary request identity when renewing a queued publication.
         const uint32_t refresh_generation = runtime.staging_generation
             ? runtime.staging_generation : runtime.pending_refresh.generation;
@@ -5317,9 +5329,10 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                 previous,
                 runtime.pending_refresh.target,
                 runtime.catalog_store.layout_issues(),
-                &runtime.summary_archive,
+                !target_day.valid() || runtime.pending_refresh.post_therapy ? &runtime.summary_archive : nullptr,
                 !runtime.saved_summary_checked && !runtime.pending_refresh.source_change,
-                target_day.valid() ? nullptr : indexed, fresh_summary, runtime.resuming_history);
+                target_day.valid() ? nullptr : indexed, fresh_summary, runtime.resuming_history,
+                std::move(queued_session_summary));
         if (admitted == OperationAdmission::Accepted) {
             runtime.resuming_history = false;
             runtime.refresh_base_generation = runtime.catalog_generation;
