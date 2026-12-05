@@ -141,7 +141,8 @@ private:
     bool recover_session_statistics(uint32_t now_ms);
     bool start_execution(uint32_t now_ms);
     bool defer_build_for_low_space();
-    bool finish_fallback_acquisition();
+    bool finish_fallback_acquisition(uint32_t now_ms);
+    bool materialize_plan(uint32_t now_ms);
     bool finish_execution(uint32_t now_ms);
     bool finish_publication();
     bool retain_incomplete_report();

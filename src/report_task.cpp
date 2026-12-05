@@ -1163,6 +1163,14 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
                     forget_history_checkpoint();
                 report_consumer_dates_changed(day);
                 const bool removed = month.removed & (1u << __builtin_ctz(bits));
+                try {
+                    if (removed) changed_idle_days.set(day, false);
+                    else if ((day.epoch_days() > idle_bound || refresh_target.directory_day.valid()) &&
+                             !(pending_source_update && pending_source_update->find(day)))
+                        changed_idle_days.set(day, true);
+                } catch (const std::bad_alloc &) {
+                    reset_background_pass();
+                }
                 if (removed) engine.publish_date(day, {});
                 else if (pending_source_update && pending_source_update->find(day))
                     engine.publish_date(day, pending_source_update);
@@ -1185,12 +1193,6 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
                 lease.reset();
                 if (catalog_pages.present_days()->contains(day)) request_month(day);
             }
-        }
-        if (refresh_target.directory_day.valid()) {
-            for (auto &month : changes) month.changed = (month.added | month.changed) & ~month.removed;
-            changes.erase(std::remove_if(changes.begin(), changes.end(),
-                [](const auto &month) { return !month.changed; }), changes.end());
-            changed_idle_months = std::move(changes);
         }
 
         if (catalog_store.active()) record_durable_catalog_generation(catalog_store.status().generation);
@@ -1424,7 +1426,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         store_catalog_load_retry_at_ms = 0;
         store_catalog_load_retry_attempt = 0;
 
-        reset_background_pass();
+        if (!catalog_pages.present_days()) reset_background_pass();
         if (!publish_state()) {
             record_failure("publish_status", "report_snapshot_alloc_failed");
         }
@@ -1787,7 +1789,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
     }
 
     void reset_background_pass() {
-        changed_idle_months.clear();
+        changed_idle_days = {};
         idle_cursor = 0;
         idle_bound = INT32_MAX;
         idle_retry_at_ms = 0;
@@ -1801,7 +1803,6 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         spool_availability_terminal_handled = false;
         spool_availability_probe.cancel();
         engine.publish_spool_availability({}, false);
-        reset_background_pass();
     }
 
     bool apply_pending_activity() {
@@ -2082,9 +2083,6 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
                 schedule_reconcile(now_ms, false);
                 return false;
             }
-            // Finish consuming the preceding commit's owned masks before
-            // another local update can replace them.
-            if (!changed_idle_months.empty()) return false;
             NightCatalogRefreshTarget target;
             target.directory_day = day;
             if (!lock()) return false;
@@ -2194,6 +2192,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
                         !pending_refresh.post_therapy) {
                         summary_acquisition.cancel();
                         pending_refresh.clear();
+                        schedule_reconcile(now_ms + CATALOG_RECONCILE_IDLE_MS, false);
                     }
 
                     if (refresh_generation != 0 &&
@@ -2203,6 +2202,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
                             catalog_refresh.cancel();
                             discard_refresh_stage();
                             refresh_generation = 0;
+                            schedule_reconcile(now_ms + CATALOG_RECONCILE_IDLE_MS, false);
                         }
                     }
 
@@ -2219,9 +2219,6 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
                     true,
                     false,
                     true);
-                schedule_reconcile(
-                    now_ms + CATALOG_RECONCILE_IDLE_MS,
-                    false);
             }
         }
         if (timezone_changed) {
@@ -2385,7 +2382,6 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         if (complete) {
             spool_availability_needed = false;
             spool_availability_retry_at_ms = 0;
-            reset_background_pass();
         } else {
             spool_availability_retry_at_ms =
                 now_ms + SPOOL_AVAILABILITY_RETRY_MS;
@@ -2518,13 +2514,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
     }
 
     SleepDayId next_idle_day() const {
-        if (!changed_idle_months.empty()) {
-            const auto &month = changed_idle_months.back();
-            SleepDayId day;
-            SleepDayId::from_epoch_days(calendar_days_from_civil(month.year, month.month, 1) +
-                                        __builtin_ctz(month.changed), day);
-            return day;
-        }
+        if (changed_idle_days.size()) return changed_idle_days.nearest(INT32_MAX, false);
         const auto days = catalog_pages.present_days();
         if (days) return days->nearest(idle_bound, false);
         const auto *row = catalog ? catalog->record(idle_cursor) : nullptr;
@@ -2532,10 +2522,8 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
     }
 
     void advance_idle(SleepDayId day) {
-        if (!changed_idle_months.empty()) {
-            auto &bits = changed_idle_months.back().changed;
-            bits &= bits - 1;
-            if (!bits) changed_idle_months.pop_back();
+        if (changed_idle_days.contains(day)) {
+            changed_idle_days.set(day, false);
             return;
         }
         idle_bound = day.epoch_days() - 1;
@@ -2569,7 +2557,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
             advance_idle(day);
             return true;
         }
-        if (indexed && (!changed_idle_months.empty() || !catalog->find(day))) {
+        if (indexed && (changed_idle_days.contains(day) || !catalog->find(day))) {
             // A reindexed night can still be present in the old work scope.
             if (!select_work_scope(day)) return false;
             if (store_catalog_load_pending) return true;
@@ -2608,7 +2596,8 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
             !local_source_available(*night)) {
             return false;
         }
-        if ((!activity.as11_rpc_available || !activity.supports_as11_spools) &&
+        if ((!activity.as11_rpc_available || !activity.supports_as11_spools ||
+             spool_availability_probe.availability().excludes_all(night->day_end_ms)) &&
             !local_source_available(*night)) {
             advance_idle(day);
             return true;
@@ -3771,7 +3760,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
     uint8_t store_catalog_load_retry_attempt = 0;
 
     size_t idle_cursor = 0;
-    NightCatalogChangedDates changed_idle_months;
+    ReportCalendarDays changed_idle_days;
     int32_t idle_bound = INT32_MAX;
     uint32_t idle_generation = 0x80000000u;
     uint32_t idle_retry_at_ms = 0;
@@ -4847,7 +4836,7 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                         runtime.clear_failures(source_change);
                         runtime.consume_source_change_coverage(source_change);
                         runtime.refresh_source_change_covered = {};
-                        runtime.reset_background_pass();
+                        if (!runtime.catalog_pages.present_days()) runtime.reset_background_pass();
                     }
                 }
                 runtime.catalog_store_retry_at_ms = 0;
@@ -5122,7 +5111,7 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                         runtime.clear_failures(runtime.refresh_source_change_covered);
                         runtime.consume_source_change_coverage(runtime.refresh_source_change_covered);
                         runtime.refresh_source_change_covered = {};
-                        if (!runtime.refresh_target.directory_day.valid()) runtime.reset_background_pass();
+                        if (!runtime.catalog_pages.present_days()) runtime.reset_background_pass();
                     } else {
                         runtime.pending_catalog_save_source_change = true;
                         runtime.pending_catalog_save_source = runtime.refresh_source_change_covered;

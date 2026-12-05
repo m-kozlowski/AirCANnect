@@ -379,7 +379,7 @@ bool ReportEngine::poll(uint32_t now_ms, size_t record_budget) {
         case ActivePhase::AcquiringFallback:
             worked = fallback_acquisition_.poll() || worked;
             if (fallback_acquisition_.status().terminal()) {
-                worked = finish_fallback_acquisition() || worked;
+                worked = finish_fallback_acquisition(now_ms) || worked;
             }
             break;
 
@@ -868,7 +868,9 @@ bool ReportEngine::start_build(
     if (active_plan_->fallback_acquisition_allowed() &&
         (active_plan_->acquirable_signal_mask() != 0 ||
          active_plan_->missing_event_mask() != 0)) {
-        if (active_request_.priority != ReportRequestPriority::Foreground &&
+        // Historical prebuild waits for retention bounds. A requested night
+        // can ask for its own session even before that probe has finished.
+        if (active_request_.priority == ReportRequestPriority::Idle &&
             !spool_availability_complete_) {
             complete_active(OperationOutcome::cancelled(),
                             ReportPlanStatus::Ready,
@@ -899,6 +901,10 @@ bool ReportEngine::start_build(
         return true;
     }
 
+    return materialize_plan(now_ms);
+}
+
+bool ReportEngine::materialize_plan(uint32_t now_ms) {
     if (defer_build_for_low_space()) return true;
 
     if (previous_metadata_.metadata) {
@@ -1155,7 +1161,7 @@ bool ReportEngine::start_execution(uint32_t now_ms) {
     return true;
 }
 
-bool ReportEngine::finish_fallback_acquisition() {
+bool ReportEngine::finish_fallback_acquisition(uint32_t now_ms) {
     const ReportFallbackAcquisitionStatus status =
         fallback_acquisition_.status();
     if (clear_after_fallback_cancel_) {
@@ -1165,8 +1171,8 @@ bool ReportEngine::finish_fallback_acquisition() {
         return true;
     }
 
-    if (status.state == ReportFallbackAcquisitionState::Ready &&
-        status.replacement_identity != 0) {
+    if (status.state == ReportFallbackAcquisitionState::Ready) {
+        if (!status.replacement_identity) return materialize_plan(now_ms);
         char path[AC_STORAGE_PATH_MAX] = {};
         report_fallback_artifact_path(active_request_.artifact.sleep_day,
                                      path, sizeof(path));
