@@ -868,10 +868,33 @@ OperationAdmission NightCatalogStoreService::request_install(uint32_t generation
 
     reset_operation();
     if (groups) {
+        if (groups->listing_unchanged) runtime_->staged.clear();
         for (auto &date : runtime_->staged) date.publication_group = groups->group(date.sleep_day);
+        const auto &unresolved = groups->unresolved_groups;
+        if (!unresolved.empty()) {
+            auto &dates = runtime_->staged;
+            dates.erase(std::remove_if(dates.begin(), dates.end(), [&](const auto &date) {
+                return std::binary_search(unresolved.begin(), unresolved.end(), date.publication_group);
+            }), dates.end());
+        }
+
+        try {
+            for (const auto &review : groups->reviewed) {
+                NightCatalogStagedDate marker{review.first};
+                marker.publication_group = groups->group(review.first);
+                marker.base_version = review.base_version;
+                marker.verified_inputs = review.signature;
+                marker.metadata_days = review.metadata_days;
+                marker.metadata_listing = review.metadata_listing;
+                runtime_->staged.push_back(marker);
+            }
+        } catch (const std::bad_alloc &) {
+            return reject_staging(generation, "night_catalog_staging_ledger_alloc_failed");
+        }
     }
 
-    if (!runtime_->publication.start_staged(*pages_, std::move(runtime_->staged), materialized_)) {
+    if (!runtime_->publication.start_staged(*pages_, std::move(runtime_->staged), materialized_,
+                                             groups ? groups->listing_witness : 0)) {
         return reject_staging(generation, "night_catalog_staged_publication_failed");
     }
 

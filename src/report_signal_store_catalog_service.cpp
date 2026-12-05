@@ -19,8 +19,9 @@ bool no_usable_metadata(const StorageBoundedFileLoadStatus &load) {
 
 bool poll_report_calendar_lookup(ReportSignalStoreMetadataLoader &loader, SleepDayId day,
                                  SourceRevision revision, uint32_t generation, StorageReadLane lane,
-                                 ReportCalendarLookup &result) {
+                                 ReportCalendarLookup &result, bool *ready) {
     result = ReportCalendarLookup::Pending;
+    if (ready) *ready = false;
     if (loader.status().state == StorageBoundedFileLoadState::Idle) {
         const auto admitted = loader.start(day, generation, lane, true);
         if (admitted == OperationAdmission::Busy) return false;
@@ -34,6 +35,7 @@ bool poll_report_calendar_lookup(ReportSignalStoreMetadataLoader &loader, SleepD
 
     if (load.state == StorageBoundedFileLoadState::Ready) {
         const auto saved = ReportSignalStoreCatalogBuilder::project(loader.take_completed());
+        if (ready) *ready = saved.ready(revision);
         result = report_calendar_saved_night_visible(revision, saved)
             ? ReportCalendarLookup::Visible : ReportCalendarLookup::Hidden;
     } else if (no_usable_metadata(load)) {

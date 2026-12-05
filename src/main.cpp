@@ -1822,7 +1822,8 @@ void setup() {
 static void poll_usb_storage() {
     static bool suspended = false;
     if (!suspended && !StorageUsb::suspended()) return;
-    const StorageUsbState state = StorageUsb::status().state;
+    const auto usb = StorageUsb::status();
+    const StorageUsbState state = usb.state;
     if (state == StorageUsbState::Preparing && !suspended &&
         (session_manager.status().state == SessionState::Active ||
          as11_device_service.state().therapy_state() == As11TherapyState::Running ||
@@ -1843,7 +1844,7 @@ static void poll_usb_storage() {
 
     edf_recorder_manager.set_storage_suspended(requested);
     if (requested) settings_backup_service.set_storage_available(false);
-    report_task.set_storage_suspended(requested);
+    report_task.set_storage_suspended(requested, !requested && usb.returned_unchanged);
     export_task.set_storage_suspended(requested);
     report_preferences_service.set_storage_suspended(requested);
     const bool repository = resmed_firmware_repository.set_storage_suspended(requested);

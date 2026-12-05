@@ -1,5 +1,6 @@
 #include "night_catalog_refresh_service.h"
 #include "night_catalog_month.h"
+#include "night_catalog_page_storage.h"
 
 #include <algorithm>
 #include <array>
@@ -136,6 +137,132 @@ bool path_is_fallback_artifact(const char *path) {
            path[root_length] == '/' &&
            strcmp(path + path_length - 4, ".bin") == 0;
 }
+
+SleepDayId saved_directory_day(const StorageScanEntryView &entry) {
+    SleepDayId day;
+    const size_t prefix = strlen(REPORT_SIGNAL_STORE_ROOT) + 1;
+    const auto length = strlen(entry.path);
+    if (entry.directory ? length != prefix + 10 :
+        (length <= prefix + 11 || entry.path[prefix + 10] != '/' || strchr(entry.path + prefix + 11, '/')))
+        return day;
+    const char *date = entry.path + prefix;
+    if (date[4] != '/' || date[7] != '/') return day;
+
+    char text[9]{};
+    memcpy(text, date, 4);
+    memcpy(text + 4, date + 5, 2);
+    memcpy(text + 6, date + 8, 2);
+    SleepDayId::from_yyyymmdd(text, day);
+    return day;
+}
+
+// Digest each directory member independently. FAT enumeration order and
+// the journal offset of an otherwise identical day are not inputs.
+class MonthInputListing final : public StorageScanVisitor {
+public:
+    struct Month {
+        uint64_t sum = 0, count = 0, fat_sum = 0, fat_count = 0, signature = 0, version = 0;
+        uint64_t listed = 0;
+        uint32_t metadata_days = 0;
+        uint64_t metadata_listing = 0;
+        bool dirty = true, resolved = true;
+    };
+    std::map<SleepDayId, Month, std::less<SleepDayId>,
+        LargeAllocator<std::pair<const SleepDayId, Month>>> months;
+    bool complete = true;
+    static constexpr unsigned SavedSource = 8;
+    ReportCalendarDays disk_days, disk_saved;
+    std::shared_ptr<const ReportCalendarDays> indexed;
+    ReportCalendarDays inspect_metadata;
+    uint64_t str_size = 0, str_modified = 0;
+
+    static SleepDayId first(SleepDayId day) {
+        int year;
+        unsigned month, dom;
+        SleepDayId result;
+        if (day.valid() && calendar_civil_from_days(day.epoch_days(), year, month, dom))
+            SleepDayId::from_epoch_days(day.epoch_days() + 1 - int(dom), result);
+        return result;
+    }
+
+    static uint64_t mix(uint64_t a, uint64_t b) {
+        b ^= a * UINT64_C(0x9e3779b97f4a7c15) + UINT64_C(0xd1b54a32d192ed03);
+        b ^= b >> 30;
+        b *= UINT64_C(0xbf58476d1ce4e5b9);
+        b ^= b >> 27;
+        b *= UINT64_C(0x94d049bb133111eb);
+        return b ^ (b >> 31);
+    }
+
+    void add(SleepDayId day, unsigned kind, uint64_t value) {
+        auto &month = months[first(day)];
+        const auto token = mix(mix(kind, uint32_t(day.epoch_days())), value);
+        month.sum += token;
+        ++month.count;
+        if (kind <= FALLBACK_SCAN_ROOT + 1 || kind == SavedSource) {
+            month.fat_sum += token;
+            ++month.fat_count;
+        }
+    }
+
+    bool descend(const StorageScanEntryView &entry) const noexcept override {
+        if (entry.root_index != SAVED_NIGHTS_ROOT) return true;
+        const auto day = saved_directory_day(entry);
+        return !day.valid() || !indexed->contains(day) || inspect_metadata.contains(day);
+    }
+
+    bool collect(const StorageScanEntryView &entry) noexcept override {
+        if (entry.root_index == SAVED_NIGHTS_ROOT) {
+            if (entry.directory) return false;
+            const auto day = saved_directory_day(entry);
+            if (!day.valid()) return false;
+            const auto *name = strrchr(entry.path, '/') + 1;
+            try {
+                if (!strcasecmp(name, "sources.bin") && !indexed->contains(day)) {
+                    disk_saved.set(day, true);
+                    add(day, SavedSource, mix(entry.size, entry.modified));
+                } else if (!strcasecmp(name, "night.meta") && indexed->contains(day)) {
+                    const auto start = first(day);
+                    auto &month = months[start];
+                    month.metadata_days |= uint32_t(1) << (day.epoch_days() - start.epoch_days());
+                    month.metadata_listing += mix(day.epoch_days(), mix(entry.size, entry.modified));
+                }
+            } catch (const std::bad_alloc &) { complete = false; }
+            return false;
+        }
+        if (entry.root_index == STR_SCAN_ROOT) {
+            if (!entry.directory) {
+                str_size = entry.size;
+                str_modified = entry.modified;
+            }
+            return false;
+        }
+        const char *root = entry.root_index == DATALOG_SCAN_ROOT ? "/DATALOG" :
+            entry.root_index == SESSION_METADATA_SCAN_ROOT ? EDF_SESSION_METADATA_ROOT :
+            entry.root_index == FALLBACK_SCAN_ROOT ? REPORT_FALLBACK_ARTIFACT_ROOT : nullptr;
+        if (!root) return false;
+
+        const size_t n = strlen(root);
+        if (strncmp(entry.path, root, n) || entry.path[n] != '/') return false;
+        const char *relative = entry.path + n + 1;
+        if (strlen(relative) < 8) return false;
+        char text[9]{};
+        memcpy(text, relative, 8);
+        SleepDayId day;
+        if (!SleepDayId::from_yyyymmdd(text, day)) return false;
+
+        const bool directory = entry.directory && !relative[8];
+        const bool fallback = entry.root_index == FALLBACK_SCAN_ROOT && path_is_fallback_artifact(entry.path);
+        if (!directory && !fallback && (relative[8] != '/' || entry.directory)) return false;
+        uint64_t value = mix(entry.size, entry.modified);
+        for (const char *p = relative; *p; ++p) value = mix(value, uint8_t(*p));
+        try {
+            add(day, entry.root_index + 1, value);
+            disk_days.set(day, true);
+        } catch (const std::bad_alloc &) { complete = false; }
+        return false;
+    }
+};
 
 bool same_exact_session(const EdfReportSessionDescriptor &session,
                         const EdfReportFileDescriptor &file) {
@@ -546,6 +673,9 @@ struct NightCatalogRefreshRuntime {
     void clear_summary() {
         discovered = false;
         history = {};
+        inputs.reset();
+        committed = nullptr;
+        skipped_dates = {};
         summary.reset();
         indexed_days.reset();
         fresh_summary = false;
@@ -599,16 +729,141 @@ struct NightCatalogRefreshRuntime {
         size_t committed_windows = 0;
         bool usable = true;
     } history, parked_history;
+    const NightCatalogPageStorage *committed = nullptr;
+    std::shared_ptr<MonthInputListing> inputs;
+    std::shared_ptr<const MonthInputListing> disk_listing;
+    bool replay_listing = false;
+    bool cacheable_listing = false;
+    uint32_t day_skips = 0, day_warnings = 0;
+    ReportCalendarDays skipped_dates;
+
+    bool verified(SleepDayId day) const {
+        if (!inputs || !inputs->complete || !cacheable_listing) return false;
+        const auto it = inputs->months.find(MonthInputListing::first(day));
+        return it != inputs->months.end() && !it->second.dirty;
+    }
+
+    void dirty_group(uint32_t key) {
+        history.groups.visit_group(key, [&](unsigned year, unsigned month) {
+            SleepDayId first;
+            SleepDayId::from_epoch_days(calendar_days_from_civil(year, month, 1), first);
+            auto [position, inserted] = inputs->months.try_emplace(first);
+            auto &item = position->second;
+            if (inserted) {
+                item.listed = MonthInputListing::mix(0, 0);
+                item.signature = MonthInputListing::mix(0, MonthInputListing::mix(0, clock_context()));
+                if (!item.signature) item.signature = 1;
+                item.version = committed->month_version(first);
+            }
+            if (!item.dirty) {
+                const auto *old = committed->committed_month(first);
+                if (old) skipped_dates.set_month_days(year, month, old->present, old->present);
+            }
+            item.dirty = true;
+        });
+    }
+
+    uint64_t clock_context() const {
+        return (uint64_t(uint32_t(current_offset_minutes)) << 2) |
+               (current_offset_valid << 1) | fresh_summary;
+    }
+
+    uint64_t listing_witness(bool installed) const {
+        // Do not reuse a completed listing from builds that hashed STR offsets.
+        uint64_t result = MonthInputListing::mix(2, MonthInputListing::mix(history_str_size, history_str_modified));
+        result = MonthInputListing::mix(result, clock_context());
+        for (const auto &[day, month] : inputs->months) {
+            uint64_t signature = month.signature;
+            if (installed) {
+                const auto *old = committed->committed_month(day);
+                if (!old || !old->input_signature) return 0;
+                signature = old->input_signature;
+            }
+            if (!signature) return 0;
+            result = MonthInputListing::mix(result, uint32_t(day.epoch_days()));
+            result = MonthInputListing::mix(result, MonthInputListing::mix(month.listed, signature));
+        }
+        return result ? result : 1;
+    }
+
+    bool capture_listing() {
+        if (!inputs || !inputs->complete || !cacheable_listing) return false;
+        for (auto day : days) inputs->months.try_emplace(MonthInputListing::first(day));
+        // A whole input directory can disappear. Its published year, not
+        // the new listing, tells us which month is missing.
+        for (const auto &year : committed->available_years()) {
+            for (unsigned m = 1; m <= 12; ++m) {
+                if (!year.months[m - 1].input_group) continue;
+                SleepDayId first;
+                SleepDayId::from_epoch_days(calendar_days_from_civil(year.year, m, 1), first);
+                inputs->months.try_emplace(first);
+            }
+        }
+
+        bool metadata_changed = false;
+        for (auto &[day, month] : inputs->months) {
+            month.listed = MonthInputListing::mix(month.sum, month.count);
+            const auto *old = committed->committed_month(day);
+            if (old && old->present && (old->remote_end_ms == INT64_MIN ||
+                old->metadata_listing != month.metadata_listing)) metadata_changed = true;
+        }
+        if (metadata_changed || !history_str_size || !history_str_modified ||
+            (layout_issues && !layout_issues->days.empty()))
+            return false;
+
+        const auto candidate = listing_witness(true);
+        if (!candidate) return false;
+        for (const auto &year : committed->available_years())
+            for (const auto &month : year.months)
+                if (month.listing_witness == candidate) return true;
+        return false;
+    }
+
+    void prepare_review() {
+        if (!inputs || !inputs->complete) return;
+        for (auto &[first, item] : inputs->months) {
+            item.signature = MonthInputListing::mix(item.sum, MonthInputListing::mix(item.count, clock_context()));
+            if (!item.signature) item.signature = 1;
+            const auto *old = committed->committed_month(first);
+            item.version = old ? old->version : 0;
+            item.dirty = !old || old->input_signature != item.signature;
+            if (old && old->input_group) {
+                SleepDayId linked;
+                SleepDayId::from_epoch_days(calendar_days_from_civil(
+                    (old->input_group - 1) / 12, (old->input_group - 1) % 12 + 1, 1), linked);
+                history.groups.link(first, linked);
+            }
+        }
+        for (const auto &[first, item] : inputs->months)
+            if (item.dirty) dirty_group(history.groups.group(first));
+        for (const auto &[first, item] : inputs->months) {
+            const auto *old = item.dirty ? committed->committed_month(first) : nullptr;
+            if (!old || !old->input_group) continue;
+            for (auto bits = old->present; bits; bits &= bits - 1) {
+                SleepDayId day;
+                SleepDayId::from_epoch_days(first.epoch_days() + __builtin_ctz(bits), day);
+                days.push_back(day);
+            }
+        }
+        std::sort(days.begin(), days.end(), [](auto a, auto b) { return b < a; });
+        days.erase(std::unique(days.begin(), days.end()), days.end());
+    }
     bool discovered = false;
     decltype(raw_edf_sessions) parked_windows;
     std::shared_ptr<const NightCatalogSummarySnapshot> parked_summary;
     bool parked_fresh = false, parked_offset_valid = false;
     int32_t parked_offset = 0;
 
-    void finish_history_day(bool deferred = false) {
+    void finish_history_day(const NightCatalogRefreshStatus &status, bool deferred = false) {
         if (!sweep || target.directory_day.valid() || !indexed_days || !day_cursor || !history.usable) return;
         const auto day = days[day_cursor - 1];
         try {
+            if (inputs && (status.files_skipped != day_skips || status.warnings != day_warnings)) {
+                inputs->months[MonthInputListing::first(day)].resolved = false;
+                history.deferred.set(day, false);
+                history.done.set(day, false);
+                return;
+            }
             (deferred ? history.deferred : history.done).set(day, true);
             history.committed_windows = raw_edf_sessions.size();
         } catch (const std::bad_alloc &) {
@@ -824,6 +1079,15 @@ void NightCatalogRefreshService::release_discovery() {
     if (runtime_ && runtime_->discovered) reset_transient();
 }
 
+void NightCatalogRefreshService::resume_media(bool unchanged) {
+    if (!runtime_) return;
+    runtime_->replay_listing = unchanged && bool(runtime_->disk_listing);
+    if (!unchanged) {
+        runtime_->disk_listing.reset();
+        runtime_->cacheable_listing = false;
+    }
+}
+
 void NightCatalogRefreshService::forget_history() {
     if (!runtime_) return;
     runtime_->parked_history = {};
@@ -900,7 +1164,7 @@ SleepDayId NightCatalogRefreshService::requested_scope_day() const {
     SleepDayId day;
     if (runtime_->phase == NightCatalogRefreshRuntime::Phase::NextNight && runtime_->day_cursor < runtime_->days.size()) {
         day = runtime_->days[runtime_->day_cursor];
-        if (runtime_->skip_history_scan(day)) return {};
+        if (runtime_->skip_history_scan(day) || runtime_->verified(day)) return {};
     } else if (runtime_->phase == NightCatalogRefreshRuntime::Phase::WaitNight && runtime_->pending_night) {
         day = runtime_->pending_night->record(0)->sleep_day;
     } else return {};
@@ -952,7 +1216,7 @@ bool NightCatalogRefreshService::accept_night() {
     }
 
     if (runtime_->indexed_days && status_.sessions != UINT32_MAX) ++status_.sessions;
-    runtime_->finish_history_day();
+    runtime_->finish_history_day(status_);
     runtime_->pending_night.reset();
     runtime_->pending_saved_sources.reset();
     runtime_->phase = NightCatalogRefreshRuntime::Phase::NextNight;
@@ -1047,7 +1311,8 @@ OperationAdmission NightCatalogRefreshService::request_refresh(
     bool discover_saved_summary,
     std::shared_ptr<const ReportCalendarDays> indexed_days,
     bool fresh_summary, bool resume_history,
-    std::shared_ptr<const LargeByteBuffer> queued_session_summary) {
+    std::shared_ptr<const LargeByteBuffer> queued_session_summary,
+    const NightCatalogPageStorage *committed) {
     if (!runtime_ || !scan_port_ || !read_port_ || active()) {
         return OperationAdmission::Busy;
     }
@@ -1080,6 +1345,23 @@ OperationAdmission NightCatalogRefreshService::request_refresh(
     runtime_->sweep = !target.valid();
     runtime_->current_offset_valid = current_offset_valid;
     runtime_->current_offset_minutes = current_offset_minutes;
+    runtime_->committed = committed;
+    if (committed && runtime_->indexed_days && runtime_->sweep && !target.directory_day.valid()) {
+        try {
+            runtime_->inputs = std::allocate_shared<MonthInputListing>(LargeAllocator<MonthInputListing>());
+            runtime_->inputs->indexed = runtime_->indexed_days;
+            for (const auto &year : committed->available_years()) {
+                for (unsigned m = 1; m <= 12; ++m) {
+                    const auto &ref = year.months[m - 1];
+                    const auto inspect = ref.remote_end_ms == INT64_MIN ? ref.present : ref.local_days | ref.ready_days;
+                    runtime_->inputs->inspect_metadata.set_month_days(year.year, m, inspect, inspect);
+                }
+            }
+        } catch (const std::bad_alloc &) {
+            fail("night_catalog_month_inputs_alloc_failed", true);
+            return OperationAdmission::Rejected;
+        }
+    }
 
     if (target.directory_day.valid()) {
         if (!runtime_->indexed_days || !runtime_->sweep) return OperationAdmission::Rejected;
@@ -1097,7 +1379,7 @@ OperationAdmission NightCatalogRefreshService::request_refresh(
     }
 
     const auto *prior = target.valid() ? runtime_->previous_catalog->find(target.sleep_day) : nullptr;
-    if (archive && ((runtime_->sweep && runtime_->summary) ||
+    if (archive && ((runtime_->sweep && (runtime_->summary || runtime_->inputs)) ||
                     (target.valid() && (!prior || !prior->session_count)))) {
         if (target.valid()) {
             runtime_->pending_session_summary = queued_session_summary
@@ -1105,10 +1387,16 @@ OperationAdmission NightCatalogRefreshService::request_refresh(
         }
         try {
             archive->visit_committed_days(runtime_, [](void *context, const std::string &path,
-                int32_t epoch_day, uint64_t offset, uint32_t length) {
+                int32_t epoch_day, uint64_t offset, uint32_t length, const std::array<uint8_t, 32> &digest) {
                 auto &r = *static_cast<NightCatalogRefreshRuntime *>(context);
                 SleepDayId day;
-                if (!SleepDayId::from_epoch_days(epoch_day, day) || (r.sweep && r.known_day(day))) return;
+                if (!SleepDayId::from_epoch_days(epoch_day, day)) return;
+                if (r.inputs) {
+                    uint64_t word = 0;
+                    for (auto byte : digest) word = MonthInputListing::mix(word, byte);
+                    r.inputs->add(day, 5, word);
+                }
+                if (r.sweep && (!r.summary || r.known_day(day))) return;
 
                 if (r.journal_path.empty()) r.journal_path = path;
                 r.archived_days.push_back({day, offset, length});
@@ -1180,11 +1468,11 @@ OperationAdmission NightCatalogRefreshService::request_refresh(
         }
         roots[root_count++] = {runtime_->fallback_root, false};
     } else {
-        roots[root_count++] = {"/DATALOG", false};
-        roots[root_count++] = {EDF_SESSION_METADATA_ROOT, false};
+        roots[root_count++] = {"/DATALOG", bool(runtime_->inputs)};
+        roots[root_count++] = {EDF_SESSION_METADATA_ROOT, bool(runtime_->inputs)};
         roots[root_count++] = {"/STR.edf", false};
         roots[root_count++] = {REPORT_FALLBACK_ARTIFACT_ROOT, false};
-        if (discover_saved_summary) roots[root_count++] = {REPORT_SIGNAL_STORE_ROOT, true};
+        if (discover_saved_summary || runtime_->inputs) roots[root_count++] = {REPORT_SIGNAL_STORE_ROOT, true};
     }
 
     StorageScanCommand command;
@@ -1192,7 +1480,20 @@ OperationAdmission NightCatalogRefreshService::request_refresh(
     command.root_count = root_count;
     command.generation = generation;
     command.include_directories = runtime_->sweep;
-    if (runtime_->sweep && discover_saved_summary) {
+    command.visitor = runtime_->inputs;
+    if (runtime_->inputs) {
+        command.filter = [](size_t depth, const char *name, bool directory) {
+            using Visit = StorageScanCommand::Visit;
+            const auto digits = strspn(name, "0123456789");
+            if (directory && digits && !name[digits]) {
+                if (depth == 1 && digits == 8) return Visit::CollectAndDescend;
+                if ((depth == 1 && digits == 4) || ((depth == 2 || depth == 3) && digits == 2)) return Visit::Descend;
+            }
+            if (depth == 4 && !directory && (!strcasecmp(name, "sources.bin") || !strcasecmp(name, "night.meta")))
+                return Visit::Collect;
+            return depth <= 2 || (depth == 3 && directory) ? Visit::Collect : Visit::Skip;
+        };
+    } else if (runtime_->sweep && discover_saved_summary) {
         // Only the nights root is recursive. Stop at YYYY/MM/DD, before
         // generations, metadata and signal tiles. Other roots stay shallow.
         command.filter = [](size_t depth, const char *name, bool directory) {
@@ -1210,10 +1511,19 @@ OperationAdmission NightCatalogRefreshService::request_refresh(
         return OperationAdmission::Rejected;
     }
 
-    const OperationSubmission submission = scan_port_->request_scan(command);
-    if (!submission.accepted()) {
-        reset_transient();
-        return submission.admission;
+    runtime_->cacheable_listing = bool(runtime_->inputs);
+    const bool replay = runtime_->inputs && runtime_->replay_listing && runtime_->disk_listing;
+    if (!replay) {
+        const auto submission = scan_port_->request_scan(command);
+        if (!submission.accepted()) {
+            reset_transient();
+            return submission.admission;
+        }
+        runtime_->scan_ticket = submission.ticket;
+        if (runtime_->inputs) {
+            runtime_->replay_listing = false;
+            runtime_->disk_listing.reset();
+        }
     }
 
     if (resume_history) {
@@ -1221,7 +1531,6 @@ OperationAdmission NightCatalogRefreshService::request_refresh(
         runtime_->raw_edf_sessions = std::move(runtime_->parked_windows);
         forget_history();
     }
-    runtime_->scan_ticket = submission.ticket;
     runtime_->phase = runtime_->sweep
         ? NightCatalogRefreshRuntime::Phase::WaitDiscovery
         : NightCatalogRefreshRuntime::Phase::WaitScan;
@@ -1240,29 +1549,45 @@ bool retain_unobserved_summary(const NightCatalogRefreshRuntime &runtime,
 }
 
 bool discover_days(NightCatalogRefreshRuntime &runtime,
-                   const StorageScanSnapshot &scan) {
+                   const StorageScanSnapshot *scan) {
     StorageScanEntryView entry;
     try {
-        runtime.days.reserve(scan.size() +
+        runtime.days.reserve((scan ? scan->size() : 0) +
             (runtime.summary ? runtime.summary->size() : 0) +
             (runtime.previous_catalog ? runtime.previous_catalog->size() : 0));
 
-        for (size_t i = 0; i < scan.size(); ++i) {
-            if (!scan.entry(i, entry)) continue;
+        if (runtime.inputs) {
+            const auto &disk = scan ? *runtime.inputs : *runtime.disk_listing;
+            runtime.history_str_size = disk.str_size;
+            runtime.history_str_modified = disk.str_modified;
+            if (!scan) for (const auto &[day, source] : disk.months) {
+                if (!source.fat_count && !source.metadata_days) continue;
+                auto &month = runtime.inputs->months[day];
+                month.sum += source.fat_sum;
+                month.count += source.fat_count;
+                month.metadata_days = source.metadata_days;
+                month.metadata_listing = source.metadata_listing;
+            }
+            for (auto day = disk.disk_days.nearest(INT32_MAX, false); day.valid();
+                 day = disk.disk_days.nearest(day.epoch_days() - 1, false)) runtime.days.push_back(day);
+            for (auto day = disk.disk_saved.nearest(INT32_MAX, false); day.valid();
+                 day = disk.disk_saved.nearest(day.epoch_days() - 1, false)) {
+                if (runtime.known_day(day) || runtime.archived_day(day)) continue;
+                const auto first = MonthInputListing::first(day);
+                const auto *month = runtime.committed->committed_month(first);
+                if (month && (month->removed & (uint32_t(1) << (day.epoch_days() - first.epoch_days())))) continue;
+                runtime.saved_days.push_back(day);
+                runtime.days.push_back(day);
+            }
+        }
+        for (size_t i = 0; scan && i < scan->size(); ++i) {
+            if (!scan->entry(i, entry)) continue;
 
             const char *day_text = nullptr;
             if (entry.root_index == SAVED_NIGHTS_ROOT && entry.directory) {
-                const size_t prefix = strlen(REPORT_SIGNAL_STORE_ROOT) + 1;
-                if (strlen(entry.path) != prefix + 10) continue;
-                const char *date = entry.path + prefix;
-                if (date[4] != '/' || date[7] != '/') continue;
-                char text[9] = {};
-                memcpy(text, date, 4);
-                memcpy(text + 4, date + 5, 2);
-                memcpy(text + 6, date + 8, 2);
-                SleepDayId day;
-                if (SleepDayId::from_yyyymmdd(text, day) && !runtime.known_day(day) &&
-                    !runtime.archived_day(day)) {
+                const auto day = saved_directory_day(entry);
+                if (!day.valid()) continue;
+                if (!runtime.known_day(day) && !runtime.archived_day(day)) {
                     runtime.saved_days.push_back(day);
                     runtime.days.push_back(day);
                 }
@@ -1281,13 +1606,19 @@ bool discover_days(NightCatalogRefreshRuntime &runtime,
                 char text[9] = {};
                 memcpy(text, day_text, 8);
                 SleepDayId day;
-                if (SleepDayId::from_yyyymmdd(text, day)) runtime.days.push_back(day);
+                if (SleepDayId::from_yyyymmdd(text, day)) {
+                    runtime.days.push_back(day);
+                }
             }
         }
 
         std::sort(runtime.saved_days.begin(), runtime.saved_days.end());
         if (runtime.summary) runtime.summary->visit([&](const auto &row) {
             runtime.days.push_back(row.sleep_day);
+            if (runtime.inputs)
+                runtime.inputs->add(row.sleep_day, 6, MonthInputListing::mix(row.identity,
+                    (uint64_t(uint32_t(row.timezone_offset_minutes)) << 3) |
+                    (row.timezone_offset_valid << 2) | (row.time_conflict << 1) | row.expired));
         });
         for (const auto &record : runtime.archived_days) runtime.days.push_back(record.day);
 
@@ -1559,6 +1890,7 @@ bool submit_next_edf(NightCatalogRefreshRuntime &runtime,
 }
 
 void set_warning(NightCatalogRefreshStatus &status, const char *warning) {
+    ++status.warnings;
     if (!status.warning[0]) {
         copy_cstr(status.warning, sizeof(status.warning), warning);
     }
@@ -2604,25 +2936,47 @@ bool NightCatalogRefreshService::poll() {
 
         case NightCatalogRefreshRuntime::Phase::WaitDiscovery: {
             StorageScanCompletion completion;
-            if (!scan_port_->take_completion(runtime_->scan_ticket, completion)) return false;
+            if (runtime_->scan_ticket.valid()) {
+                if (!scan_port_->take_completion(runtime_->scan_ticket, completion)) return false;
 
-            runtime_->scan_ticket = {};
-            if (completion.outcome.disposition != OperationDisposition::Succeeded ||
-                !completion.snapshot ||
-                completion.snapshot->generation() != status_.generation) {
-                fail(completion.error[0] ? completion.error : "night_catalog_scan_failed", true);
+                runtime_->scan_ticket = {};
+                if (completion.outcome.disposition != OperationDisposition::Succeeded ||
+                    !completion.snapshot || completion.snapshot->generation() != status_.generation) {
+                    fail(completion.error[0] ? completion.error : "night_catalog_scan_failed", true);
+                    return true;
+                }
+            } else if (!runtime_->replay_listing || !runtime_->disk_listing) {
+                fail("night_catalog_listing_invalidated", true);
                 return true;
             }
 
-            if (!discover_days(*runtime_, *completion.snapshot)) {
+            if ((runtime_->inputs && !runtime_->inputs->complete) || !discover_days(*runtime_, completion.snapshot.get())) {
                 fail("night_catalog_discovery_alloc_failed", true);
                 return true;
+            }
+            runtime_->replay_listing = false;
+            if (completion.snapshot && runtime_->cacheable_listing && runtime_->inputs && runtime_->inputs->complete) {
+                runtime_->inputs->str_size = runtime_->history_str_size;
+                runtime_->inputs->str_modified = runtime_->history_str_modified;
+                runtime_->disk_listing = runtime_->inputs;
             }
 
             std::sort(runtime_->days.begin(), runtime_->days.end(),
                       [](SleepDayId a, SleepDayId b) { return b < a; });
             runtime_->days.erase(std::unique(runtime_->days.begin(), runtime_->days.end()),
                                  runtime_->days.end());
+
+            try {
+                runtime_->history.groups.listing_unchanged = runtime_->capture_listing();
+            } catch (const std::bad_alloc &) {
+                fail("night_catalog_month_inputs_alloc_failed", true);
+                return true;
+            }
+            if (runtime_->history.groups.listing_unchanged) {
+                runtime_->days.clear();
+                runtime_->phase = NightCatalogRefreshRuntime::Phase::NextNight;
+                return true;
+            }
 
             EdfStrFileLayout layout;
             if (runtime_->history_str_size != 0 &&
@@ -2716,6 +3070,12 @@ bool NightCatalogRefreshService::poll() {
                             std::binary_search(runtime_->days.begin(), runtime_->days.end(), day,
                                                [](SleepDayId a, SleepDayId b) { return b < a; })) {
                             runtime_->str_directory.push_back({day, runtime_->history_str_cursor + i});
+                            if (runtime_->inputs) {
+                                const auto identity = night_str_record_identity(
+                                    runtime_->read_buffer + i * edf_str_record_size(),
+                                    edf_str_record_size(), runtime_->history_str_model);
+                                runtime_->inputs->add(day, 7, identity);
+                            }
                         }
                     }
                 } catch (const std::bad_alloc &) {
@@ -2737,6 +3097,17 @@ bool NightCatalogRefreshService::poll() {
                         return a.day != b.day ? b.day < a.day : a.record < b.record;
                     })) {
                 runtime_->sort.reset();
+                if (runtime_->inputs) {
+                    if (status_.warning[0]) runtime_->inputs->complete = false;
+                    try {
+                        if (runtime_->layout_issues) {
+                            for (auto day : runtime_->layout_issues->days)
+                                runtime_->inputs->months[MonthInputListing::first(day)].resolved = false;
+                        }
+                        runtime_->prepare_review();
+                    }
+                    catch (const std::bad_alloc &) { fail("night_catalog_month_inputs_alloc_failed", true); return true; }
+                }
                 runtime_->phase = NightCatalogRefreshRuntime::Phase::NextNight;
             }
             return true;
@@ -2744,6 +3115,22 @@ bool NightCatalogRefreshService::poll() {
         case NightCatalogRefreshRuntime::Phase::NextNight:
             if (runtime_->day_cursor == runtime_->days.size()) {
                 runtime_->clear_sources();
+                // A corrected EDF may now name a month that looked clean
+                // during listing. Resolve it before the Summary-only pass.
+                if (!runtime_->summary_pass && runtime_->skipped_dates.size()) {
+                    auto &skipped = runtime_->skipped_dates;
+                    try {
+                        runtime_->days.clear();
+                        for (auto day = skipped.nearest(INT32_MAX, false); day.valid();
+                             day = skipped.nearest(day.epoch_days() - 1, false)) {
+                            if (runtime_->verified(day)) continue;
+                            runtime_->days.push_back(day);
+                            skipped.set(day, false);
+                        }
+                    } catch (const std::bad_alloc &) { fail("night_catalog_month_inputs_alloc_failed", true); return true; }
+                    runtime_->day_cursor = 0;
+                    if (!runtime_->days.empty()) return true;
+                }
                 if (!runtime_->summary_pass && !runtime_->deferred_summary_days.empty()) {
                     runtime_->days = std::move(runtime_->deferred_summary_days);
                     runtime_->day_cursor = 0;
@@ -2752,6 +3139,41 @@ bool NightCatalogRefreshService::poll() {
                 }
 
                 if (runtime_->indexed_days) {
+                    auto &reviews = runtime_->history.groups.reviewed;
+                    auto &unresolved = runtime_->history.groups.unresolved_groups;
+                    reviews.clear();
+                    unresolved.clear();
+                    runtime_->history.groups.listing_witness = 0;
+                    if (runtime_->inputs && !runtime_->history.groups.listing_unchanged) {
+                        try {
+                            for (const auto &[day, month] : runtime_->inputs->months) {
+                                if (!month.resolved || !runtime_->inputs->complete)
+                                    unresolved.push_back(runtime_->history.groups.group(day));
+                            }
+                            std::sort(unresolved.begin(), unresolved.end());
+                            unresolved.erase(std::unique(unresolved.begin(), unresolved.end()), unresolved.end());
+
+                            for (const auto &[day, month] : runtime_->inputs->months) {
+                                if (!runtime_->cacheable_listing || !month.signature) continue;
+                                const auto *old = runtime_->committed->committed_month(day);
+                                if (!month.dirty && old && (!old->present || (old->remote_end_ms != INT64_MIN &&
+                                    old->metadata_listing == month.metadata_listing))) continue;
+                                if (!std::binary_search(unresolved.begin(), unresolved.end(), runtime_->history.groups.group(day)))
+                                    reviews.push_back({day, month.signature, month.version,
+                                                       month.metadata_days, month.metadata_listing});
+                            }
+                            if (unresolved.empty() && runtime_->cacheable_listing && runtime_->inputs->complete &&
+                                runtime_->history_str_size && runtime_->history_str_modified && !runtime_->inputs->months.empty()) {
+                                runtime_->history.groups.listing_witness = runtime_->listing_witness(false);
+                                // A new FAT stamp with identical STR records only needs a new witness.
+                                if (reviews.empty()) {
+                                    const auto &[day, month] = *runtime_->inputs->months.begin();
+                                    reviews.push_back({day, month.signature, month.version,
+                                                       month.metadata_days, month.metadata_listing});
+                                }
+                            }
+                        } catch (const std::bad_alloc &) { fail("night_catalog_month_inputs_alloc_failed", true); return true; }
+                    }
                     // The store owns every staged upsert. End of discovery
                     // carries no rows and grants no authority to remove any.
                     // The historical writer may still yield during installation.
@@ -2773,6 +3195,12 @@ bool NightCatalogRefreshService::poll() {
                 return true;
             }
 
+            if (runtime_->verified(runtime_->days[runtime_->day_cursor])) {
+                try { runtime_->skipped_dates.set(runtime_->days[runtime_->day_cursor++], true); }
+                catch (const std::bad_alloc &) { fail("night_catalog_month_inputs_alloc_failed", true); }
+                return true;
+            }
+            runtime_->skipped_dates.set(runtime_->days[runtime_->day_cursor], false);
             if (runtime_->skip_history_scan(runtime_->days[runtime_->day_cursor])) {
                 const auto day = runtime_->days[runtime_->day_cursor++];
                 if (!runtime_->history.done.contains(day)) {
@@ -2804,6 +3232,8 @@ bool NightCatalogRefreshService::poll() {
             }
 
             if (requested_scope_day().valid()) return false;
+            runtime_->day_skips = status_.files_skipped;
+            runtime_->day_warnings = status_.warnings;
             if (!request_night_scan(*runtime_, *scan_port_, status_.generation, error)) return false;
             if (error) fail(error, true);
             else status_.state = NightCatalogRefreshState::Scanning;
@@ -2876,7 +3306,7 @@ bool NightCatalogRefreshService::poll() {
                 runtime_->edf_session_count == 0 && runtime_->defer_summary_day()) {
                 try {
                     runtime_->deferred_summary_days.push_back(runtime_->current_day);
-                    runtime_->finish_history_day(true);
+                    runtime_->finish_history_day(status_, true);
                 } catch (const std::bad_alloc &) {
                     fail("night_catalog_summary_days_alloc_failed", true);
                     return true;
@@ -2993,6 +3423,8 @@ bool NightCatalogRefreshService::poll() {
                             runtime_->history.groups.link(runtime_->current_day, session.sleep_day);
                             if (session.has_clock_provenance)
                                 runtime_->history.groups.link(session.raw_sleep_day, session.sleep_day);
+                            if (runtime_->inputs)
+                                runtime_->dirty_group(runtime_->history.groups.group(session.sleep_day));
                         } catch (const std::bad_alloc &) {
                             fail("night_catalog_month_links_alloc_failed", true);
                             return true;
@@ -3255,7 +3687,7 @@ bool NightCatalogRefreshService::poll() {
                 } else if (runtime_->indexed_days) {
                     // There is no replacement for this row. Its accepted
                     // month still owns it, even if its description is unreadable.
-                    runtime_->finish_history_day();
+                    runtime_->finish_history_day(status_);
                     runtime_->clear_sources();
                     runtime_->current_day = {};
                     runtime_->phase = NightCatalogRefreshRuntime::Phase::NextNight;
@@ -3393,7 +3825,7 @@ bool NightCatalogRefreshService::poll() {
                 runtime_->clear_sources();
                 runtime_->current_day = {};
                 if (runtime_->pending_night->size() == 0) {
-                    runtime_->finish_history_day();
+                    runtime_->finish_history_day(status_);
                     runtime_->pending_night.reset();
                     runtime_->phase = NightCatalogRefreshRuntime::Phase::NextNight;
                 } else {

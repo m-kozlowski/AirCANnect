@@ -280,7 +280,7 @@ public:
                StorageStatusPort &status_port,
                StorageDeletePort *delete_port = nullptr,
                StoragePathPort *path_port = nullptr);
-    void set_storage_suspended(bool suspended);
+    void set_storage_suspended(bool suspended, bool returned_unchanged = false);
     bool storage_quiesced() const;
     bool storage_available() const;
     void notify_storage_completion();

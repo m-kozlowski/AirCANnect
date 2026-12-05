@@ -426,8 +426,9 @@ void StorageConsoleCommands::execute_storage(
                        StorageUsb::request(first == "on") ? "queued" : "rejected");
         }
         const auto usb = StorageUsb::status();
-        out.printf("[STORAGE][USB] supported=%s state=%s error=%s\n",
+        out.printf("[STORAGE][USB] supported=%s state=%s writes=%llu error=%s\n",
                    usb.supported ? "yes" : "no", StorageUsb::state_name(usb.state),
+                   static_cast<unsigned long long>(usb.write_transfers),
                    usb.error[0] ? usb.error : "--");
         return;
     }

@@ -231,13 +231,6 @@ void advance_retry(uint8_t &attempt) {
     if (attempt < 5) ++attempt;
 }
 
-bool local_source_available(const NightCatalogRecord &night) {
-    return (night.source_flags &
-            (NIGHT_CATALOG_SOURCE_EDF |
-             NIGHT_CATALOG_SOURCE_SPOOL_FALLBACK |
-             NIGHT_CATALOG_SOURCE_LOCAL_HISTORY)) != 0;
-}
-
 NightCatalogRefreshTarget source_change_target(
     const NightCatalog *catalog,
     SleepDayId day) {
@@ -1270,6 +1263,10 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
                 reading_month = {};
                 return true;
             }
+            // A listing-only commit can select a new year without changing any night.
+            if (!legacy && month_reader.head().bytes() != catalog_pages.head().bytes())
+                month_reader.read_committed(*catalog_reads, catalog_pages.head(), CATALOG_STORE_GENERATION);
+
             if (legacy ? catalog_migration.request_month(legacy_view, reading_month) == OperationAdmission::Accepted
                        : month_reader.load(reading_month)) return true;
         } else if (legacy && legacy_view.active()) {
@@ -1941,6 +1938,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
     }
 
     void history_source_changed(SleepDayId first, SleepDayId last, uint32_t now_ms) {
+        catalog_refresh.resume_media(false);
         const bool parked = catalog_store.staging_parked() || resuming_history;
         if (!parked && (!historical_discovery() || !refresh_generation ||
                         catalog_store.installing() || refresh_install_complete)) return;
@@ -2535,7 +2533,32 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
     SleepDayId next_idle_day() const {
         if (changed_idle_days.size()) return changed_idle_days.nearest(INT32_MAX, false);
         const auto days = catalog_pages.present_days();
-        if (days) return days->nearest(idle_bound, false);
+        if (days) {
+            for (auto day = days->nearest(idle_bound, false); day.valid();) {
+                const auto *ref = catalog_pages.committed_month(day);
+                int year;
+                unsigned month, dom;
+                calendar_civil_from_days(day.epoch_days(), year, month, dom);
+                const int32_t first = day.epoch_days() + 1 - int(dom);
+                if (!ref || ref->remote_end_ms == INT64_MIN) {
+                    if (mount_work_reviewed) return day;
+                    day = days->nearest(first - 1, false);
+                    continue;
+                }
+                const bool remote = activity.as11_rpc_available && activity.supports_as11_spools &&
+                    ref->remote_end_ms && (spool_availability_needed ||
+                    !spool_availability_probe.availability().excludes_all(ref->remote_end_ms));
+                const auto candidates = (remote ? ref->present : ref->local_days) &
+                    ~ref->ready_days & (UINT32_MAX >> (32 - dom));
+                if (candidates) {
+                    SleepDayId::from_epoch_days(first + 31 - __builtin_clz(candidates), day);
+                    return day;
+                }
+
+                day = days->nearest(first - 1, false);
+            }
+            return {};
+        }
         const auto *row = catalog ? catalog->record(idle_cursor) : nullptr;
         return row ? row->sleep_day : SleepDayId{};
     }
@@ -2559,6 +2582,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
 
         const auto day = next_idle_day();
         if (!day.valid()) {
+            if (catalog_pages.present_days()) idle_bound = INT32_MIN;
             if (!idle_pass_failed ||
                 !deadline_due(now_ms, idle_retry_at_ms)) {
                 return false;
@@ -2575,6 +2599,15 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         if (indexed && !indexed->contains(day)) {
             advance_idle(day);
             return true;
+        }
+        if (indexed && !changed_idle_days.contains(day) && spool_availability_needed &&
+            activity.supports_as11_spools && activity.as11_rpc_available) {
+            const auto *ref = catalog_pages.committed_month(day);
+            int year;
+            unsigned month, dom;
+            if (ref && ref->remote_end_ms != INT64_MIN &&
+                calendar_civil_from_days(day.epoch_days(), year, month, dom) &&
+                !(ref->local_days & (uint32_t(1) << (dom - 1)))) return false;
         }
         if (indexed && (changed_idle_days.contains(day) || !catalog->find(day))) {
             // A reindexed night can still be present in the old work scope.
@@ -2612,12 +2645,12 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
             return true;
         }
         if (activity.supports_as11_spools && spool_availability_needed &&
-            !local_source_available(*night)) {
+            !night->local_source_available()) {
             return false;
         }
         if ((!activity.as11_rpc_available || !activity.supports_as11_spools ||
              spool_availability_probe.availability().excludes_all(night->day_end_ms)) &&
-            !local_source_available(*night)) {
+            !night->local_source_available()) {
             advance_idle(day);
             return true;
         }
@@ -3462,6 +3495,10 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         if (!storage_pause_started) {
             if (!lock(0)) return true;
 
+            if (source_change_count || pending_source_change_count || pending_removals.owners ||
+                capture_pending || pending_session_ended.pending)
+                catalog_refresh.resume_media(false);
+
             command_count = 0;
             requested_month = {};
             requested_month_signal.reset();
@@ -3513,6 +3550,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
             month_retry_at = 0;
             catalog_pages.forget_media();
             saved_summary_checked = false;
+            mount_work_reviewed = false;
             capture_sources.forget_media();
             summary_acquisition.cancel();
             if (summary_archive.status().active) ++summary_archive_drops;
@@ -3599,6 +3637,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
 
     ReportTask &task_owner;
     std::atomic<bool> storage_suspend_requested{false};
+    std::atomic<bool> returned_unchanged{false};
     std::atomic<bool> storage_paused{false};
     bool storage_pause_started = false;
 
@@ -3772,6 +3811,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
     std::atomic<uint32_t> summary_archive_drops{0};
     bool summary_media_available = false;
     bool saved_summary_checked = false;
+    bool mount_work_reviewed = false;
 
     bool store_catalog_load_pending = false;
     uint32_t store_catalog_load_generation = 0;
@@ -3949,8 +3989,9 @@ bool ReportTask::begin(StorageReadPort &read_port,
     return runtime_->initialized;
 }
 
-void ReportTask::set_storage_suspended(bool suspended) {
+void ReportTask::set_storage_suspended(bool suspended, bool returned_unchanged) {
     if (!runtime_) return;
+    if (!suspended) runtime_->returned_unchanged.store(returned_unchanged);
     if (runtime_->storage_suspend_requested.exchange(suspended) != suspended) {
         runtime_->wake(Runtime::Media);
     }
@@ -4446,11 +4487,14 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
         // Drop notifications captured before the host's edits. Discovery and
         // loading now establish the new card contents, not saved RAM cursors.
         if (!runtime.lock(0)) return false;
+        const bool clean_listing = runtime.returned_unchanged.load() && !runtime.pending_source_change_count &&
+            !runtime.pending_removals.owners && !runtime.capture_pending && !runtime.pending_session_ended.pending;
         runtime.pending_capture = {};
         runtime.capture_pending = false;
         runtime.pending_session_ended = {};
         runtime.pending_source_change_count = 0;
         runtime.unlock();
+        runtime.catalog_refresh.resume_media(clean_listing);
         runtime.storage_pause_started = false;
         runtime.storage_paused.store(false);
         runtime.catalog_load_pending = true;
@@ -5123,7 +5167,11 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                 }
                 if (runtime.refresh_install_complete && !runtime.refresh_source_change)
                     runtime.saved_summary_checked = true;
-                if (monthly_install && !target_day.valid() && fallback_cleanup_) fallback_cleanup_(*this);
+                if (monthly_install && !target_day.valid()) {
+                    runtime.mount_work_reviewed = true;
+                    runtime.idle_bound = INT32_MAX;
+                    if (fallback_cleanup_) fallback_cleanup_(*this);
+                }
                 if (!runtime.refresh_install_complete) {
                     runtime.pending_catalog_save = refreshed_catalog;
                     runtime.pending_catalog_save_generation = monthly_target
@@ -5137,7 +5185,7 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                     const auto *night = !scope ? nullptr : post_therapy_day.valid()
                         ? scope->find(post_therapy_day) : scope->record(0);
                     runtime.post_therapy_build =
-                        night && (local_source_available(*night) || (post_therapy_day.valid() && night->session_count))
+                        night && (night->local_source_available() || (post_therapy_day.valid() && night->session_count))
                         ? ReportArtifactKey::result(
                               night->sleep_day, night->source_revision)
                         : ReportArtifactKey{};
@@ -5369,7 +5417,7 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                 !target_day.valid() || runtime.pending_refresh.post_therapy ? &runtime.summary_archive : nullptr,
                 !runtime.saved_summary_checked && !runtime.pending_refresh.source_change,
                 target_day.valid() ? nullptr : indexed, fresh_summary, runtime.resuming_history,
-                std::move(queued_session_summary));
+                std::move(queued_session_summary), runtime.index_mounted ? &runtime.catalog_pages : nullptr);
         if (admitted == OperationAdmission::Accepted) {
             runtime.resuming_history = false;
             runtime.refresh_base_generation = runtime.catalog_generation;

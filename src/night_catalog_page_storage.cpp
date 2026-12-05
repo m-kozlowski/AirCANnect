@@ -91,7 +91,7 @@ NightCatalogPageStorage::~NightCatalogPageStorage() {
 void NightCatalogPageStorage::forget_media() {
     directory_.reset();
     calendar_metadata_.reset();
-    unchecked_visibility_ = 0;
+    unchecked_visibility_ = unchecked_metadata_ = 0;
     leaf_.forget_media();
     pin_.cancel();
     pinned_date_.reset();
@@ -182,13 +182,18 @@ void NightCatalogPageStorage::accept_availability() {
 }
 
 uint64_t NightCatalogPageStorage::month_version(SleepDayId day) const {
+    const auto *ref = committed_month(day);
+    return ref ? ref->version : 0;
+}
+
+const NightCatalogMonthRef *NightCatalogPageStorage::committed_month(SleepDayId day) const {
     int year;
     unsigned month, dom;
-    if (!calendar_civil_from_days(day.epoch_days(), year, month, dom)) return 0;
+    if (!day.valid() || !calendar_civil_from_days(day.epoch_days(), year, month, dom)) return nullptr;
     for (const auto &directory : available_years_) {
-        if (directory.year == year) return directory.months[month - 1].version;
+        if (directory.year == year) return &directory.months[month - 1];
     }
-    return 0;
+    return nullptr;
 }
 
 bool NightCatalogPageStorage::diagnostic_counts(uint32_t &conflicts, uint32_t &unresolved) const {
@@ -280,7 +285,7 @@ bool NightCatalogPageStorage::select(unsigned year, unsigned month) {
 
     page_ = {};
     month_ = month;
-    unchecked_visibility_ = 0;
+    unchecked_visibility_ = unchecked_metadata_ = 0;
     if (year_.year == year) return start_page();
     year_ = {};
     year_.year = year;
@@ -472,11 +477,26 @@ bool NightCatalogPageStorage::poll_staged_date() {
     return true;
 }
 
-bool NightCatalogPageStorage::stage() {
+bool NightCatalogPageStorage::stage(uint64_t verified_inputs, uint32_t group, uint64_t listing_witness,
+                                    uint32_t metadata_days, uint64_t metadata_listing) {
     if (!writes_ || state_ != State::Loaded) return false;
-    const auto &ref = page_.ref();
+    auto &ref = page_.ref_;
     const auto &old = year_.months[month_ - 1];
     const bool page_changed = ref.slot != old.slot;
+    if ((verified_inputs == 0) != (group == 0)) return false;
+    ref.ready_days &= ref.present & ~page_.written_days();
+    if (verified_inputs) {
+        ref.ready_days = 0;
+        ref.metadata_listing = metadata_listing;
+        unchecked_metadata_ = metadata_days & ref.present;
+    }
+    if (verified_inputs || page_changed || ref.removed != old.removed || ref.visible != old.visible) {
+        ref.input_signature = verified_inputs;
+        // A foreground edit invalidates the proof, not the dependency. If
+        // the old clock link went away its other end still has to be checked.
+        ref.input_group = verified_inputs ? group : old.input_group;
+        ref.listing_witness = listing_witness;
+    }
     if (!page_changed && ref.removed == old.removed && ref.visible == old.visible) return stage_year();
 
     // Layout can create the first head before legacy migration on this mount.
@@ -502,31 +522,36 @@ bool NightCatalogPageStorage::calendar_visible(const NightCatalogRecord &row, co
 }
 
 bool NightCatalogPageStorage::poll_visibility() {
-    const unsigned offset = __builtin_ctz(unchecked_visibility_);
+    const unsigned offset = __builtin_ctz(unchecked_visibility_ | unchecked_metadata_);
+    const uint32_t bit = uint32_t(1) << offset;
     SleepDayId day;
     SleepDayId::from_epoch_days(page_.first_.epoch_days() + offset, day);
     const auto *row = page_.records() ? page_.records()->find(day) : nullptr;
     if (!row) { fail(); return true; }
 
     ReportCalendarLookup result;
+    bool ready = false;
     const bool worked = poll_report_calendar_lookup(calendar_metadata_, day, row->source_revision,
-        generation_, StorageReadLane::Maintenance, result);
+        generation_, StorageReadLane::Maintenance, result, &ready);
 
     if (result == ReportCalendarLookup::Pending) return worked;
-    if (result == ReportCalendarLookup::Failed || !page_.set_visible(day, result == ReportCalendarLookup::Visible)) {
+    if (result == ReportCalendarLookup::Failed || ((unchecked_visibility_ & bit) &&
+        !page_.set_visible(day, result == ReportCalendarLookup::Visible))) {
         fail();
         return true;
     }
 
-    unchecked_visibility_ &= ~(uint32_t(1) << offset);
-    if (!unchecked_visibility_) stage_year();
+    if (ready) page_.ref_.ready_days |= bit;
+    unchecked_visibility_ &= ~bit;
+    unchecked_metadata_ &= ~bit;
+    if (!(unchecked_visibility_ | unchecked_metadata_)) stage_year();
     return true;
 }
 
 bool NightCatalogPageStorage::stage_year() {
     // First-adoption pinning can recover a different row. Publish the
     // visibility of the final page rather than the stale v9 index row.
-    if (unchecked_visibility_) {
+    if (unchecked_visibility_ | unchecked_metadata_) {
         state_ = State::CheckVisibility;
         return true;
     }
@@ -535,10 +560,22 @@ bool NightCatalogPageStorage::stage_year() {
     const auto &records = page_.records();
     ref.conflicts = records ? records->time_conflict_nights() : 0;
     ref.unresolved = records ? records->unresolved_history_nights() : 0;
+    ref.local_days = 0;
+    ref.remote_end_ms = ref.present ? 0 : INT64_MIN;
+    for (size_t i = 0; records && i < records->size(); ++i) {
+        const auto &row = *records->record(i);
+        const auto bit = uint32_t(1) << (row.sleep_day.epoch_days() - page_.first_.epoch_days());
+        if (row.local_source_available()) ref.local_days |= bit;
+        else if (!(bit & ref.ready_days)) ref.remote_end_ms = std::max(ref.remote_end_ms, row.day_end_ms);
+    }
 
     const auto &old = year_.months[month_ - 1];
     const auto visibility_changed = old.visible ^ ref.visible;
-    if (ref.slot == old.slot && ref.removed == old.removed && !visibility_changed) {
+    if (ref.slot == old.slot && ref.removed == old.removed && !visibility_changed &&
+        ref.input_signature == old.input_signature && ref.input_group == old.input_group &&
+        ref.listing_witness == old.listing_witness && ref.local_days == old.local_days &&
+        ref.ready_days == old.ready_days && ref.remote_end_ms == old.remote_end_ms &&
+        ref.metadata_listing == old.metadata_listing) {
         state_ = State::Staged;
         return true;
     }
@@ -562,7 +599,7 @@ bool NightCatalogPageStorage::stage_year() {
             staged_changes_.push_back({year_.year, uint8_t(month_), written & ~old.present,
                                        (written | visibility_changed) & old.present & ref.present,
                                        ref.removed & ~old.removed, ref.visible & (written | visibility_changed),
-                                       ref.version});
+                                       ref});
             if (const auto changed = old.present ^ ref.present) {
                 if (!draft_present_) draft_present_ = std::allocate_shared<ReportCalendarDays>(
                     LargeAllocator<ReportCalendarDays>(), *present_);
@@ -692,7 +729,7 @@ bool NightCatalogPageStorage::complete_write() {
             for (const auto &change : staged_changes_) {
                 for (auto &directory : available_years_) {
                     if (directory.year == change.year) {
-                        directory.months[change.month - 1].version = change.version;
+                        directory.months[change.month - 1] = change.installed;
                         break;
                     }
                 }
@@ -703,7 +740,8 @@ bool NightCatalogPageStorage::complete_write() {
                 staged_changes_.end());
             if (draft_visible_) visible_ = std::move(draft_visible_);
             if (draft_present_) present_ = std::move(draft_present_);
-            observer_->dates_committed(head_, std::move(staged_changes_));
+            if (!staged_changes_.empty())
+                observer_->dates_committed(head_, std::move(staged_changes_));
         }
         NightCatalogChangedDates().swap(staged_changes_);
     }
@@ -741,7 +779,8 @@ bool NightCatalogPublication::start(NightCatalogPageStorage &target,
 }
 
 bool NightCatalogPublication::start_staged(NightCatalogPageStorage &target, NightCatalogStagedDates dates,
-                                           std::shared_ptr<const ReportSignalStoreCatalog> store) {
+                                           std::shared_ptr<const ReportSignalStoreCatalog> store,
+                                           uint64_t listing_witness) {
     if (target_) return false;
     if (dates.empty()) {
         finish(State::Done);
@@ -752,13 +791,15 @@ bool NightCatalogPublication::start_staged(NightCatalogPageStorage &target, Nigh
     // need sorting; the private transaction visits each month exactly once.
     std::sort(dates.begin(), dates.end(), [](const auto &a, const auto &b) {
         if (a.publication_group != b.publication_group) return a.publication_group > b.publication_group;
-        return b.sleep_day < a.sleep_day;
+        if (a.sleep_day != b.sleep_day) return b.sleep_day < a.sleep_day;
+        return !a.verified_inputs && b.verified_inputs;
     });
     if (std::adjacent_find(dates.begin(), dates.end(), [](const auto &a, const auto &b) {
-            return a.sleep_day == b.sleep_day;
+            return a.sleep_day == b.sleep_day && bool(a.verified_inputs) == bool(b.verified_inputs);
         }) != dates.end() || !begin(target, std::move(store))) return false;
 
     staged_ = std::move(dates);
+    listing_witness_ = listing_witness;
     begin_group();
     return true;
 }
@@ -811,7 +852,7 @@ bool NightCatalogPublication::park(NightCatalogStagedDates &remaining) {
     pages.draft_ = pages.head_;
     pages.year_ = {};
     pages.page_ = {};
-    pages.last_staged_ = pages.unchecked_visibility_ = 0;
+    pages.last_staged_ = pages.unchecked_visibility_ = pages.unchecked_metadata_ = 0;
     pages.draft_visible_.reset();
     pages.draft_present_.reset();
     pages.draft_counts_ = pages.counts_;
@@ -819,6 +860,10 @@ bool NightCatalogPublication::park(NightCatalogStagedDates &remaining) {
     pages.state_ = Page::Ready;
 
     staged_.erase(staged_.begin(), staged_.begin() + group_start_);
+    // The resumed discovery verifies the inputs again. Only source rows
+    // can be resumed from scratch; a proof from the old scan cannot.
+    staged_.erase(std::remove_if(staged_.begin(), staged_.end(),
+        [](const auto &row) { return row.verified_inputs != 0; }), staged_.end());
     remaining = std::move(staged_);
     target_ = nullptr;
     finish(State::Idle);
@@ -868,6 +913,16 @@ bool NightCatalogPublication::poll() {
                     target_->loaded()->ref().version != staged_[row_].base_version) {
                     target_->fail("night_catalog_refresh_base_changed");
                     finish(State::Failed);
+                    return true;
+                }
+                if (staged_[row_].verified_inputs) {
+                    const auto &review = staged_[row_++];
+                    const auto witness = row_ == staged_.size() ? listing_witness_ : 0;
+                    if (review.sleep_day.epoch_days() != first ||
+                        !target_->stage(review.verified_inputs, review.publication_group, witness,
+                                        review.metadata_days, review.metadata_listing))
+                        finish(State::Failed);
+                    else state_ = State::Stage;
                     return true;
                 }
                 const auto admitted = target_->read_staged_date(staged_[row_], store_);

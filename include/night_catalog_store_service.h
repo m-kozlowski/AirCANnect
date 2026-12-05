@@ -58,6 +58,10 @@ struct NightCatalogStagedDate {
     bool historical_only = false;
     uint32_t publication_group = 0;
     uint64_t base_version = 0;
+    // A nonzero value ends this month's rows; no scratch file belongs to it.
+    uint64_t verified_inputs = 0;
+    uint32_t metadata_days = 0;
+    uint64_t metadata_listing = 0;
 
     static bool scratch_path(SleepDayId day, char *out, size_t size);
 };

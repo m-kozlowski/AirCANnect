@@ -729,7 +729,7 @@ void SummaryArchive::visit_committed_days(void *context, VisitRecord visit, Slee
     for (; it != impl_->known_days.end(); ++it) {
         const auto &entry = *it;
         const auto &blob = impl_->blobs.at(entry.second);
-        visit(context, path, entry.first, blob.offset, blob.size);
+        visit(context, path, entry.first, blob.offset, blob.size, entry.second);
         if (only.valid()) break;
     }
 }

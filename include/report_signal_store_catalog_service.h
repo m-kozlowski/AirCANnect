@@ -15,7 +15,7 @@ namespace aircannect {
 enum class ReportCalendarLookup { Pending, Visible, Hidden, Failed };
 bool poll_report_calendar_lookup(ReportSignalStoreMetadataLoader &loader, SleepDayId day,
                                  SourceRevision revision, uint32_t generation, StorageReadLane lane,
-                                 ReportCalendarLookup &result);
+                                 ReportCalendarLookup &result, bool *ready = nullptr);
 
 enum class ReportSignalStoreCatalogLoadState : uint8_t {
     Idle,

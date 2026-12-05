@@ -11,6 +11,16 @@ class NightCatalogMonthGroups {
 public:
     void link(SleepDayId a, SleepDayId b);
     uint32_t group(SleepDayId day) const;
+    struct Review {
+        SleepDayId first;
+        uint64_t signature, base_version;
+        uint32_t metadata_days = 0;
+        uint64_t metadata_listing = 0;
+    };
+    std::vector<Review, LargeAllocator<Review>> reviewed;
+    std::vector<uint32_t, LargeAllocator<uint32_t>> unresolved_groups;
+    uint64_t listing_witness = 0;
+    bool listing_unchanged = false;
     template <class Visit> void visit_group(uint32_t key, Visit visit) const {
         visit((key - 1) / 12, (key - 1) % 12 + 1);
         for (const auto &member : members_) {
@@ -32,10 +42,19 @@ struct NightCatalogMonthRef {
     uint8_t slot = 0;
     uint8_t conflicts = 0, unresolved = 0;
     uint64_t version = 0;
+    // Zero means no complete source verification for this version.
+    uint64_t input_signature = 0;
+    uint32_t input_group = 0;
+    uint64_t listing_witness = 0;
+    uint32_t local_days = 0, ready_days = 0;
+    // Unknown on older directories, not proof that there is no work.
+    int64_t remote_end_ms = INT64_MIN;
+    uint64_t metadata_listing = 0;
 };
 
 struct NightCatalogYear {
-    static constexpr size_t WireBytes = 8 + 12 * 23;
+    static constexpr size_t MonthBytes = 67;
+    static constexpr size_t WireBytes = 8 + 12 * MonthBytes;
 
     uint16_t year = 0;
     NightCatalogMonthRef months[12] = {};

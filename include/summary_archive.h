@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <memory>
 #include <string>
 
@@ -81,7 +82,7 @@ public:
     // Locations belong to the committed journal of the observed AS11.
     // The path is borrowed for the duration of the visit.
     using VisitRecord = void (*)(void *, const std::string &, int32_t,
-                                 uint64_t, uint32_t);
+                                 uint64_t, uint32_t, const std::array<uint8_t, 32> &);
     void visit_committed_days(void *context, VisitRecord visit,
                               SleepDayId only = {}) const;
     std::shared_ptr<const LargeByteBuffer> pending_session_payload() const;

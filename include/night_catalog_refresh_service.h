@@ -16,6 +16,7 @@ namespace aircannect {
 struct NightCatalogLayoutIssues;
 struct ReportCalendarDays;
 class NightCatalogStoreService;
+class NightCatalogPageStorage;
 class NightCatalogMonthGroups;
 class SummaryArchive;
 
@@ -45,6 +46,7 @@ struct NightCatalogRefreshStatus {
     uint32_t empty_numeric_files = 0;
     uint32_t recorded_numeric_files = 0;
     uint32_t preserved_nights = 0;
+    uint32_t warnings = 0;
     bool retryable = false;
     char current_path[AC_STORAGE_PATH_MAX] = {};
     char warning[AC_STORAGE_ERROR_MAX] = {};
@@ -89,13 +91,16 @@ public:
         bool discover_saved_summary = false,
         std::shared_ptr<const ReportCalendarDays> indexed_days = {},
         bool fresh_summary = false, bool resume_history = false,
-        std::shared_ptr<const LargeByteBuffer> queued_session_summary = {});
+        std::shared_ptr<const LargeByteBuffer> queued_session_summary = {},
+        const NightCatalogPageStorage *committed = nullptr);
     bool poll();
     // Collect only I/O already submitted; keep the private discovery cursor.
     bool drain_io();
     bool park_history();
     const NightCatalogMonthGroups *completed_month_groups() const;
     void release_discovery();
+    // Reuse only the compact FAT listing, never the old Summary or month rows.
+    void resume_media(bool unchanged);
     void forget_history();
     void revisit_parked_month(SleepDayId day, NightCatalogStoreService &store);
     bool history_touches(SleepDayId first, SleepDayId last, bool parked) const;

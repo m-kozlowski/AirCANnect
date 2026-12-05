@@ -41,6 +41,8 @@ public:
     // Called on the Storage worker. The path is borrowed for this call only.
     // Return true to retain this entry in the scan snapshot.
     virtual bool collect(const StorageScanEntryView &entry) noexcept = 0;
+    // Called only for a directory the name filter would descend into.
+    virtual bool descend(const StorageScanEntryView &) const noexcept { return true; }
 };
 
 struct StorageScanCommand {
@@ -51,7 +53,7 @@ struct StorageScanCommand {
     uint32_t generation = 0;
 
     // Optional pruning for recursive scans. Depth 1 is a child of the root.
-    enum class Visit { Skip, Descend, Collect };
+    enum class Visit { Skip, Descend, Collect, CollectAndDescend };
     using Filter = Visit (*)(size_t depth, const char *name, bool directory);
     Filter filter = nullptr;
     // An optional bounded result in place of collecting every path.

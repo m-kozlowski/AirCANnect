@@ -8,12 +8,9 @@
 #include <string.h>
 
 namespace aircannect {
-namespace {
-
-constexpr uint64_t FNV_OFFSET = UINT64_C(14695981039346656037);
-constexpr uint64_t FNV_PRIME = UINT64_C(1099511628211);
-
-uint64_t record_identity(const uint8_t *record, size_t len, ResmedDeviceModel model) {
+uint64_t night_str_record_identity(const uint8_t *record, size_t len, ResmedDeviceModel model) {
+    constexpr uint64_t FNV_OFFSET = UINT64_C(14695981039346656037);
+    constexpr uint64_t FNV_PRIME = UINT64_C(1099511628211);
     // Include the interpretation: the old reader treated STR codes as indices.
     uint64_t hash = (FNV_OFFSET ^ static_cast<uint8_t>(model)) * FNV_PRIME;
     for (size_t i = 0; i < len; ++i) {
@@ -22,6 +19,8 @@ uint64_t record_identity(const uint8_t *record, size_t len, ResmedDeviceModel mo
     }
     return hash == 0 ? 1 : hash;
 }
+
+namespace {
 
 bool read_minute(const uint8_t *record,
                  size_t len,
@@ -147,7 +146,7 @@ bool night_str_record_parse(const uint8_t *record,
 
     (void)report_daily_metrics_from_str_record(record, len, out.metrics, out.statistics);
     read_settings(record, len, model, out.settings);
-    out.source_identity = record_identity(record, len, model);
+    out.source_identity = night_str_record_identity(record, len, model);
     return true;
 }
 

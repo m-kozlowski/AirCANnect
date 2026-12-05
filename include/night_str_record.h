@@ -28,6 +28,8 @@ struct NightStrRecord {
     NightStrMaskWindow mask_windows[AC_NIGHT_STR_MASK_WINDOW_MAX] = {};
 };
 
+uint64_t night_str_record_identity(const uint8_t *record, size_t len, ResmedDeviceModel model);
+
 bool night_str_record_parse(const uint8_t *record,
                             size_t len,
                             NightStrRecord &out,

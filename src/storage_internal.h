@@ -24,6 +24,8 @@ bool ensure_dir(const char *path);
 bool exists(const char *path);
 bool file_stat(const char *path, struct stat &info);
 int mounted_fat_drive();
+// SDMMC manufacturer, OEM and serial from the local mount, or zero if unknown.
+uint64_t mounted_sd_identity();
 bool remove(const char *path, StoragePathChange change = StoragePathChange::Removal);
 bool rmdir(const char *path, StoragePathChange change = StoragePathChange::Removal);
 bool rename(const char *from, const char *to, StoragePathChange change = StoragePathChange::InternalMove);

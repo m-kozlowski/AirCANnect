@@ -429,7 +429,7 @@ bool StorageScanService::scan_next_entry_locked(const char *&error) {
         ? static_cast<uint64_t>(child.last_write)
         : 0;
     if (child.is_dir) {
-        if (visit == Visit::Collect && job_->include_directories &&
+        if ((visit == Visit::Collect || visit == Visit::CollectAndDescend) && job_->include_directories &&
             !append_entry_locked(child_path,
                                  true,
                                  frame.root_index,
@@ -438,7 +438,9 @@ bool StorageScanService::scan_next_entry_locked(const char *&error) {
             error = "scan_snapshot_alloc_failed";
             return false;
         }
-        if (frame.recursive && (!job_->filter || visit == Visit::Descend)) {
+        if (frame.recursive && (!job_->filter || visit == Visit::Descend || visit == Visit::CollectAndDescend)) {
+            if (job_->visitor && !job_->visitor->descend({child_path, true, frame.root_index, 0, modified}))
+                return true;
             return push_directory_locked(child_path,
                                          true,
                                          frame.root_index,

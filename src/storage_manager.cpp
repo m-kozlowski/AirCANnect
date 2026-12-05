@@ -476,7 +476,20 @@ bool exists(const char *path) {
 // Arduino keeps the disk number assigned by FatFs on each mounted SD object.
 template <class Card> struct FatDriveAccess : Card {
     static int drive(const Card &card) { return card.*(&FatDriveAccess::_pdrv); }
+    static const auto *descriptor(const Card &card) { return card.*(&FatDriveAccess::_card); }
 };
+
+uint64_t mounted_sd_identity() {
+#if AC_STORAGE_SDMMC_ENABLED && SOC_SDMMC_HOST_SUPPORTED
+    if (owner_status.mounted && owner_status.type == StorageType::SdMmc) {
+        const auto *card = FatDriveAccess<fs::SDMMCFS>::descriptor(SD_MMC);
+        if (card && card->cid.serial)
+            return (uint64_t(uint8_t(card->cid.mfg_id)) << 48) |
+                   (uint64_t(uint16_t(card->cid.oem_id)) << 32) | uint32_t(card->cid.serial);
+    }
+#endif
+    return 0;
+}
 
 int mounted_fat_drive() {
     if (!owner_status.mounted) return -1;

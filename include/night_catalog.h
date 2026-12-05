@@ -187,6 +187,10 @@ struct NightCatalogRecord {
     uint16_t fallback_file_count = 0;
 
     uint8_t source_flags = 0;
+    bool local_source_available() const {
+        return source_flags & (NIGHT_CATALOG_SOURCE_EDF | NIGHT_CATALOG_SOURCE_SPOOL_FALLBACK |
+                               NIGHT_CATALOG_SOURCE_LOCAL_HISTORY);
+    }
     // Source tables are unloaded, not known to be absent.
     bool sources_external = false;
     // Set by the monthly index reader, never taken from the v9 wire flags.

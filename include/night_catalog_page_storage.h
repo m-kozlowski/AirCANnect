@@ -13,7 +13,7 @@ struct NightCatalogChangedMonth {
     uint16_t year;
     uint8_t month;
     uint32_t added, changed, removed, visible;
-    uint64_t version;
+    NightCatalogMonthRef installed;
 };
 
 using NightCatalogChangedDates = std::vector<NightCatalogChangedMonth, LargeAllocator<NightCatalogChangedMonth>>;
@@ -54,7 +54,8 @@ public:
 
     // Stage changed months in descending date order. Writes remain private
     // until commit(), including updates that span two different years.
-    bool stage();
+    bool stage(uint64_t verified_inputs = 0, uint32_t group = 0, uint64_t listing_witness = 0,
+               uint32_t metadata_days = 0, uint64_t metadata_listing = 0);
     bool commit();
     // Date repair stores this final write in its existing redo journal.
     // The prepared year/month files are still private at this point.
@@ -68,6 +69,8 @@ public:
     std::shared_ptr<const ReportCalendarDays> present_days() const { return present_; }
     bool diagnostic_counts(uint32_t &conflicts, uint32_t &unresolved) const;
     uint64_t month_version(SleepDayId day) const;
+    const NightCatalogMonthRef *committed_month(SleepDayId day) const;
+    const NightCatalogAvailableYears &available_years() const { return available_years_; }
     size_t unavailable_sources() const { return unavailable_; }
     NightCatalogMonth *loaded() { return state_ == State::Loaded ? &page_ : nullptr; }
 
@@ -135,6 +138,7 @@ private:
     unsigned month_ = 0, last_staged_ = 0;
     NightCatalogMonth page_;
     uint32_t unchecked_visibility_ = 0;
+    uint32_t unchecked_metadata_ = 0;
     ReportSignalStoreMetadataLoader calendar_metadata_;
     struct CachedPage {
         unsigned key = 0;
@@ -173,7 +177,7 @@ public:
                NightCatalogRemovedDates removals,
                std::shared_ptr<const ReportSignalStoreCatalog> store);
     bool start_staged(NightCatalogPageStorage &target, NightCatalogStagedDates dates,
-                      std::shared_ptr<const ReportSignalStoreCatalog> store);
+                      std::shared_ptr<const ReportSignalStoreCatalog> store, uint64_t listing_witness = 0);
     bool poll();
     bool commit();
     void cancel();
@@ -192,6 +196,7 @@ private:
     NightCatalogRemovedDates removals_;
     NightCatalogStagedDates staged_;
     NightCatalogHead staged_base_;
+    uint64_t listing_witness_ = 0;
     int32_t month_first_ = 0;
     size_t row_ = 0, removal_ = 0;
     size_t group_start_ = 0, group_end_ = 0;

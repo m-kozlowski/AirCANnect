@@ -128,8 +128,7 @@ bool ReportSignalStoreCatalog::ready(
     SleepDayId sleep_day,
     SourceRevision source_revision) const {
     const ReportSignalStoreCatalogRecord *record = find(sleep_day);
-    return record && record->source_revision == source_revision &&
-        !(record->flags & REPORT_SIGNAL_STORE_NIGHT_TIME_UNRESOLVED);
+    return record && record->ready(source_revision);
 }
 
 const ReportSignalStoreMetadata *ReportSignalStoreCatalog::cached(SleepDayId day) const {

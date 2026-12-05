@@ -123,8 +123,8 @@ bool NightCatalogYear::decode(unsigned expected, const uint8_t *bytes,
         LittleEndian::get_le16(bytes + 6) != expected) return false;
 
     const auto format = LittleEndian::get_le16(bytes + 4);
-    const size_t stride = format == 2 ? 15 : 23;
-    if ((format != 2 && format != 3) || size != 8 + 12 * stride) return false;
+    const size_t stride = format == 2 ? 15 : format == 3 ? 23 : format == 4 ? 43 : MonthBytes;
+    if (format < 2 || format > 5 || size != 8 + 12 * stride) return false;
 
     NightCatalogYear accepted;
     accepted.year = expected;
@@ -137,7 +137,22 @@ bool NightCatalogYear::decode(unsigned expected, const uint8_t *bytes,
         ref.slot = row[12];
         ref.conflicts = row[13];
         ref.unresolved = row[14];
-        if (format == 3) ref.version = LittleEndian::get_le64(row + 15);
+        if (format >= 3) ref.version = LittleEndian::get_le64(row + 15);
+        if (format >= 4) {
+            ref.input_signature = LittleEndian::get_le64(row + 23);
+            ref.input_group = LittleEndian::get_le32(row + 31);
+            ref.listing_witness = LittleEndian::get_le64(row + 35);
+            if ((ref.input_signature && !ref.input_group) ||
+                (ref.input_group && (ref.input_group < expected * 12 + i + 1 ||
+                                     ref.input_group > 9999 * 12 + 12))) return false;
+        }
+        if (format >= 5) {
+            ref.local_days = LittleEndian::get_le32(row + 43);
+            ref.ready_days = LittleEndian::get_le32(row + 47);
+            ref.remote_end_ms = int64_t(LittleEndian::get_le64(row + 51));
+            ref.metadata_listing = LittleEndian::get_le64(row + 59);
+            if ((ref.local_days | ref.ready_days) & ~ref.present) return false;
+        }
         if (!valid_ref(ref, calendar_bits(expected, i + 1)) || !valid_counts(ref)) return false;
     }
     out = accepted;
@@ -148,13 +163,13 @@ std::shared_ptr<const LargeByteBuffer> NightCatalogYear::encode() const {
     auto bytes = LargeByteBuffer::allocate_shared(WireBytes);
     if (!bytes) return {};
     memcpy(bytes->data(), year_magic, sizeof(year_magic));
-    LittleEndian::put_le16(bytes->data() + 4, 3);
+    LittleEndian::put_le16(bytes->data() + 4, 5);
     LittleEndian::put_le16(bytes->data() + 6, year);
 
     for (unsigned i = 0; i < 12; ++i) {
         const auto &ref = months[i];
         if (!valid_ref(ref, calendar_bits(year, i + 1)) || !valid_counts(ref)) return {};
-        uint8_t *row = bytes->data() + 8 + 23 * i;
+        uint8_t *row = bytes->data() + 8 + MonthBytes * i;
         LittleEndian::put_le32(row, ref.present);
         LittleEndian::put_le32(row + 4, ref.removed);
         LittleEndian::put_le32(row + 8, ref.visible);
@@ -162,6 +177,13 @@ std::shared_ptr<const LargeByteBuffer> NightCatalogYear::encode() const {
         row[13] = ref.conflicts;
         row[14] = ref.unresolved;
         LittleEndian::put_le64(row + 15, ref.version);
+        LittleEndian::put_le64(row + 23, ref.input_signature);
+        LittleEndian::put_le32(row + 31, ref.input_group);
+        LittleEndian::put_le64(row + 35, ref.listing_witness);
+        LittleEndian::put_le32(row + 43, ref.local_days);
+        LittleEndian::put_le32(row + 47, ref.ready_days);
+        LittleEndian::put_le64(row + 51, uint64_t(ref.remote_end_ms));
+        LittleEndian::put_le64(row + 59, ref.metadata_listing);
     }
     return bytes;
 }
