@@ -189,6 +189,8 @@ struct NightCatalogRecord {
     uint8_t source_flags = 0;
     // Source tables are unloaded, not known to be absent.
     bool sources_external = false;
+    // Set by the monthly index reader, never taken from the v9 wire flags.
+    bool revision_sources = false;
     bool unresolved_history = false;
     uint64_t summary_identity = 0;
     int32_t timezone_offset_minutes = 0;
@@ -297,6 +299,7 @@ private:
     friend class NightCatalogBuilder;
     friend class NightCatalogFileCodec;
     friend class NightCatalogFileDecoder;
+    friend class NightCatalogStoreService;
 };
 
 uint32_t night_catalog_duration_minutes(

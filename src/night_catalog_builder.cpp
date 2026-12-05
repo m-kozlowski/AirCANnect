@@ -1630,7 +1630,7 @@ struct NightCatalogBuilder::ProjectionRuntime {
                       size_t selected_count, NightCatalogBuildStatus &result)
         : source(&value), projection(mode), sleep_day(day), replacement(other),
           days(selected), day_count(selected_count), status(result),
-          externalize(mode == Projection::Index) {}
+          externalize(mode == Projection::Index || mode == Projection::RevisionIndex) {}
 
     bool fail(NightCatalogBuildFailure failure) {
         status.failure = failure;
@@ -1655,17 +1655,19 @@ struct NightCatalogBuilder::ProjectionRuntime {
         if (projection == Projection::WithoutNight && base && base->sleep_day == sleep_day) {
             base = source->record(++source_index);
         }
-        if (day_index < day_count && (!base || !(days[day_index] < base->sleep_day))) {
+        while (day_index < day_count && (!base || !(days[day_index] < base->sleep_day))) {
             const SleepDayId day = days[day_index];
-            if ((day_index > 0 && !(day < days[day_index - 1])) || !replacement ||
-                !(record = replacement->find(day))) {
+            if ((day_index > 0 && !(day < days[day_index - 1])) || !replacement) {
                 return fail(NightCatalogBuildFailure::InvalidInput);
             }
-
-            from = replacement;
             ++day_index;
-            if (base && base->sleep_day == day) ++source_index;
-            return true;
+            if (base && base->sleep_day == day) base = source->record(++source_index);
+
+            if ((record = replacement->find(day))) {
+                from = replacement;
+                return true;
+            }
+            if (projection != Projection::ApplyChanges) return fail(NightCatalogBuildFailure::InvalidInput);
         }
 
         if (!base) return false;
@@ -1766,6 +1768,7 @@ struct NightCatalogBuilder::ProjectionRuntime {
 
         if (externalize || old_record.sources_external) {
             record.sources_external = true;
+            if (projection == Projection::RevisionIndex) record.revision_sources = true;
             record.file_count = 0;
             record.fallback_file_count = 0;
             return true;
@@ -2087,6 +2090,11 @@ bool NightCatalogBuilder::begin_merge(const NightCatalog &source,
                                       const SleepDayId *days, size_t day_count) {
     return begin_projection(source, Projection::Upsert, {}, &replacement, days,
                             day_count);
+}
+
+bool NightCatalogBuilder::begin_changes(const NightCatalog &source, const NightCatalog &replacement,
+                                       const SleepDayId *days, size_t count) {
+    return begin_projection(source, Projection::ApplyChanges, {}, &replacement, days, count);
 }
 
 bool NightCatalogBuilder::begin_index() {
@@ -2445,8 +2453,8 @@ NightCatalogBuilder::build(const NightCatalogBuildInput &input,
 }
 
 std::shared_ptr<const NightCatalog>
-NightCatalogBuilder::index(const NightCatalog &source) {
-    return project(source, Projection::Index, SleepDayId());
+NightCatalogBuilder::index(const NightCatalog &source, bool revision_sources) {
+    return project(source, revision_sources ? Projection::RevisionIndex : Projection::Index, {});
 }
 
 std::shared_ptr<const NightCatalog>

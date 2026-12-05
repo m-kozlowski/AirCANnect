@@ -9,6 +9,44 @@
 
 namespace aircannect {
 
+namespace {
+bool no_usable_metadata(const StorageBoundedFileLoadStatus &load) {
+    return load.state == StorageBoundedFileLoadState::Missing ||
+        (load.state == StorageBoundedFileLoadState::Failed &&
+         strcmp(load.error, "report_store_metadata_invalid") == 0);
+}
+}
+
+bool poll_report_calendar_lookup(ReportSignalStoreMetadataLoader &loader, SleepDayId day,
+                                 SourceRevision revision, uint32_t generation, StorageReadLane lane,
+                                 ReportCalendarLookup &result) {
+    result = ReportCalendarLookup::Pending;
+    if (loader.status().state == StorageBoundedFileLoadState::Idle) {
+        const auto admitted = loader.start(day, generation, lane, true);
+        if (admitted == OperationAdmission::Busy) return false;
+        if (admitted != OperationAdmission::Accepted) result = ReportCalendarLookup::Failed;
+        return true;
+    }
+
+    const bool worked = loader.poll();
+    const auto &load = loader.status();
+    if (!load.terminal()) return worked;
+
+    if (load.state == StorageBoundedFileLoadState::Ready) {
+        const auto saved = ReportSignalStoreCatalogBuilder::project(loader.take_completed());
+        result = report_calendar_saved_night_visible(revision, saved)
+            ? ReportCalendarLookup::Visible : ReportCalendarLookup::Hidden;
+    } else if (no_usable_metadata(load)) {
+        result = ReportCalendarLookup::Hidden;
+    } else {
+        result = ReportCalendarLookup::Failed;
+        return true;
+    }
+
+    loader.reset();
+    return true;
+}
+
 struct ReportSignalStoreCatalogLoadService::Runtime {
     std::shared_ptr<const NightCatalog> source;
     std::shared_ptr<const ReportSignalStoreCatalog> known;
@@ -122,9 +160,7 @@ bool ReportSignalStoreCatalogLoadService::finish_current() {
         }
         ++status_.nights_loaded;
         loader_.reset();
-    } else if (load.state == StorageBoundedFileLoadState::Missing ||
-               (load.state == StorageBoundedFileLoadState::Failed &&
-                strcmp(load.error, "report_store_metadata_invalid") == 0)) {
+    } else if (no_usable_metadata(load)) {
         ++status_.nights_skipped;
         loader_.reset();
     } else if (load.state == StorageBoundedFileLoadState::Failed) {

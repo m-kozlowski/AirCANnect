@@ -12,6 +12,7 @@
 #include "report_records.h"
 #include "report_fallback_payload_layout.h"
 #include "report_signal_store.h"
+#include "report_signal_store_catalog.h"
 #include "storage_path.h"
 
 namespace aircannect {
@@ -154,6 +155,16 @@ bool signal_layout_valid(const NightCatalogSourceFile &file,
            std::isfinite(layout.scale.offset) && layout.scale.scale > 0.0f;
 }
 
+bool valid_catalog_row(const NightCatalogRecord &row) {
+    return row.sleep_day.valid() && row.source_revision.valid() && row.day_end_ms > row.day_start_ms &&
+        row.source_flags && !(row.source_flags & ~SOURCE_FLAGS) &&
+        bool(row.source_flags & NIGHT_CATALOG_SOURCE_SUMMARY_FALLBACK) == bool(row.summary_identity) &&
+        (!(row.source_flags & NIGHT_CATALOG_SOURCE_SUMMARY_EXPIRED) ||
+          (row.source_flags & NIGHT_CATALOG_SOURCE_SUMMARY_FALLBACK)) &&
+        (!row.sources_external || (!row.file_count && !row.fallback_file_count)) &&
+        timezone_offset_valid(row.timezone_offset_valid, row.timezone_offset_minutes) && metrics_valid(row.metrics);
+}
+
 bool inspect_catalog(const NightCatalog &catalog,
                      CatalogLayout &layout,
                      bool compact_index = false) {
@@ -172,22 +183,7 @@ bool inspect_catalog(const NightCatalog &catalog,
 
     for (size_t i = 0; i < catalog.size(); ++i) {
         const NightCatalogRecord *record = catalog.record(i);
-        if (!record || !record->sleep_day.valid() ||
-            !record->source_revision.valid() ||
-            (compact_index && !record->sources_external) ||
-            record->day_end_ms <= record->day_start_ms ||
-            record->source_flags == 0 ||
-            (record->source_flags & ~SOURCE_FLAGS) != 0 ||
-            (((record->source_flags &
-               NIGHT_CATALOG_SOURCE_SUMMARY_FALLBACK) != 0) !=
-             (record->summary_identity != 0)) ||
-            ((record->source_flags &
-              NIGHT_CATALOG_SOURCE_SUMMARY_EXPIRED) != 0 &&
-             (record->source_flags &
-              NIGHT_CATALOG_SOURCE_SUMMARY_FALLBACK) == 0) ||
-            !timezone_offset_valid(record->timezone_offset_valid,
-                                   record->timezone_offset_minutes) ||
-            !metrics_valid(record->metrics)) {
+        if (!record || !valid_catalog_row(*record) || (compact_index && !record->sources_external)) {
             return false;
         }
         if (i > 0 && !(record->sleep_day < previous_day)) return false;
@@ -212,9 +208,6 @@ bool inspect_catalog(const NightCatalog &catalog,
         }
 
         if (record->sources_external) {
-            if (record->file_count != 0 || record->fallback_file_count != 0) {
-                return false;
-            }
             continue;
         }
 
@@ -926,6 +919,16 @@ bool NightCatalogFileCodec::sources_path(SleepDayId sleep_day,
     return storage_append_child_path(directory, "sources.bin", out, out_size);
 }
 
+bool NightCatalogFileCodec::revision_sources_path(SleepDayId day, SourceRevision revision,
+                                                   uint8_t flags, char *out, size_t size) {
+    char date[9]{};
+    if (!out || !day.format_yyyymmdd(date, sizeof(date))) return false;
+    const int n = snprintf(out, size, "/aircannect/report/index-v1/%.4s/%.2s/%.2s/%016llx-%02x.bin",
+                           date, date + 4, date + 6, static_cast<unsigned long long>(revision.value()),
+                           static_cast<unsigned>(flags));
+    return n > 0 && size_t(n) < size;
+}
+
 bool NightCatalogFileCodec::inspect(const uint8_t *header,
                                     size_t header_length,
                                     NightCatalogFileInfo &info) {
@@ -1195,6 +1198,7 @@ struct NightCatalogFileDecoder::Runtime {
                          FallbackFiles, FallbackSections, Paths, Done };
 
     NightCatalogFileInfo info;
+    NightCatalogFileInfo base;
     std::shared_ptr<NightCatalog> catalog;
     Section section = Section::Records;
     size_t cursor = 0;
@@ -1202,6 +1206,7 @@ struct NightCatalogFileDecoder::Runtime {
     size_t scratch_used = 0;
     uint8_t scratch[512] = {};
     bool compact = false;
+    bool revision_sources = false;
     bool failed = false;
     bool allocation_failed = false;
 
@@ -1282,7 +1287,12 @@ struct NightCatalogFileDecoder::Runtime {
 
     bool read_record() {
         NightCatalogRecord record;
-        if (!decode_record(scratch, info.version, record) ||
+        if (!decode_record(scratch, info.version, record)) return false;
+        record.revision_sources = revision_sources;
+        if (!rebase(record.session_offset, base.session_count) ||
+            !rebase(record.mask_window_offset, base.mask_window_count) ||
+            !rebase(record.file_offset, base.file_count) ||
+            !rebase(record.fallback_file_offset, base.fallback_file_count) ||
             (previous_day.valid() && !(record.sleep_day < previous_day)) ||
             record.session_offset != next_session ||
             record.mask_window_offset != next_mask ||
@@ -1312,6 +1322,12 @@ struct NightCatalogFileDecoder::Runtime {
         month_records[month_count++] = record;
         month_sessions += record.session_count;
         month_masks += record.mask_window_count;
+        return true;
+    }
+
+    static bool rebase(uint32_t &index, uint32_t first) {
+        if (index < first) return false;
+        index -= first;
         return true;
     }
 
@@ -1347,6 +1363,9 @@ struct NightCatalogFileDecoder::Runtime {
             case Section::Files: {
                 auto &file = catalog->files_[cursor];
                 return decode_file(scratch, file) &&
+                    rebase(file.path_offset, base.path_bytes) &&
+                    rebase(file.coverage_offset, base.coverage_count) &&
+                    rebase(file.signal_layout_offset, base.signal_layout_count) &&
                     file.coverage_offset == next_coverage &&
                     file.signal_layout_offset == next_layout &&
                     add_u32(next_coverage, file.coverage_count) &&
@@ -1360,6 +1379,8 @@ struct NightCatalogFileDecoder::Runtime {
             case Section::FallbackFiles: {
                 auto &file = catalog->fallback_files_[cursor];
                 return decode_fallback_file(scratch, file) &&
+                    rebase(file.path_offset, base.path_bytes) &&
+                    rebase(file.section_offset, base.fallback_section_count) &&
                     file.section_offset == next_section &&
                     add_u32(next_section, file.section_count);
             }
@@ -1451,9 +1472,18 @@ bool NightCatalogFileDecoder::allocation_failed() const {
 }
 
 bool NightCatalogFileDecoder::begin(const uint8_t *header, size_t length) {
-    reset();
     NightCatalogFileInfo info;
-    if (!parse_header(header, length, info)) return false;
+    if (!parse_header(header, length, info)) {
+        reset();
+        return false;
+    }
+    return begin_page(info);
+}
+
+bool NightCatalogFileDecoder::begin_page(const NightCatalogFileInfo &info,
+                                          const NightCatalogFileInfo *base,
+                                          bool revision_sources) {
+    reset();
     runtime_ = LargeObject::create<Runtime>();
     if (!runtime_) {
         allocation_failed_ = true;
@@ -1462,7 +1492,9 @@ bool NightCatalogFileDecoder::begin(const uint8_t *header, size_t length) {
 
     auto &r = *runtime_;
     r.info = info;
-    r.compact = !info.file_count && !info.coverage_count && !info.signal_layout_count &&
+    r.revision_sources = revision_sources;
+    if (base) r.base = *base;
+    r.compact = !base && !info.file_count && !info.coverage_count && !info.signal_layout_count &&
         !info.fallback_file_count && !info.fallback_section_count && !info.path_bytes;
     r.catalog = NightCatalog::create();
     if (!r.catalog || (!r.compact && !r.catalog->allocate(
@@ -1526,6 +1558,318 @@ std::shared_ptr<const NightCatalog> NightCatalogFileDecoder::take_result() {
     reset();
     allocation_failed_ = allocation_failure;
     return result;
+}
+
+namespace {
+
+constexpr uint32_t NightCatalogFileInfo::*const section_counts[] = {
+    &NightCatalogFileInfo::record_count, &NightCatalogFileInfo::session_count,
+    &NightCatalogFileInfo::mask_window_count, &NightCatalogFileInfo::file_count,
+    &NightCatalogFileInfo::coverage_count, &NightCatalogFileInfo::signal_layout_count,
+    &NightCatalogFileInfo::fallback_file_count, &NightCatalogFileInfo::fallback_section_count,
+    &NightCatalogFileInfo::path_bytes,
+};
+
+}  // namespace
+
+void NightCatalogMonthInput::reset() {
+    decoder_.reset();
+    month_.reset();
+    directory_.reset();
+    directory_store_.reset();
+    decltype(unchecked_)().swap(unchecked_);
+    previous_ = {};
+    selected_first_ = selected_end_ = 0;
+    state_ = State::End;
+}
+
+void NightCatalogMonthInput::start(const NightCatalogFileInfo &file) {
+    reset();
+    file_ = file;
+    const size_t widths[] = {file.record_bytes, RANGE_BYTES, RANGE_BYTES, FILE_BYTES,
+        COVERAGE_BYTES, SIGNAL_LAYOUT_BYTES, FALLBACK_FILE_BYTES, FALLBACK_SECTION_BYTES, 1};
+    static_assert(sizeof(section_counts) / sizeof(*section_counts) == TableCount);
+
+    size_t at = NightCatalogFileCodec::HeaderBytes;
+    for (size_t t = 0; t < TableCount; ++t) {
+        first_[t] = 0;
+        end_[t] = totals_[t] = file.*section_counts[t];
+        widths_[t] = widths[t];
+        offsets_[t] = at;
+        at += size_t(totals_[t]) * widths[t]; // Sized by inspect() at admission.
+    }
+
+    phase_ = Phase::Boundary;
+    state_ = file.record_count ? State::Read : (file.body_bytes ? State::Invalid : State::End);
+}
+
+void NightCatalogMonthInput::start_directory(const NightCatalogFileInfo &file,
+        std::shared_ptr<const ReportSignalStoreCatalog> store) {
+    start(file);
+    try {
+        directory_ = std::allocate_shared<NightCatalogLegacyDirectory>(LargeAllocator<NightCatalogLegacyDirectory>());
+    } catch (const std::bad_alloc &) {
+        state_ = State::NoMemory;
+        return;
+    }
+
+    directory_store_ = std::move(store);
+    phase_ = Phase::Directory;
+}
+
+void NightCatalogMonthInput::directory_rows(const uint8_t *bytes, size_t length) {
+    auto &next = directory_->next_;
+    try {
+        for (size_t pos = 0; pos < length; pos += widths_[Records]) {
+            NightCatalogRecord row;
+            if (!decode_record(bytes + pos, file_.version, row) || !valid_catalog_row(row) ||
+                (previous_.valid() && !(row.sleep_day < previous_)) ||
+                row.session_offset != next.sessions || row.mask_window_offset != next.masks ||
+                row.file_offset != next.files || row.fallback_file_offset != next.fallbacks) {
+                state_ = State::Invalid;
+                return;
+            }
+
+            int year;
+            unsigned month, day;
+            calendar_civil_from_days(row.sleep_day.epoch_days(), year, month, day);
+            const auto first_day = row.sleep_day.epoch_days() - int(day) + 1;
+            auto &months = directory_->months_;
+            if (months.empty() || months.back().first_day != first_day) months.push_back({first_day, next});
+            directory_->present.set(row.sleep_day, true);
+
+            bool needs_metadata;
+            if (report_calendar_night_visible(row, directory_store_.get(), &needs_metadata)) {
+                directory_->visible.set(row.sleep_day, true);
+            } else if (needs_metadata) {
+                unchecked_.push_back({row.sleep_day, row.source_revision});
+            }
+
+            previous_ = row.sleep_day;
+            ++next.records;
+            if (!add_u32(next.sessions, row.session_count) || next.sessions > totals_[Sessions] ||
+                !add_u32(next.masks, row.mask_window_count) || next.masks > totals_[Masks] ||
+                !add_u32(next.files, row.file_count) || next.files > totals_[Files] ||
+                !add_u32(next.fallbacks, row.fallback_file_count) || next.fallbacks > totals_[Fallbacks]) {
+                state_ = State::Invalid;
+                return;
+            }
+        }
+    } catch (const std::bad_alloc &) {
+        state_ = State::NoMemory;
+        return;
+    }
+
+    first_[Records] = next.records;
+    if (next.records == totals_[Records]) {
+        state_ = next.sessions == totals_[Sessions] && next.masks == totals_[Masks] &&
+            next.files == totals_[Files] && next.fallbacks == totals_[Fallbacks] ? State::End : State::Invalid;
+    }
+}
+
+const NightCatalogMonthInput::EmptySummary *NightCatalogMonthInput::unchecked_summary() const {
+    return (state_ == State::Read || state_ == State::End) && !unchecked_.empty() ? &unchecked_.back() : nullptr;
+}
+
+void NightCatalogMonthInput::finish_summary(bool visible) {
+    try {
+        if (visible) directory_->visible.set(unchecked_.back().day, true);
+        unchecked_.pop_back();
+    } catch (const std::bad_alloc &) { state_ = State::NoMemory; }
+}
+
+std::shared_ptr<NightCatalogLegacyDirectory> NightCatalogMonthInput::take_directory() {
+    return state_ == State::End && unchecked_.empty() ? std::move(directory_) : nullptr;
+}
+
+bool NightCatalogMonthInput::select(const NightCatalogFileInfo &file,
+        const NightCatalogLegacyDirectory &directory, SleepDayId day) {
+    start(file);
+    int year;
+    unsigned month, dom;
+    if (!day.valid() || !calendar_civil_from_days(day.epoch_days(), year, month, dom)) return false;
+    const auto key = day.epoch_days() - int(dom) + 1;
+    const auto &months = directory.months_;
+    const auto it = std::lower_bound(months.begin(), months.end(), key,
+        [](const auto &entry, int32_t first_day) { return entry.first_day > first_day; });
+    if (it == months.end() || it->first_day != key) return false;
+    selected_first_ = key;
+    selected_end_ = key + calendar_days_in_month(year, month);
+
+    const auto set = [&](uint32_t *bounds, const NightCatalogLegacyDirectory::Cursor &cursor) {
+        std::copy(totals_, totals_ + TableCount, bounds);
+        bounds[Records] = cursor.records;
+        bounds[Sessions] = cursor.sessions;
+        bounds[Masks] = cursor.masks;
+        bounds[Files] = cursor.files;
+        bounds[Fallbacks] = cursor.fallbacks;
+    };
+    set(first_, it->start);
+    set(end_, it + 1 == months.end() ? directory.next_ : (it + 1)->start);
+    resolve_children(true);
+    return true;
+}
+
+NightCatalogMonthInput::Range NightCatalogMonthInput::range() const {
+    if (state_ != State::Read) return {};
+    if (phase_ == Phase::Boundary || phase_ == Phase::Directory) {
+        const auto count = std::min<uint32_t>(32, totals_[Records] - first_[Records]);
+        return {offsets_[Records] + size_t(first_[Records]) * widths_[Records],
+                count * widths_[Records]};
+    }
+
+    if (phase_ != Phase::Payload) {
+        const bool first = phase_ == Phase::FirstFile || phase_ == Phase::FirstFallback;
+        const size_t t = phase_ == Phase::NextFile || phase_ == Phase::FirstFile ? Files : Fallbacks;
+        return {offsets_[t] + size_t((first ? first_ : end_)[t]) * widths_[t], widths_[t]};
+    }
+
+    const size_t bytes = size_t(end_[table_] - first_[table_]) * widths_[table_];
+    return {offsets_[table_] + size_t(first_[table_]) * widths_[table_] + consumed_,
+            std::min<size_t>(16 * 1024, bytes - consumed_)};
+}
+
+void NightCatalogMonthInput::accept(const uint8_t *bytes, size_t length) {
+    if (state_ != State::Read || !bytes || length != range().length) {
+        state_ = State::Invalid;
+        return;
+    }
+    if (phase_ == Phase::Directory) {
+        directory_rows(bytes, length);
+        return;
+    }
+    if (phase_ == Phase::Payload) {
+        if (!decoder_.append(bytes, length)) {
+            state_ = decoder_.allocation_failed() ? State::NoMemory : State::Invalid;
+            return;
+        }
+        consumed_ += length;
+        advance_payload();
+        return;
+    }
+
+    // The following record gives the exclusive end of the month's tables.
+    // Paths interleave EDF and fallback files by night; the earlier of the
+    // two following paths ends this month's contiguous string table.
+    if (phase_ == Phase::Boundary) {
+        std::copy(totals_, totals_ + TableCount, end_);
+        int first_year = 0;
+        unsigned first_month = 0;
+        for (size_t pos = 0; pos < length; pos += widths_[Records]) {
+            const auto *row = bytes + pos;
+            SleepDayId day;
+            if (!SleepDayId::from_epoch_days(int32_t(get_le32(row)), day) ||
+                (previous_.valid() && !(day < previous_))) {
+                state_ = State::Invalid;
+                return;
+            }
+            int year;
+            unsigned month, dom;
+            calendar_civil_from_days(day.epoch_days(), year, month, dom);
+            if (pos && (year != first_year || month != first_month)) {
+                end_[Records] = first_[Records] + pos / widths_[Records];
+                end_[Sessions] = get_le32(row + 32);
+                end_[Masks] = get_le32(row + 40);
+                end_[Files] = get_le32(row + 48);
+                end_[Fallbacks] = get_le32(row + (file_.version == 11 ? 108 : 160));
+                break;
+            }
+            previous_ = day;
+            first_year = year;
+            first_month = month;
+        }
+        resolve_children(false);
+        if (state_ == State::Read && phase_ == Phase::Payload) {
+            const size_t records = size_t(end_[Records] - first_[Records]) * widths_[Records];
+            if (!decoder_.append(bytes, records)) {
+                state_ = decoder_.allocation_failed() ? State::NoMemory : State::Invalid;
+                return;
+            }
+            consumed_ = records;
+            advance_payload();
+        }
+    } else {
+        const bool first = phase_ == Phase::FirstFile || phase_ == Phase::FirstFallback;
+        auto *bounds = first ? first_ : end_;
+        const bool file = phase_ == Phase::FirstFile || phase_ == Phase::NextFile;
+        if (file) {
+            bounds[Coverage] = get_le32(bytes + 16);
+            bounds[Layouts] = get_le32(bytes + 88);
+            bounds[Paths] = get_le32(bytes + 4);
+        } else {
+            bounds[Sections] = get_le32(bytes + 8);
+            bounds[Paths] = std::min(bounds[Paths], get_le32(bytes));
+        }
+        resolve_children(first, true, !file);
+    }
+}
+
+void NightCatalogMonthInput::resolve_children(bool first, bool file_done, bool fallback_done) {
+    auto *bounds = first ? first_ : end_;
+    if (bounds[Files] > totals_[Files] || bounds[Fallbacks] > totals_[Fallbacks]) {
+        state_ = State::Invalid;
+        return;
+    }
+
+    if (first && !bounds[Records]) {
+        bounds[Coverage] = bounds[Layouts] = bounds[Sections] = bounds[Paths] = 0;
+    } else if (!file_done && bounds[Files] < totals_[Files]) {
+        phase_ = first ? Phase::FirstFile : Phase::NextFile;
+        return;
+    } else if (!fallback_done && bounds[Fallbacks] < totals_[Fallbacks]) {
+        phase_ = first ? Phase::FirstFallback : Phase::NextFallback;
+        return;
+    }
+
+    if (first) resolve_children(false);
+    else prepare_page();
+}
+
+void NightCatalogMonthInput::prepare_page() {
+    NightCatalogFileInfo page = file_, base;
+    page.body_bytes = 0;
+    for (size_t t = 0; t < TableCount; ++t) {
+        if (end_[t] < first_[t] || end_[t] > totals_[t]) {
+            state_ = State::Invalid;
+            return;
+        }
+        page.*section_counts[t] = end_[t] - first_[t];
+        base.*section_counts[t] = first_[t];
+        page.body_bytes += size_t(page.*section_counts[t]) * widths_[t];
+    }
+    page.total_bytes = NightCatalogFileCodec::HeaderBytes + page.body_bytes;
+    if (!decoder_.begin_page(page, &base)) {
+        state_ = decoder_.allocation_failed() ? State::NoMemory : State::Invalid;
+        return;
+    }
+    phase_ = Phase::Payload;
+    table_ = consumed_ = 0;
+}
+
+void NightCatalogMonthInput::advance_payload() {
+    while (table_ < TableCount &&
+           consumed_ == size_t(end_[table_] - first_[table_]) * widths_[table_]) {
+        ++table_;
+        consumed_ = 0;
+    }
+    if (table_ == TableCount) {
+        month_ = decoder_.take_result();
+        // A selected range must actually belong to the requested month,
+        // even on media whose modification timestamps have low resolution.
+        if (month_ && selected_end_ != selected_first_ &&
+            (!month_->size() || month_->record(0)->sleep_day.epoch_days() >= selected_end_ ||
+             month_->record(month_->size() - 1)->sleep_day.epoch_days() < selected_first_)) month_.reset();
+        state_ = month_ ? State::Month :
+            (decoder_.allocation_failed() ? State::NoMemory : State::Invalid);
+    }
+}
+
+std::shared_ptr<const NightCatalog> NightCatalogMonthInput::take_month() {
+    if (state_ != State::Month) return {};
+    std::copy(end_, end_ + TableCount, first_);
+    state_ = selected_end_ != selected_first_ || first_[Records] == totals_[Records] ? State::End : State::Read;
+    phase_ = Phase::Boundary;
+    return std::move(month_);
 }
 
 std::shared_ptr<const NightCatalog> NightCatalogFileCodec::decode(

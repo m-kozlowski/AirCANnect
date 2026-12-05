@@ -1,4 +1,5 @@
 #include "night_catalog_store_service.h"
+#include "night_catalog_page_storage.h"
 
 #include <algorithm>
 #include <string.h>
@@ -12,6 +13,7 @@
 #include "large_object.h"
 #include "night_catalog_builder.h"
 #include "report_signal_store.h"
+#include "report_signal_store_catalog_service.h"
 #include "string_util.h"
 
 #ifdef ARDUINO
@@ -36,17 +38,6 @@ enum class StoreWriteKind : uint8_t {
     InstallSource,
     Index,
 };
-
-struct StagedNight {
-    SleepDayId sleep_day;
-    uint64_t source_revision = 0;
-    uint32_t source_flags = 0;
-    uint64_t size = 0;
-    bool installed = false;
-};
-
-using StagedNightList =
-    std::vector<StagedNight, LargeAllocator<StagedNight>>;
 
 bool layout_root_child(const StorageScanEntryView &entry, const char *root,
                        const char **name) {
@@ -124,6 +115,7 @@ struct NightCatalogStoreRuntime {
         WaitIndexChunk,
         SubmitIndexFinish,
         WaitIndexFinish,
+        PublishMonths,
         Ready,
         Error,
     };
@@ -177,6 +169,19 @@ struct NightCatalogStoreRuntime {
     char staged_path[AC_STORAGE_PATH_MAX] = {};
     uint8_t header[NightCatalogFileCodec::HeaderBytes] = {};
     NightCatalogFileDecoder decoder;
+    NightCatalogMonthInput months;
+    ReportSignalStoreMetadataLoader calendar_metadata;
+    std::shared_ptr<NightCatalog> legacy_index;
+    using ReadScope = NightCatalogStoreService::ReadScope;
+    ReadScope scope = ReadScope::Snapshot;
+    bool uses_month_input() const { return !loading_day.valid() && scope != ReadScope::Page; }
+    SleepDayId selected_month;
+    std::shared_ptr<const ReportSignalStoreCatalog> directory_store;
+    bool require_revision = false;
+    SourceRevision expected_revision;
+    uint8_t expected_flags = 0;
+    StorageWritePayload wire, accepted_wire;
+    std::shared_ptr<StorageWriteBuffers> wire_body;
     size_t read_offset = 0;
     size_t read_length = 0;
     uint64_t read_file_size = 0;
@@ -195,14 +200,15 @@ struct NightCatalogStoreRuntime {
     std::shared_ptr<const NightCatalog> save_baseline;
     SleepDayId durable_sources_day;
     std::shared_ptr<const NightCatalog> index;
-    StagedNightList staged;
+    NightCatalogStagedDates staged;
     size_t install_stage_index = 0;
     uint64_t install_size = 0;
-    StagedNight pending_stage;
+    NightCatalogStagedDate pending_stage;
     bool pending_stage_valid = false;
     size_t next_record = 0;
     size_t history_record = 0;
     NightCatalogStoreService history_loader;
+    NightCatalogPublication publication;
     SleepDayId history_sources_day;
     bool history_sources_requested = false;
     StoreWriteKind write_kind = StoreWriteKind::None;
@@ -224,9 +230,12 @@ NightCatalogStoreService::~NightCatalogStoreService() {
 
 void NightCatalogStoreService::begin(StorageReadPort &read_port) {
     cancel();
+    pages_ = nullptr;
+    materialized_.reset();
     if (!runtime_) runtime_ = LargeObject::create<NightCatalogStoreRuntime>();
 
     read_port_ = &read_port;
+    if (runtime_) runtime_->calendar_metadata.begin(read_port);
     range_write_port_ = nullptr;
     write_port_ = nullptr;
     if (!runtime_ || runtime_->delete_id == 0) delete_port_ = nullptr;
@@ -269,6 +278,9 @@ bool NightCatalogStoreService::cleanup_pending() const {
 void NightCatalogStoreService::reset_operation() {
     if (!runtime_) return;
 
+    if (pages_ && runtime_->layout_io_started &&
+        runtime_->phase == NightCatalogStoreRuntime::Phase::LayoutRestoreIndex) pages_->forget_media();
+    runtime_->publication.cancel();
     if (read_port_ && runtime_->read_ticket.valid()) {
         (void)read_port_->abandon(runtime_->read_ticket);
     }
@@ -318,11 +330,20 @@ void NightCatalogStoreService::reset_operation() {
     runtime_->prepared = {};
     runtime_->file_info = {};
     runtime_->loading_day = {};
+    runtime_->scope = ReadScope::Snapshot;
+    runtime_->selected_month = {};
+    runtime_->directory_store.reset();
+    runtime_->require_revision = false;
+    runtime_->wire.reset();
+    runtime_->wire_body.reset();
     runtime_->read_lane = StorageReadLane::Report;
     runtime_->path[0] = '\0';
     runtime_->staged_path[0] = '\0';
     memset(runtime_->header, 0, sizeof(runtime_->header));
     runtime_->decoder.reset();
+    runtime_->months.reset();
+    runtime_->calendar_metadata.reset();
+    runtime_->legacy_index.reset();
     runtime_->read_offset = runtime_->read_length = 0;
     runtime_->read_file_size = runtime_->read_modified = 0;
     runtime_->retained_read = false;
@@ -349,10 +370,52 @@ void NightCatalogStoreService::reset_operation() {
     runtime_->write_kind = StoreWriteKind::None;
 }
 
+void NightCatalogStoreService::use_month_index(NightCatalogPageStorage &pages,
+        std::shared_ptr<const ReportSignalStoreCatalog> store) {
+    pages_ = &pages;
+    materialized_ = std::move(store);
+}
+
+bool NightCatalogStoreService::start_month_publication() {
+    auto compact = NightCatalogBuilder::index(*runtime_->saving, true);
+    if (!compact || !runtime_->publication.start(*pages_, runtime_->saving, {}, materialized_)) {
+        fail("night_catalog_month_save_failed");
+        return false;
+    }
+
+    runtime_->index = std::move(compact);
+    runtime_->phase = NightCatalogStoreRuntime::Phase::PublishMonths;
+    return true;
+}
+
+void NightCatalogStoreService::finish_index_save() {
+    runtime_->index_stage_touched = false;
+    const bool installed_staging = runtime_->installing;
+    if (!installed_staging || !pages_) {
+        published_ = runtime_->index;
+        stored_ = published_;
+    }
+
+    reset_operation();
+    if (installed_staging) {
+        if (!pages_) {
+            missing_first_ = missing_last_ = {};
+            runtime_->staging_root_clean = true;
+        }
+        // The monthly installer copies accepted scratch bytes into immutable
+        // names. Scratch is disposable only after commit (or abandonment).
+        runtime_->cleanup_pending = !runtime_->staging_root_clean;
+        clear_staging();
+    }
+    runtime_->phase = NightCatalogStoreRuntime::Phase::Ready;
+    status_.state = NightCatalogStoreState::Ready;
+    status_.error[0] = '\0';
+}
+
 void NightCatalogStoreService::clear_staging() {
     if (!runtime_) return;
 
-    StagedNightList empty;
+    NightCatalogStagedDates empty;
     runtime_->staged.swap(empty);
     runtime_->staging = false;
     runtime_->staging_ready = false;
@@ -362,6 +425,9 @@ void NightCatalogStoreService::clear_staging() {
 
 void NightCatalogStoreService::fail(const char *error) {
     if (!runtime_) return;
+
+    // Resetting the operation also releases the publication that reported the error.
+    copy_cstr(status_.error, sizeof(status_.error), error ? error : "night_catalog_store_failed");
 
     const bool failed_staging = runtime_->staging;
     const bool cleanup_index_stage = runtime_->index_stage_touched;
@@ -380,9 +446,6 @@ void NightCatalogStoreService::fail(const char *error) {
     }
     runtime_->phase = NightCatalogStoreRuntime::Phase::Error;
     status_.state = NightCatalogStoreState::Error;
-    copy_cstr(status_.error,
-              sizeof(status_.error),
-              error ? error : "night_catalog_store_failed");
 }
 
 OperationAdmission NightCatalogStoreService::reject_staging(
@@ -435,11 +498,62 @@ OperationAdmission NightCatalogStoreService::request_load_night(
     return start_load(path, sleep_day, generation, lane);
 }
 
+OperationAdmission NightCatalogStoreService::request_legacy_months(uint32_t generation) {
+    return start_load(NIGHT_CATALOG_STORE_PATH, {}, generation,
+                      StorageReadLane::Maintenance, ReadScope::LegacyMonths);
+}
+
+OperationAdmission NightCatalogStoreService::read_legacy_directory(uint32_t generation,
+        std::shared_ptr<const ReportSignalStoreCatalog> store) {
+    const auto admitted = start_load(NIGHT_CATALOG_STORE_PATH, {}, generation,
+                                     StorageReadLane::Foreground, ReadScope::LegacyDirectory);
+    if (admitted == OperationAdmission::Accepted) runtime_->directory_store = std::move(store);
+    return admitted;
+}
+
+OperationAdmission NightCatalogStoreService::read_legacy_month(uint32_t generation, SleepDayId day) {
+    if (!legacy_directory_ || !day.valid()) return OperationAdmission::Rejected;
+    const auto admitted = start_load(NIGHT_CATALOG_STORE_PATH, {}, generation,
+                                     StorageReadLane::Foreground, ReadScope::LegacyMonth);
+    if (admitted == OperationAdmission::Accepted) runtime_->selected_month = day;
+    return admitted;
+}
+
+OperationAdmission NightCatalogStoreService::request_load_night(const NightCatalogRecord &night,
+        uint32_t generation, StorageReadLane lane) {
+    return night.revision_sources ? request_load_revision(night, generation, lane)
+                                  : request_load_night(night.sleep_day, generation, lane);
+}
+
+OperationAdmission NightCatalogStoreService::request_load_revision(const NightCatalogRecord &night,
+        uint32_t generation, StorageReadLane lane) {
+    char path[AC_STORAGE_PATH_MAX];
+    if (!NightCatalogFileCodec::revision_sources_path(night.sleep_day, night.source_revision,
+            night.source_flags, path, sizeof(path))) return OperationAdmission::Rejected;
+
+    const auto admission = start_load(path, night.sleep_day, generation, lane);
+    if (admission == OperationAdmission::Accepted) {
+        runtime_->require_revision = true;
+        runtime_->expected_revision = night.source_revision;
+        runtime_->expected_flags = night.source_flags;
+    }
+    return admission;
+}
+
+StorageWritePayload NightCatalogStoreService::take_preserved_wire() {
+    return runtime_ ? std::move(runtime_->accepted_wire) : StorageWritePayload{};
+}
+
+std::shared_ptr<const NightCatalog> NightCatalogStoreService::take_legacy_month() {
+    if (!runtime_ || runtime_->scope != ReadScope::LegacyMonths) return {};
+    return runtime_->months.take_month();
+}
+
 OperationAdmission NightCatalogStoreService::start_load(
     const char *path,
     SleepDayId sleep_day,
     uint32_t generation,
-    StorageReadLane lane) {
+    StorageReadLane lane, ReadScope scope) {
     if (!runtime_ || !read_port_ || active() || staging() || !layout_ready()) {
         return OperationAdmission::Busy;
     }
@@ -460,6 +574,8 @@ OperationAdmission NightCatalogStoreService::start_load(
     runtime_->retained_read = true;
     copy_cstr(runtime_->path, sizeof(runtime_->path), path);
     runtime_->loading_day = sleep_day;
+    runtime_->scope = scope;
+    runtime_->accepted_wire.reset();
     runtime_->read_lane = lane;
     runtime_->read_ticket = submission.ticket;
     runtime_->phase = NightCatalogStoreRuntime::Phase::WaitHeader;
@@ -490,10 +606,16 @@ void NightCatalogStoreService::finish_load(
             fail("night_catalog_load_night_sources_external");
             return;
         }
-    } else {
+        if (runtime_->require_revision && (record->source_revision != runtime_->expected_revision ||
+            record->source_flags != runtime_->expected_flags)) {
+            fail("night_catalog_sources_revision_mismatch");
+            return;
+        }
+    } else if (runtime_->scope != ReadScope::LegacyMonth) {
         stored_ = catalog;
     }
 
+    if (runtime_->scope == ReadScope::PreserveWire) runtime_->accepted_wire = std::move(runtime_->wire);
     published_ = std::move(catalog);
     reset_operation();
     runtime_->phase = NightCatalogStoreRuntime::Phase::Ready;
@@ -517,8 +639,7 @@ bool NightCatalogStoreService::sources_stored(
     if (missing_first_.valid() && !(record.sleep_day < missing_first_) &&
         !(missing_last_ < record.sleep_day)) return false;
 
-    const auto &baseline = runtime_ && runtime_->save_baseline
-        ? runtime_->save_baseline : stored_;
+    const auto &baseline = runtime_ && runtime_->save_baseline ? runtime_->save_baseline : stored_;
     const NightCatalogRecord *previous =
         baseline ? baseline->find(record.sleep_day) : nullptr;
 
@@ -532,8 +653,9 @@ bool NightCatalogStoreService::blocked_layout_sources_unchanged(
     const NightCatalog &catalog) const {
     if (!layout_issues_) return true;
 
+    const auto &baseline = runtime_ && runtime_->save_baseline ? runtime_->save_baseline : stored_;
     for (SleepDayId day : layout_issues_->days) {
-        const NightCatalogRecord *previous = stored_ ? stored_->find(day) : nullptr;
+        const NightCatalogRecord *previous = baseline ? baseline->find(day) : nullptr;
         const NightCatalogRecord *next = catalog.find(day);
         if (previous && (!next || !next->sources_external ||
                          !sources_stored(*next))) {
@@ -566,11 +688,7 @@ bool NightCatalogStoreService::prepare_index_stream(
     return true;
 }
 
-namespace {
-
-bool staged_path(SleepDayId day,
-                 char *out,
-                 size_t out_size) {
+bool NightCatalogStagedDate::scratch_path(SleepDayId day, char *out, size_t out_size) {
     char day_text[9] = {};
     if (!day.format_yyyymmdd(day_text, sizeof(day_text))) return false;
 
@@ -579,10 +697,12 @@ bool staged_path(SleepDayId day,
     return written > 0 && static_cast<size_t>(written) < out_size;
 }
 
-size_t find_staged_night(const StagedNightList &staged,
+namespace {
+
+size_t find_staged_night(const NightCatalogStagedDates &staged,
                          const NightCatalogRecord &record) {
     for (size_t i = 0; i < staged.size(); ++i) {
-        const StagedNight &candidate = staged[i];
+        const auto &candidate = staged[i];
         if (candidate.sleep_day == record.sleep_day &&
             candidate.source_revision == record.source_revision.value() &&
             candidate.source_flags == record.source_flags &&
@@ -593,11 +713,13 @@ size_t find_staged_night(const StagedNightList &staged,
     return staged.size();
 }
 
-bool remember_staged_night(StagedNightList &staged, const StagedNight &entry) {
-    for (auto &night : staged) {
-        if (night.sleep_day != entry.sleep_day) continue;
-        night = entry;
-        return true;
+bool remember_staged_night(NightCatalogStagedDates &staged, const NightCatalogStagedDate &entry, bool replace) {
+    if (replace) {
+        for (auto &night : staged) {
+            if (night.sleep_day != entry.sleep_day) continue;
+            night = entry;
+            return true;
+        }
     }
 
     try {
@@ -610,8 +732,7 @@ bool remember_staged_night(StagedNightList &staged, const StagedNight &entry) {
 
 }  // namespace
 
-OperationAdmission NightCatalogStoreService::begin_staging(
-    uint32_t generation) {
+OperationAdmission NightCatalogStoreService::begin_staging(uint32_t generation) {
     if (!layout_ready()) return OperationAdmission::Busy;
     if (!runtime_ || !read_port_ || !range_write_port_ || !write_port_ ||
         !delete_port_ || generation == 0) {
@@ -643,7 +764,8 @@ OperationAdmission NightCatalogStoreService::begin_staging(
 OperationAdmission NightCatalogStoreService::request_stage(
     std::shared_ptr<const NightCatalog> single_night,
     uint32_t generation,
-    const NightCatalog *loaded_sources) {
+    std::shared_ptr<const NightCatalog> loaded_sources, std::shared_ptr<const NightCatalog> previous_date,
+    bool historical_only) {
     if (!runtime_ || !read_port_ || !range_write_port_ || !write_port_ ||
         !delete_port_) {
         return OperationAdmission::Rejected;
@@ -667,13 +789,18 @@ OperationAdmission NightCatalogStoreService::request_stage(
     }
 
     const auto &night = *single_night->record(0);
+    if (pages_ && (!previous_date || previous_date->size() > 1 ||
+        (previous_date->size() && !previous_date->find(night.sleep_day)))) {
+        return reject_staging(generation, "night_catalog_scope_missing");
+    }
+
     const auto *loaded = loaded_sources ? loaded_sources->find(night.sleep_day) : nullptr;
     if (loaded && !loaded->sources_external && loaded->source_revision == night.source_revision &&
         loaded->source_flags == night.source_flags) {
         // The per-night file was read from its final path in this refresh.
         // Only the missing index entry needs to be installed.
         if (!remember_staged_night(runtime_->staged, {night.sleep_day, night.source_revision.value(),
-                                                     night.source_flags, 0, true})) {
+                                                     night.source_flags, 0, true, historical_only}, !pages_)) {
             return reject_staging(generation, "night_catalog_staging_ledger_alloc_failed");
         }
         return OperationAdmission::Accepted;
@@ -681,7 +808,29 @@ OperationAdmission NightCatalogStoreService::request_stage(
 
     reset_operation();
     runtime_->saving = std::move(single_night);
+    runtime_->save_baseline = std::move(previous_date);
+    runtime_->pending_stage.historical_only = historical_only;
     runtime_->phase = NightCatalogStoreRuntime::Phase::PrepareWrite;
+    status_ = {};
+    status_.state = NightCatalogStoreState::Saving;
+    status_.generation = generation;
+    return OperationAdmission::Accepted;
+}
+
+OperationAdmission NightCatalogStoreService::request_install(uint32_t generation) {
+    if (active()) return OperationAdmission::Busy;
+    if (!pages_ || !staging() || !runtime_->staging_ready || runtime_->installing ||
+        !generation || generation != runtime_->staging_generation) {
+        return reject_staging(generation, "night_catalog_install_invalid");
+    }
+
+    reset_operation();
+    if (!runtime_->publication.start_staged(*pages_, std::move(runtime_->staged), materialized_)) {
+        return reject_staging(generation, "night_catalog_staged_publication_failed");
+    }
+
+    runtime_->installing = true;
+    runtime_->phase = NightCatalogStoreRuntime::Phase::PublishMonths;
     status_ = {};
     status_.state = NightCatalogStoreState::Saving;
     status_.generation = generation;
@@ -703,7 +852,7 @@ OperationAdmission NightCatalogStoreService::request_install(
         return reject_staging(generation,
                               "night_catalog_staging_generation_mismatch");
     }
-    if (!compact_index) {
+    if (pages_ || !compact_index) {
         return reject_staging(generation, "night_catalog_install_invalid");
     }
     if (!blocked_layout_sources_unchanged(*compact_index)) {
@@ -747,17 +896,18 @@ OperationAdmission NightCatalogStoreService::request_save(
         return OperationAdmission::Rejected;
     }
     if (active() || staging()) return OperationAdmission::Busy;
+    if (pages_ && !persisted_index) return reject_save(generation, "night_catalog_scope_missing");
     if (!catalog || generation == 0 ||
         (durable_sources_day.valid() && !catalog->find(durable_sources_day))) {
         return reject_save(generation, "night_catalog_save_invalid");
     }
 
     reset_operation();
+    runtime_->save_baseline = persisted_index ? std::move(persisted_index) : stored_;
     if (!blocked_layout_sources_unchanged(*catalog)) {
         return reject_save(generation, "report_layout_night_blocked");
     }
 
-    runtime_->save_baseline = persisted_index ? std::move(persisted_index) : stored_;
     runtime_->durable_sources_day = durable_sources_day;
 
     // Reject dangling references before submitting any persistent writes.
@@ -1175,6 +1325,32 @@ bool NightCatalogStoreService::poll(bool allow_layout_mutation) {
             auto &loader = runtime_->history_loader;
             const bool index = runtime_->phase == NightCatalogStoreRuntime::Phase::LayoutLoadIndex;
             const bool flat = runtime_->phase == NightCatalogStoreRuntime::Phase::LayoutLoadFlat;
+            if (index && pages_) {
+                using Page = NightCatalogPageStorage::State;
+                if (!runtime_->layout_io_started) {
+                    if (!pages_->load(runtime_->layout_day)) {
+                        skip_layout_conflict("report_layout_month_unavailable");
+                    } else runtime_->layout_io_started = true;
+                    return true;
+                }
+                if (pages_->state() == Page::Error) {
+                    skip_layout_conflict("report_layout_month_unavailable");
+                    return true;
+                }
+                if (pages_->state() != Page::Loaded) return pages_->poll();
+
+                const auto &month = *pages_->loaded();
+                runtime_->layout_io_started = false;
+                if (month.removed(runtime_->layout_day)) {
+                    runtime_->layout_parent_depth = 0;
+                    runtime_->layout_park_slot = 0;
+                    runtime_->phase = NightCatalogStoreRuntime::Phase::LayoutParkParent;
+                } else {
+                    runtime_->layout_index = month.records();
+                    runtime_->phase = NightCatalogStoreRuntime::Phase::LayoutLoadRetained;
+                }
+                return true;
+            }
             if (!runtime_->layout_io_started) {
                 if (index && stored_) {
                     runtime_->layout_index = stored_;
@@ -1187,7 +1363,8 @@ bool NightCatalogStoreService::poll(bool allow_layout_mutation) {
                 storage_append_child_path(flat ? runtime_->layout_flat : runtime_->layout_retained,
                                           "sources.bin", path, sizeof(path));
                 const auto admitted = index ? loader.request_load(status_.generation)
-                    : loader.start_load(path, runtime_->layout_day, status_.generation, StorageReadLane::Report);
+                    : loader.start_load(path, runtime_->layout_day, status_.generation, StorageReadLane::Report,
+                                        pages_ ? ReadScope::PreserveWire : ReadScope::Snapshot);
                 if (admitted == OperationAdmission::Busy) return false;
                 if (admitted != OperationAdmission::Accepted) {
                     skip_layout_conflict("report_layout_read_rejected");
@@ -1224,7 +1401,7 @@ bool NightCatalogStoreService::poll(bool allow_layout_mutation) {
                 runtime_->phase = NightCatalogStoreRuntime::Phase::LayoutLoadRetained;
             } else {
                 runtime_->layout_retained_catalog = loader.take_snapshot();
-                loader.forget_media();
+                if (!pages_) loader.forget_media();
                 runtime_->layout_replace_retained = flat;
                 runtime_->phase = flat ? NightCatalogStoreRuntime::Phase::LayoutRestoreIndex
                                       : NightCatalogStoreRuntime::Phase::LayoutCompareScan;
@@ -1365,7 +1542,36 @@ bool NightCatalogStoreService::poll(bool allow_layout_mutation) {
 
         case NightCatalogStoreRuntime::Phase::LayoutRestoreIndex: {
             auto &writer = runtime_->history_loader;
-            if (!runtime_->layout_io_started) {
+            if (pages_ && !runtime_->layout_io_started) {
+                const auto *installed = runtime_->layout_index
+                    ? runtime_->layout_index->find(runtime_->layout_day) : nullptr;
+                if (installed) {
+                    // The pinned monthly decision wins over either layout,
+                    // including a different sources.bin left by a downgrade.
+                    const auto *source = runtime_->layout_retained_catalog->find(runtime_->layout_day);
+                    const bool matches = installed->source_revision == source->source_revision &&
+                                         installed->source_flags == source->source_flags;
+                    if (!matches) runtime_->layout_replace_retained = false;
+                    writer.forget_media();
+                    runtime_->layout_retained_catalog.reset();
+                    runtime_->layout_index.reset();
+                    runtime_->layout_parent_depth = 0;
+                    runtime_->layout_park_slot = 0;
+                    runtime_->phase = matches && !runtime_->layout_equal && !runtime_->layout_replace_retained
+                        ? NightCatalogStoreRuntime::Phase::LayoutDeleteFlat
+                        : NightCatalogStoreRuntime::Phase::LayoutParkParent;
+                    return true;
+                }
+                const auto *unmoved_winner = runtime_->layout_replace_retained ? runtime_->layout_flat : nullptr;
+                if (!pages_->stage_layout_source(*runtime_->layout_retained_catalog, writer.take_preserved_wire(),
+                                                 materialized_.get(), unmoved_winner)) {
+                    skip_layout_conflict("report_layout_index_restore_failed");
+                    return true;
+                }
+                runtime_->layout_io_started = true;
+                runtime_->layout_index.reset();
+                runtime_->layout_retained_catalog.reset();
+            } else if (!runtime_->layout_io_started) {
                 const auto restored = NightCatalogBuilder::upsert_night(
                     *runtime_->layout_index, *runtime_->layout_retained_catalog, runtime_->layout_day);
 
@@ -1383,15 +1589,27 @@ bool NightCatalogStoreService::poll(bool allow_layout_mutation) {
                 runtime_->layout_retained_catalog.reset();
             }
 
-            const bool worked = writer.poll();
-            if (writer.active()) return worked;
-            if (writer.status().state != NightCatalogStoreState::Ready) {
-                skip_layout_conflict(writer.status().error);
-                return true;
+            if (pages_) {
+                using Page = NightCatalogPageStorage::State;
+                if (pages_->state() == Page::Staged) {
+                    if (!pages_->commit()) skip_layout_conflict("report_layout_month_commit_failed");
+                    return true;
+                }
+                if (pages_->state() == Page::Error) {
+                    skip_layout_conflict("report_layout_month_unavailable");
+                    return true;
+                }
+                if (pages_->state() != Page::Ready) return pages_->poll();
+            } else {
+                const bool worked = writer.poll();
+                if (writer.active()) return worked;
+                if (writer.status().state != NightCatalogStoreState::Ready) {
+                    skip_layout_conflict(writer.status().error);
+                    return true;
+                }
+                published_ = stored_ = writer.take_snapshot();
             }
 
-            stored_ = writer.take_snapshot();
-            published_ = stored_;
             writer.forget_media();
             runtime_->layout_io_started = false;
             runtime_->layout_parent_depth = 0;
@@ -1652,7 +1870,53 @@ bool NightCatalogStoreService::poll(bool allow_layout_mutation) {
                 return true;
             }
 
-            if (!runtime_->decoder.begin(runtime_->header, sizeof(runtime_->header))) {
+            if (runtime_->scope == ReadScope::Page && runtime_->file_info.record_count > 31) {
+                fail("night_catalog_load_header_invalid");
+                return true;
+            }
+            if (runtime_->scope == ReadScope::PreserveWire) {
+                runtime_->wire.bytes = LargeByteBuffer::copy_and_freeze(runtime_->header, sizeof(runtime_->header));
+                try {
+                    runtime_->wire_body = std::allocate_shared<StorageWriteBuffers>(
+                        LargeAllocator<StorageWriteBuffers>());
+                } catch (const std::bad_alloc &) {
+                    fail("night_catalog_load_alloc_failed");
+                    return true;
+                }
+                const size_t chunks = runtime_->file_info.body_bytes / (16 * 1024) +
+                    (runtime_->file_info.body_bytes % (16 * 1024) != 0);
+                if (!runtime_->wire.bytes || !runtime_->wire_body || !runtime_->wire_body->allocate(chunks)) {
+                    fail("night_catalog_load_alloc_failed");
+                    return true;
+                }
+                runtime_->wire.buffers = runtime_->wire_body;
+            }
+            if (runtime_->scope == ReadScope::LegacyDirectory) {
+                runtime_->months.start_directory(runtime_->file_info, std::move(runtime_->directory_store));
+            } else if (runtime_->scope == ReadScope::LegacyMonth) {
+                if (legacy_directory_->size_ != runtime_->read_file_size ||
+                    legacy_directory_->modified_ != runtime_->read_modified) {
+                    legacy_directory_.reset();
+                    fail("night_catalog_legacy_directory_stale");
+                    return true;
+                }
+
+                if (!runtime_->months.select(runtime_->file_info, *legacy_directory_, runtime_->selected_month)) {
+                    auto empty = NightCatalogBuilder::build({});
+                    if (!empty) fail("night_catalog_load_alloc_failed");
+                    else finish_load(std::move(empty));
+                    return true;
+                }
+            } else if (runtime_->uses_month_input()) {
+                if (runtime_->scope == ReadScope::Snapshot) {
+                    runtime_->legacy_index = NightCatalog::create();
+                    if (!runtime_->legacy_index) {
+                        fail("night_catalog_load_alloc_failed");
+                        return true;
+                    }
+                }
+                runtime_->months.start(runtime_->file_info);
+            } else if (!runtime_->decoder.begin_page(runtime_->file_info, nullptr, runtime_->scope == ReadScope::Page)) {
                 fail(runtime_->decoder.allocation_failed()
                      ? "night_catalog_load_alloc_failed" : "night_catalog_load_decode_failed");
                 return true;
@@ -1663,7 +1927,60 @@ bool NightCatalogStoreService::poll(bool allow_layout_mutation) {
         }
 
         case NightCatalogStoreRuntime::Phase::SubmitBody: {
-            if (runtime_->read_offset == runtime_->file_info.body_bytes) {
+            if (runtime_->uses_month_input()) {
+                using State = NightCatalogMonthInput::State;
+                auto &months = runtime_->months;
+                if (const auto *row = months.unchecked_summary()) {
+                    if (runtime_->retained_read) {
+                        read_port_->release_handle();
+                        runtime_->retained_read = false;
+                    }
+
+                    ReportCalendarLookup result;
+                    const bool worked = poll_report_calendar_lookup(runtime_->calendar_metadata, row->day,
+                        row->revision, status_.generation, runtime_->read_lane, result);
+
+                    if (result == ReportCalendarLookup::Pending) return worked;
+                    if (result == ReportCalendarLookup::Failed) {
+                        const auto *error = runtime_->calendar_metadata.status().error;
+                        fail(error[0] ? error : "night_catalog_calendar_metadata_read_failed");
+                    } else months.finish_summary(result == ReportCalendarLookup::Visible);
+                    return true;
+                }
+
+                if (months.state() == State::Month) {
+                    if (runtime_->scope == ReadScope::LegacyMonths) return false;
+                    if (runtime_->scope == ReadScope::LegacyMonth) {
+                        finish_load(months.take_month());
+                        return true;
+                    }
+                    if (!runtime_->legacy_index->append_block(months.take_month())) {
+                        fail("night_catalog_load_alloc_failed");
+                    }
+                    return true;
+                }
+                if (months.state() == State::End) {
+                    if (runtime_->scope == ReadScope::LegacyDirectory) {
+                        auto dir = months.take_directory();
+                        dir->size_ = runtime_->read_file_size;
+                        dir->modified_ = runtime_->read_modified;
+                        legacy_directory_ = std::move(dir);
+                    }
+                    if (!runtime_->legacy_index) {
+                        reset_operation();
+                        runtime_->phase = NightCatalogStoreRuntime::Phase::Ready;
+                        status_.state = NightCatalogStoreState::Ready;
+                    } else {
+                        finish_load(std::move(runtime_->legacy_index));
+                    }
+                    return true;
+                }
+                if (months.state() != State::Read) {
+                    fail(months.state() == State::NoMemory
+                         ? "night_catalog_load_alloc_failed" : "night_catalog_load_decode_failed");
+                    return true;
+                }
+            } else if (runtime_->read_offset == runtime_->file_info.body_bytes) {
                 finish_load(runtime_->decoder.take_result());
                 return true;
             }
@@ -1673,6 +1990,11 @@ bool NightCatalogStoreService::poll(bool allow_layout_mutation) {
             command.offset = NightCatalogFileCodec::HeaderBytes + runtime_->read_offset;
             command.length = std::min<size_t>(16 * 1024,
                 runtime_->file_info.body_bytes - runtime_->read_offset);
+            if (runtime_->uses_month_input()) {
+                const auto range = runtime_->months.range();
+                command.offset = range.offset;
+                command.length = range.length;
+            }
             command.retain_handle = true;
             command.lane = runtime_->read_lane;
             command.generation = status_.generation;
@@ -1686,6 +2008,7 @@ bool NightCatalogStoreService::poll(bool allow_layout_mutation) {
             }
 
             runtime_->read_ticket = submission.ticket;
+            runtime_->retained_read = true;
             runtime_->read_length = command.length;
             runtime_->phase = NightCatalogStoreRuntime::Phase::WaitBody;
             return true;
@@ -1720,8 +2043,25 @@ bool NightCatalogStoreService::poll(bool allow_layout_mutation) {
             const auto read = read_port_->view_prepared(runtime_->prepared);
             if (read.state == PreparedByteReadState::Retry) return false;
 
-            const bool accepted = read.valid() && read.length == runtime_->read_length &&
-                runtime_->decoder.append(read.data, read.length);
+            if (!read.valid() || read.length != runtime_->read_length) {
+                fail("night_catalog_load_body_failed");
+                return true;
+            }
+            if (runtime_->uses_month_input()) {
+                runtime_->months.accept(read.data, read.length);
+                read_port_->release_prepared(runtime_->prepared);
+                runtime_->prepared = {};
+                runtime_->phase = NightCatalogStoreRuntime::Phase::SubmitBody;
+                return true;
+            }
+            const bool accepted = runtime_->decoder.append(read.data, read.length);
+            if (accepted && runtime_->scope == ReadScope::PreserveWire) {
+                auto *slot = runtime_->wire_body->append();
+                if (!slot || !(*slot = LargeByteBuffer::copy_and_freeze(read.data, read.length))) {
+                    fail("night_catalog_load_alloc_failed");
+                    return true;
+                }
+            }
             read_port_->release_prepared(runtime_->prepared);
             runtime_->prepared = {};
             if (!accepted) {
@@ -1750,8 +2090,14 @@ bool NightCatalogStoreService::poll(bool allow_layout_mutation) {
                 auto &loader = runtime_->history_loader;
                 if (!runtime_->history_sources_requested) {
                     loader.begin(*read_port_);
-                    const auto admitted = loader.request_load_night(
-                        runtime_->history_sources_day, status_.generation);
+                    const auto &baseline = runtime_->save_baseline ? runtime_->save_baseline : stored_;
+                    const auto *old = baseline ? baseline->find(runtime_->history_sources_day) : nullptr;
+                    if (!old) {
+                        fail("night_catalog_history_sources_unavailable");
+                        return true;
+                    }
+
+                    const auto admitted = loader.request_load_night(*old, status_.generation);
                     if (admitted == OperationAdmission::Busy) return false;
                     if (admitted != OperationAdmission::Accepted) {
                         fail("night_catalog_history_sources_read_rejected");
@@ -1794,7 +2140,8 @@ bool NightCatalogStoreService::poll(bool allow_layout_mutation) {
             }
 
             const auto &baseline = runtime_->save_baseline ? runtime_->save_baseline : stored_;
-            while ((!runtime_->staging || runtime_->installing) && baseline &&
+            while ((!runtime_->staging || runtime_->installing ||
+                    (pages_ && runtime_->save_baseline && !sources_stored(*runtime_->saving->record(0)))) && baseline &&
                    runtime_->history_record < baseline->size()) {
                 const auto &old = *baseline->record(runtime_->history_record++);
                 if (!old.unresolved_history) continue;
@@ -1840,7 +2187,7 @@ bool NightCatalogStoreService::poll(bool allow_layout_mutation) {
                         return true;
                     }
 
-                    StagedNight &staged = runtime_->staged[staged_index];
+                    auto &staged = runtime_->staged[staged_index];
                     if (staged.installed) {
                         record = nullptr;
                         continue;
@@ -1853,7 +2200,7 @@ bool NightCatalogStoreService::poll(bool allow_layout_mutation) {
                     }
 
                     char scratch[AC_STORAGE_PATH_MAX] = {};
-                    if (!staged_path(staged.sleep_day, scratch,
+                    if (!NightCatalogStagedDate::scratch_path(staged.sleep_day, scratch,
                                      sizeof(scratch))) {
                         fail("night_catalog_staging_path_invalid");
                         return true;
@@ -1900,7 +2247,7 @@ bool NightCatalogStoreService::poll(bool allow_layout_mutation) {
                     return true;
                 }
 
-                if (!staged_path(record->sleep_day, runtime_->path,
+                if (!NightCatalogStagedDate::scratch_path(record->sleep_day, runtime_->path,
                                  sizeof(runtime_->path))) {
                     fail("night_catalog_staging_path_invalid");
                     return true;
@@ -1938,6 +2285,10 @@ bool NightCatalogStoreService::poll(bool allow_layout_mutation) {
                         *runtime_->saving, record->sleep_day);
                     runtime_->write_kind = StoreWriteKind::SaveSource;
                 } else {
+                    if (pages_) {
+                        start_month_publication();
+                        return true;
+                    }
                     // The streamed index remains private until every sources
                     // file is saved, then becomes the commit point.
                     if (!runtime_->index_stage_complete) {
@@ -2066,7 +2417,7 @@ bool NightCatalogStoreService::poll(bool allow_layout_mutation) {
                     return true;
                 }
 
-                if (!remember_staged_night(runtime_->staged, runtime_->pending_stage)) {
+                if (!remember_staged_night(runtime_->staged, runtime_->pending_stage, !pages_)) {
                     fail("night_catalog_staging_ledger_alloc_failed");
                     return true;
                 }
@@ -2106,20 +2457,19 @@ bool NightCatalogStoreService::poll(bool allow_layout_mutation) {
                 return true;
             }
 
-            runtime_->index_stage_touched = false;
-            published_ = runtime_->index;
-            stored_ = published_;
-            const bool installed_staging = runtime_->installing;
-            reset_operation();
-            if (installed_staging) {
-                missing_first_ = missing_last_ = {};
-                runtime_->cleanup_pending = false;
-                runtime_->staging_root_clean = true;
-                clear_staging();
-            }
-            runtime_->phase = NightCatalogStoreRuntime::Phase::Ready;
-            status_.state = NightCatalogStoreState::Ready;
-            status_.error[0] = '\0';
+            finish_index_save();
+            return true;
+        }
+
+        case NightCatalogStoreRuntime::Phase::PublishMonths: {
+            using State = NightCatalogPublication::State;
+            auto &publication = runtime_->publication;
+            if (publication.state() == State::Failed) {
+                const char *error = publication.error();
+                fail(error[0] ? error : "night_catalog_month_save_failed");
+            } else if (publication.state() == State::Done) finish_index_save();
+            else if (publication.state() == State::Prepared) publication.commit();
+            else return publication.poll();
             return true;
         }
 
@@ -2304,6 +2654,7 @@ void NightCatalogStoreService::cancel() {
 void NightCatalogStoreService::forget_media() {
     missing_first_ = missing_last_ = {};
     cancel();
+    if (runtime_) runtime_->accepted_wire.reset();
 
     if (runtime_) runtime_->layout_ready = false;
     layout_issues_building_.reset();
@@ -2315,6 +2666,7 @@ void NightCatalogStoreService::forget_media() {
     }
 
     stored_.reset();
+    legacy_directory_.reset();
     published_.reset();
     status_ = {};
 }

@@ -9,6 +9,25 @@
 
 namespace aircannect {
 
+bool report_calendar_saved_night_visible(SourceRevision revision,
+                                         const ReportSignalStoreCatalogRecord &saved) {
+    constexpr uint8_t summary = NIGHT_CATALOG_SOURCE_SUMMARY_FALLBACK | NIGHT_CATALOG_SOURCE_SUMMARY_EXPIRED;
+    return !(saved.flags & REPORT_SIGNAL_STORE_NIGHT_TIME_UNRESOLVED) &&
+        ((saved.source_flags & ~summary) || saved.source_revision != revision);
+}
+
+bool report_calendar_night_visible(const NightCatalogRecord &night,
+                                   const ReportSignalStoreCatalog *store, bool *needs_metadata) {
+    if (needs_metadata) *needs_metadata = false;
+    if (night.unresolved_history) return false;
+    if ((night.source_flags & ~NIGHT_CATALOG_SOURCE_SUMMARY_EXPIRED) != NIGHT_CATALOG_SOURCE_SUMMARY_FALLBACK ||
+        night.session_count || night.metrics.valid_mask) return true;
+
+    const auto *stored = store ? store->find(night.sleep_day) : nullptr;
+    if (needs_metadata) *needs_metadata = !stored;
+    return stored && report_calendar_saved_night_visible(night.source_revision, *stored);
+}
+
 ReportSignalStoreCatalogRecord ReportSignalStoreCatalogBuilder::project(
     const ReportSignalStoreMetadata &input) {
     ReportSignalStoreCatalogRecord record;

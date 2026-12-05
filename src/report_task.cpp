@@ -15,6 +15,7 @@
 #include "large_scratch_array.h"
 #include "night_catalog_builder.h"
 #include "night_catalog_capture.h"
+#include "night_catalog_page_storage.h"
 #include "report_catalog_changes.h"
 #include "report_fallback_artifact.h"
 #include "report_generation_cleanup.h"
@@ -1102,7 +1103,7 @@ struct ReportTask::Runtime {
         if (capture_sources_pending) return false;
 
         const auto admitted = capture_sources.request_load_night(
-            night->sleep_day, catalog_generation);
+            *night, catalog_generation);
         if (admitted == OperationAdmission::Accepted) {
             capture_sources_pending = true;
             capture_sources_revision = night->source_revision;
@@ -2190,7 +2191,7 @@ struct ReportTask::Runtime {
 
                 if (current && current->sources_external && !rebuild_previous_sources) {
                     const auto admission = catalog_store.request_load_night(
-                        selected.sleep_day, rebuild.generation);
+                        *current, rebuild.generation);
                     if (admission == OperationAdmission::Accepted) {
                         rebuild_previous_index = ReportArtifactKey::result(
                             current->sleep_day, current->source_revision);
@@ -2931,6 +2932,7 @@ struct ReportTask::Runtime {
             period_service.clear_cache();
             catalog_refresh.cancel();
             catalog_store.forget_media();
+            catalog_pages.forget_media();
             saved_summary_checked = false;
             capture_sources.forget_media();
             summary_acquisition.cancel();
@@ -3024,6 +3026,7 @@ struct ReportTask::Runtime {
     ReportSummaryAcquisition summary_acquisition;
     ReportSpoolAvailabilityProbe spool_availability_probe;
     NightCatalogRefreshService catalog_refresh;
+    NightCatalogPageStorage catalog_pages;
     NightCatalogStoreService catalog_store;
     NightCatalogStoreService capture_sources;
     ReportSignalStoreCatalogLoadService store_catalog_loader;
@@ -3268,6 +3271,7 @@ bool ReportTask::begin(StorageReadPort &read_port,
 #endif
 
     runtime_->catalog_refresh.begin(scan_port, read_port);
+    runtime_->catalog_pages.begin(read_port, write_port);
     runtime_->catalog_store.begin(
         read_port, range_write_port, write_port, delete_port);
     if (path_port) runtime_->catalog_store.configure_layout(scan_port, *path_port);
@@ -3284,7 +3288,8 @@ bool ReportTask::begin(StorageReadPort &read_port,
         runtime_->generation_cleanup.begin(read_port, scan_port, *delete_port, &write_port);
         if (path_port) runtime_->generation_cleanup.oximetry().begin(runtime_->oximetry_archive,
             scan_port, read_port, range_write_port, write_port, *delete_port, *path_port);
-        runtime_->date_repair.begin(read_port, write_port, range_write_port, scan_port, *delete_port);
+        runtime_->date_repair.begin(read_port, write_port, range_write_port, scan_port, *delete_port,
+                                    &runtime_->catalog_pages);
     }
     runtime_->engine.begin(read_port, write_port, spool_port, range_write_port);
     runtime_->store_catalog = ReportSignalStoreCatalogBuilder::build(

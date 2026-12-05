@@ -27,6 +27,13 @@ struct ReportSignalStoreCatalogRecord {
 using ReportSignalStoreCatalogInput = ReportSignalStoreMetadata;
 
 class ReportSignalStoreCatalogBuilder;
+class ReportSignalStoreCatalog;
+
+bool report_calendar_night_visible(const NightCatalogRecord &night,
+                                   const ReportSignalStoreCatalog *store,
+                                   bool *needs_metadata = nullptr);
+bool report_calendar_saved_night_visible(SourceRevision summary,
+                                         const ReportSignalStoreCatalogRecord &saved);
 
 class ReportSignalStoreCatalog {
 public:

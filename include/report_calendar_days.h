@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "large_allocator.h"
+#include "calendar_utils.h"
 #include "sleep_day_id.h"
 
 namespace aircannect {
@@ -13,6 +14,7 @@ namespace aircannect {
 struct ReportCalendarDays {
     struct Block { int32_t key; uint32_t bits; };
     std::vector<Block, LargeAllocator<Block>> blocks;
+    size_t size() const { return count_; }
 
     auto locate(int32_t key) const {
         return std::lower_bound(blocks.begin(), blocks.end(), key,
@@ -30,9 +32,29 @@ struct ReportCalendarDays {
         const auto bit = 1u << (day.epoch_days() & 31);
         auto it = blocks.begin() + (locate(key) - blocks.cbegin());
         if (it == blocks.end() || it->key != key) {
-            if (present) blocks.insert(it, {key, bit});
-        } else if (present) it->bits |= bit;
-        else if (!(it->bits &= ~bit)) blocks.erase(it);
+            if (present) {
+                blocks.insert(it, {key, bit});
+                ++count_;
+            }
+        } else if (present && !(it->bits & bit)) {
+            it->bits |= bit;
+            ++count_;
+        } else if (!present && (it->bits & bit)) {
+            if (!(it->bits &= ~bit)) blocks.erase(it);
+            --count_;
+        }
+    }
+
+    void set_month_days(unsigned year, unsigned month, uint32_t affected, uint32_t visible) {
+        const auto first = calendar_days_from_civil(year, month, 1);
+        while (affected) {
+            const auto offset = __builtin_ctz(affected);
+            const auto bit = uint32_t(1) << offset;
+            SleepDayId day;
+            SleepDayId::from_epoch_days(first + offset, day);
+            set(day, visible & bit);
+            affected &= ~bit;
+        }
     }
 
     SleepDayId nearest(int32_t epoch, bool forward) const {
@@ -54,6 +76,9 @@ struct ReportCalendarDays {
         SleepDayId::from_epoch_days(it->key * 32 + offset, result);
         return result;
     }
+
+private:
+    size_t count_ = 0;
 };
 
 }  // namespace aircannect

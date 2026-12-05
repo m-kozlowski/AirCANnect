@@ -736,7 +736,7 @@ bool ReportEngine::start_build(
         const auto *night = catalog_->find(active_request_.artifact.sleep_day);
         if (night->sources_external) {
             const OperationAdmission admitted = sources_loader_.request_load_night(
-                night->sleep_day, active_request_.ticket.generation,
+                *night, active_request_.ticket.generation,
                 read_lane(active_request_.priority));
 
             if (admitted == OperationAdmission::Rejected) {

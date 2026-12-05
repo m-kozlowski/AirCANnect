@@ -1,6 +1,7 @@
 #include "report_date_repair.h"
 
 #include <algorithm>
+#include <new>
 #include <string>
 #include <vector>
 #include <stdio.h>
@@ -10,6 +11,7 @@
 #include "little_endian.h"
 #include "night_catalog_builder.h"
 #include "night_catalog_file.h"
+#include "night_catalog_page_storage.h"
 #include "night_catalog_store_service.h"
 #include "report_fallback_artifact.h"
 #include "report_signal_store.h"
@@ -85,10 +87,22 @@ struct ReportDateRepairService::Runtime {
     StorageRangeWritePort *ranges = nullptr;
     StorageScanPort *scans = nullptr;
     StorageDeletePort *deletes = nullptr;
+    NightCatalogPageStorage *pages = nullptr;
+    bool monthly = false;
 
     // Accepted sources and the complete batch plan
     ReportDateRepairStatus status;
     std::shared_ptr<const NightCatalog> catalog;
+    std::shared_ptr<const ReportSignalStoreCatalog> store;
+    std::shared_ptr<const NightCatalog> corrected;
+    NightCatalogRemovedDates removed_dates;
+    NightCatalogPublication publication;
+    NightCatalogPageCursor month_cursor;
+    NightCatalogStoreService pinned_sources;
+    size_t pin_index = 0;
+    bool pin_requested = false;
+    NightCatalogHead journal_head;
+    bool installing_head = false;
     std::shared_ptr<const StorageScanSnapshot> scan;
     Items<RepairFile> files;
     Items<std::string> scan_roots;
@@ -136,6 +150,7 @@ struct ReportDateRepairService::Runtime {
 
     bool fail(const char *error) {
         if (status.state == ReportDateRepairState::CheckingJournal) status.durable = true;
+        if (!status.durable) publication.cancel();
         copy_cstr(status.error, sizeof(status.error), error);
         status.state = ReportDateRepairState::Failed;
         return false;
@@ -150,6 +165,9 @@ struct ReportDateRepairService::Runtime {
         Items<RepairFile>().swap(files);
         Items<std::string>().swap(scan_roots);
         catalog.reset();
+        store.reset();
+        NightCatalogRemovedDates().swap(removed_dates);
+        corrected.reset();
         plan.reset();
         return true;
     }
@@ -461,18 +479,23 @@ struct ReportDateRepairService::Runtime {
         if (candidates.empty()) {
             Items<RepairFile>().swap(files);
             catalog.reset();
+            store.reset();
             status.state = ReportDateRepairState::Preview;
             return true;
         }
 
-        auto updated = catalog;
+        auto updated = monthly ? NightCatalogBuilder::build({}) : catalog;
+        if (!updated) return fail("date_repair_catalog_alloc");
         std::string text;
 
         // Remove old unresolved entries together before inserting corrected days.
         // This avoids overwriting a source in a chain such as 20 -> 19 -> 18.
         for (const auto &item : candidates) {
-            const auto *old = updated->find(item.day);
-            if (old && old->unresolved_history) updated = NightCatalogBuilder::without_night(*updated, item.day);
+            const auto *old = catalog->find(item.day);
+            if (!old || !old->unresolved_history) continue;
+
+            if (monthly) removed_dates.push_back(item.day);
+            else updated = NightCatalogBuilder::without_night(*updated, item.day);
             if (!updated) return fail("date_repair_catalog_alloc");
         }
 
@@ -489,6 +512,7 @@ struct ReportDateRepairService::Runtime {
 
             const auto day = repaired->record(0)->sleep_day;
             const auto *current = updated->find(day);
+            if (monthly && !current) current = catalog->find(day);
             const bool occupied_file = std::find(retained_sources.begin(), retained_sources.end(), day) != retained_sources.end();
             const bool collision = occupied_file || (current && !current->unresolved_history &&
                 (current->source_flags & (NIGHT_CATALOG_SOURCE_EDF | NIGHT_CATALOG_SOURCE_SPOOL_FALLBACK |
@@ -611,15 +635,72 @@ struct ReportDateRepairService::Runtime {
                 jobs.push_back(std::move(remove));
             }
         }
-        auto index = NightCatalogBuilder::index(*updated);
-        auto bytes = index ? NightCatalogFileCodec::encode(*index) : nullptr;
-        if (!bytes) return fail("date_repair_index_encode");
+        if (monthly) {
+            corrected = std::move(updated);
+        } else {
+            auto index = NightCatalogBuilder::index(*updated);
+            auto bytes = index ? NightCatalogFileCodec::encode(*index) : nullptr;
+            if (!bytes) return fail("date_repair_index_encode");
 
-        add(NIGHT_CATALOG_STORE_PATH, NIGHT_CATALOG_STORE_PATH, bytes->size(), bytes);
+            add(NIGHT_CATALOG_STORE_PATH, NIGHT_CATALOG_STORE_PATH, bytes->size(), bytes);
+        }
+
         description = LargeByteBuffer::copy_and_freeze(reinterpret_cast<const uint8_t *>(text.data()), text.size());
         status.candidates = candidates.size();
         Items<RepairFile>().swap(files);
         planned = true;
+        return true;
+    }
+
+    // Explicit repair may inspect history, but only candidates and their
+    // destinations participate in the transaction. A normal, healthy month
+    // is released before requesting the next one.
+    bool collect_month() {
+        using Cursor = NightCatalogPageCursor::State;
+        if (month_cursor.state() == Cursor::Idle) {
+            if (!month_cursor.start(*pages)) return fail("date_repair_index_unavailable");
+        }
+        if (month_cursor.state() == Cursor::Failed) return fail("date_repair_month_read");
+        auto month = month_cursor.take();
+        if (!month) return month_cursor.poll();
+
+        for (size_t i = 0; i < month->size(); ++i) {
+            const auto &row = *month->record(i);
+            if (row.unresolved_history) {
+                auto &item = candidate(row.sleep_day);
+                const auto *known = item.catalog ? item.catalog->find(row.sleep_day) : nullptr;
+                if (!known || known->sources_external || !row.sources_external ||
+                    known->source_revision != row.source_revision || known->source_flags != row.source_flags) {
+                    item.catalog = NightCatalogBuilder::select_night(*month, row.sleep_day);
+                    if (!item.catalog) return fail("date_repair_catalog_alloc");
+                }
+            } else if (std::none_of(candidates.begin(), candidates.end(), [&](const Candidate &c) {
+                const int distance = c.day.epoch_days() - row.sleep_day.epoch_days();
+                return distance == 0 || distance == 1;
+            })) continue;
+
+            catalog = NightCatalogBuilder::upsert_night(*catalog, *month, row.sleep_day);
+            if (!catalog) return fail("date_repair_catalog_alloc");
+        }
+        return true;
+    }
+
+    bool hydrate_candidate() {
+        auto &item = candidates[pin_index];
+        const auto *row = item.catalog ? item.catalog->find(item.day) : nullptr;
+        if (!row || !row->sources_external || !row->revision_sources) { ++pin_index; return true; }
+        if (!pin_requested) {
+            const auto result = pinned_sources.request_load_night(*row, 1, StorageReadLane::Maintenance);
+            if (result == OperationAdmission::Busy) return false;
+            if (result != OperationAdmission::Accepted) return fail("date_repair_source_unavailable");
+            pin_requested = true;
+        }
+        if (pinned_sources.active()) return pinned_sources.poll();
+        auto source = pinned_sources.take_snapshot();
+        if (!source) return fail("date_repair_source_unavailable");
+        item.catalog = std::move(source);
+        ++pin_index;
+        pin_requested = false;
         return true;
     }
 
@@ -738,6 +819,11 @@ struct ReportDateRepairService::Runtime {
             if (extra_size) job.extra = LargeByteBuffer::copy_and_freeze(loaded->data() + offset, extra_size);
             if (extra_size && !job.extra) return fail("date_repair_journal_alloc");
             offset += extra_size;
+            if (job.target == NightCatalogHead::Path &&
+                (i + 1 != count || !job.source.empty() || job.size != NightCatalogHead::WireBytes ||
+                 job.extra || !journal_head.open(job.prefix))) {
+                return fail("date_repair_index_journal");
+            }
             jobs.push_back(std::move(job));
         }
 
@@ -765,6 +851,42 @@ struct ReportDateRepairService::Runtime {
         const std::string archived = numbered(batch, "originals", cursor);
         const std::string target = backup ? archived : job.target;
         if ((backup && job.source.empty()) || (!backup && job.target.empty())) return true;
+        if (!backup && job.target == NightCatalogHead::Path) {
+            using Page = NightCatalogPageStorage::State;
+            using Publication = NightCatalogPublication::State;
+            if (!pages) return fail("date_repair_index_unavailable");
+            if (publication.state() == Publication::Prepared) {
+                if (!publication.commit()) return fail("date_repair_index_write");
+                return false;
+            }
+            if (publication.state() == Publication::Commit) {
+                publication.poll();
+                return false;
+            }
+            if (publication.state() == Publication::Done) return true;
+            if (publication.state() == Publication::Failed) return fail("date_repair_index_write");
+
+            // After a restart the journal owns the accepted head, not an
+            // in-memory transaction. The old head is visible until this write.
+            if (pages->state() == Page::Error) return fail("date_repair_index_write");
+            if (pages->state() == Page::Head || pages->state() == Page::Availability ||
+                pages->state() == Page::WriteHead) {
+                pages->poll();
+                return false;
+            }
+            if (installing_head) {
+                installing_head = false;
+                return pages->state() == Page::Ready || fail("date_repair_index_write");
+            }
+
+            const auto admitted = pages->resume_prepared(journal_head, 1);
+            if (admitted == OperationAdmission::Busy) return false;
+            if (admitted != OperationAdmission::Accepted) {
+                return fail("date_repair_index_journal");
+            }
+            installing_head = true;
+            return false;
+        }
         if (!backup && job.remove) {
             if (!delete_id) {
                 if (!read(target, 1)) return false;
@@ -893,10 +1015,32 @@ struct ReportDateRepairService::Runtime {
             return true;
         }
         if (status.state == State::Planning) {
+            if (monthly && month_cursor.state() != NightCatalogPageCursor::State::End) return collect_month();
+            if (monthly && pin_index < candidates.size()) return hydrate_candidate();
             if (planned) return prepare_copy_headers();
             return plan_repairs();
         }
         if (status.state == State::SavingPlan) {
+            if (!plan) {
+                using Publication = NightCatalogPublication::State;
+                if (publication.state() == Publication::Failed) return fail("date_repair_stage_month");
+                if (publication.state() == Publication::Idle) {
+                    if (!publication.start(*pages, corrected, std::move(removed_dates), store))
+                        return fail("date_repair_stage_month");
+                    return true;
+                }
+                if (publication.state() != Publication::Done && publication.state() != Publication::Prepared) {
+                    return publication.poll();
+                }
+                if (publication.state() == Publication::Prepared) {
+                    const auto &head = pages->prepared_head().bytes();
+                    if (!head) return fail("date_repair_stage_head");
+                    add("", NightCatalogHead::Path, head->size(), head);
+                }
+                if (!encode_plan()) return false;
+                corrected.reset();
+                store.reset();
+            }
             // The old active journal remains authoritative until the new plan
             // is durable. No original bytes are copied before this switch.
             if (save_stage == 0) {
@@ -949,19 +1093,30 @@ ReportDateRepairService::ReportDateRepairService() : runtime_(new Runtime) {}
 ReportDateRepairService::~ReportDateRepairService() { cancel(); }
 
 void ReportDateRepairService::begin(StorageReadPort &reads, StorageAtomicWritePort &writes,
-    StorageRangeWritePort &ranges, StorageScanPort &scans, StorageDeletePort &deletes) {
+    StorageRangeWritePort &ranges, StorageScanPort &scans, StorageDeletePort &deletes,
+    NightCatalogPageStorage *pages) {
     auto &r = *runtime_;
     r.reads = &reads;
     r.writes = &writes;
     r.ranges = &ranges;
     r.scans = &scans;
     r.deletes = &deletes;
+    r.pages = pages;
     r.status.state = ReportDateRepairState::CheckingJournal;
 }
 
-bool ReportDateRepairService::start(std::shared_ptr<const NightCatalog> catalog) {
+bool ReportDateRepairService::start(std::shared_ptr<const NightCatalog> legacy) {
+    return legacy && start_preview(std::move(legacy), {});
+}
+
+bool ReportDateRepairService::start_months(std::shared_ptr<const ReportSignalStoreCatalog> store) {
+    return runtime_->pages && start_preview({}, std::move(store));
+}
+
+bool ReportDateRepairService::start_preview(std::shared_ptr<const NightCatalog> legacy,
+                                           std::shared_ptr<const ReportSignalStoreCatalog> store) {
     auto &r = *runtime_;
-    if (!catalog || active() || (r.status.durable && r.status.state != ReportDateRepairState::Complete) ||
+    if (active() || (r.status.durable && r.status.state != ReportDateRepairState::Complete) ||
         !r.journal_checked || !r.deletes) return false;
 
     cancel();
@@ -969,9 +1124,16 @@ bool ReportDateRepairService::start(std::shared_ptr<const NightCatalog> catalog)
     r.loaded.reset();
     r.read_position = 0;
     r.missing = false;
-    r.catalog = std::move(catalog);
+    r.monthly = !legacy;
+    if (r.monthly) r.pinned_sources.begin(*r.reads);
+    r.catalog = r.monthly ? NightCatalogBuilder::build({}) : std::move(legacy);
+    if (!r.catalog) return false;
+    r.store = std::move(store);
+    r.removed_dates.clear();
+    r.corrected.reset();
     r.candidates.clear();
     r.jobs.clear();
+    r.plan.reset();
     r.description.reset();
     r.retained_sources.clear();
     r.files.clear();
@@ -995,7 +1157,7 @@ bool ReportDateRepairService::start(std::shared_ptr<const NightCatalog> catalog)
 bool ReportDateRepairService::apply() {
     auto &r = *runtime_;
     if (r.status.state != ReportDateRepairState::Preview || !r.status.candidates ||
-        r.batch == UINT32_MAX || !r.encode_plan()) return false;
+        r.batch == UINT32_MAX || (!r.monthly && !r.encode_plan())) return false;
     ++r.batch;
     r.save_stage = 0;
     r.cursor = 0;
@@ -1026,6 +1188,14 @@ const char *report_date_repair_state_name(ReportDateRepairState state) {
 
 void ReportDateRepairService::cancel() {
     auto &r = *runtime_;
+    r.month_cursor.reset();
+    r.journal_head = {};
+    r.pinned_sources.forget_media();
+    r.pin_index = 0;
+    r.pin_requested = false;
+    r.publication.cancel();
+    if (r.pages && r.installing_head) r.pages->forget_media();
+    r.installing_head = false;
     r.completed_write = {};
     r.completed_range = {};
     if (r.read_ticket.valid()) r.reads->abandon(r.read_ticket);
@@ -1040,5 +1210,21 @@ void ReportDateRepairService::cancel() {
     r.range_ticket = {};
     r.scan_ticket = {};
     r.delete_id = 0;
+}
+
+void ReportDateRepairService::forget_media() {
+    auto &r = *runtime_;
+    if (!r.reads) return;
+    auto &reads = *r.reads;
+    auto &writes = *r.writes;
+    auto &ranges = *r.ranges;
+    auto &scans = *r.scans;
+    auto &deletes = *r.deletes;
+    auto *pages = r.pages;
+
+    cancel();
+    r.~Runtime();
+    new (&r) Runtime;
+    begin(reads, writes, ranges, scans, deletes, pages);
 }
 } // namespace aircannect

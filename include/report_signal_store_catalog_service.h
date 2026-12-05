@@ -10,6 +10,13 @@
 
 namespace aircannect {
 
+// Only for an empty Summary without a resident projection. A read failure
+// cannot establish absence for a published calendar.
+enum class ReportCalendarLookup { Pending, Visible, Hidden, Failed };
+bool poll_report_calendar_lookup(ReportSignalStoreMetadataLoader &loader, SleepDayId day,
+                                 SourceRevision revision, uint32_t generation, StorageReadLane lane,
+                                 ReportCalendarLookup &result);
+
 enum class ReportSignalStoreCatalogLoadState : uint8_t {
     Idle,
     Loading,

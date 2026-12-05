@@ -741,7 +741,7 @@ std::shared_ptr<const NightCatalog> NightCatalogRefreshService::pending_night() 
 OperationAdmission NightCatalogRefreshService::stage_pending_night(NightCatalogStoreService &store) const {
     if (!runtime_ || !runtime_->pending_night) return OperationAdmission::Rejected;
     return store.request_stage(runtime_->pending_night, status_.generation,
-                               runtime_->pending_saved_sources.get());
+                               runtime_->pending_saved_sources);
 }
 
 bool NightCatalogRefreshService::accept_night() {
@@ -1577,7 +1577,9 @@ bool load_previous_sources(NightCatalogRefreshRuntime &runtime,
     if (runtime.previous_sources) return true;
     auto &loader = runtime.previous_source_loader;
     if (!runtime.previous_sources_requested) {
-        const auto admission = loader.request_load_night(day, generation);
+        const auto *indexed = runtime.previous_catalog ? runtime.previous_catalog->find(day) : nullptr;
+        const auto admission = indexed ? loader.request_load_night(*indexed, generation)
+                                       : loader.request_load_night(day, generation);
         if (admission == OperationAdmission::Busy) return false;
         if (admission != OperationAdmission::Accepted) {
             error = "night_catalog_previous_sources_read_rejected";
