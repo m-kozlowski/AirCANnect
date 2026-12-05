@@ -4,6 +4,7 @@
 
 #include <limits.h>
 #include <new>
+#include <optional>
 #include <stdio.h>
 #include <string.h>
 #include <vector>
@@ -219,6 +220,18 @@ struct EdfRecorderManager::ColdState {
     uint32_t stream_block_ms = 0;
     bool stream_loss_logged = false;
     bool session_had_numeric_frames = false;
+    struct BrokerState {
+        explicit BrokerState(const StreamBroker &broker)
+            : active(broker.actual_active()), pending(broker.pending()),
+              error(broker.error_command()), command_errors(broker.command_errors()),
+              payloads(broker.published_payloads()) {}
+        bool active;
+        bool pending;
+        StreamCommandType error;
+        uint32_t command_errors;
+        uint32_t payloads;
+    };
+    std::optional<BrokerState> last_detach;
 };
 
 void EdfRecorderManager::begin(EventBroker &events,
@@ -1257,6 +1270,7 @@ void EdfRecorderManager::start_session(const SessionStatus &session,
     cold_->stream_block_ms = 0;
     cold_->stream_loss_logged = false;
     cold_->session_had_numeric_frames = false;
+    cold_->last_detach.reset();
 
     status_ = {};
     restore_status_carryover(status_, carryover);
@@ -1411,10 +1425,16 @@ void EdfRecorderManager::end_session(const SessionStatus &session,
             : status_.frame_drops;
 
     if (!cold_->session_had_numeric_frames && !assembler_.status().frames) {
+        const auto broker = cold_->last_detach ? *cold_->last_detach : ColdState::BrokerState(*stream_);
         Log::logf(CAT_EDF, LOG_WARN,
-                  "session ended without numeric frames id=%lu gate_seen=%s attach_failures=%lu\n",
+                  "session ended without numeric frames id=%lu gate_seen=%s attach_failures=%lu "
+                  "broker_at=%s active=%u pending=%u error_cmd=%s command_errors=%lu payloads=%lu\n",
                   static_cast<unsigned long>(status_.session_id), recording_gate_seen ? "yes" : "no",
-                  static_cast<unsigned long>(status_.attach_failures));
+                  static_cast<unsigned long>(status_.attach_failures), cold_->last_detach ? "detach" : "end",
+                  unsigned(broker.active), unsigned(broker.pending),
+                  broker.error == StreamCommandType::Start ? "start" :
+                  broker.error == StreamCommandType::Stop ? "stop" : "none",
+                  static_cast<unsigned long>(broker.command_errors), static_cast<unsigned long>(broker.payloads));
     }
 
     Log::logf(CAT_EDF, LOG_DEBUG,
@@ -2983,6 +3003,7 @@ void EdfRecorderManager::release_stream() {
     if (status_.stream_handle != STREAM_CONSUMER_INVALID &&
         stream_->consumer_active(status_.stream_handle)) {
         update_stream_queue_drops();
+        if (status_.active) cold_->last_detach.emplace(*stream_);
         stream_->release(status_.stream_handle);
     }
     status_.stream_handle = STREAM_CONSUMER_INVALID;
