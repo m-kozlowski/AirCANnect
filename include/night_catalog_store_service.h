@@ -127,6 +127,11 @@ public:
 
     // Full-refresh staging. Scratch files are never adopted across sessions.
     OperationAdmission begin_staging(uint32_t generation);
+    // Let a dated save use the writer without adopting or cleaning history's scratch.
+    bool park_staging();
+    bool resume_staging(uint32_t generation);
+    void discard_parked_staging();
+    bool staging_parked() const;
     OperationAdmission request_stage(
         std::shared_ptr<const NightCatalog> single_night,
         uint32_t generation,

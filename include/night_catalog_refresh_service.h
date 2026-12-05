@@ -87,8 +87,15 @@ public:
         const SummaryArchive *archive = nullptr,
         bool discover_saved_summary = false,
         std::shared_ptr<const ReportCalendarDays> indexed_days = {},
-        bool fresh_summary = false);
+        bool fresh_summary = false, bool resume_history = false);
     bool poll();
+    // Collect only I/O already submitted; keep the private discovery cursor.
+    bool drain_io();
+    bool park_history();
+    void forget_history();
+    bool history_touches(SleepDayId first, SleepDayId last, bool parked) const;
+    bool history_matches(const std::shared_ptr<const NightCatalogSummarySnapshot> &summary,
+                         bool fresh, bool offset_valid, int32_t offset_minutes) const;
     void cancel();
 
     bool active() const;

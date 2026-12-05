@@ -541,6 +541,7 @@ struct NightCatalogRefreshRuntime {
     }
 
     void clear_summary() {
+        history = {};
         summary.reset();
         indexed_days.reset();
         fresh_summary = false;
@@ -587,6 +588,31 @@ struct NightCatalogRefreshRuntime {
     std::vector<SleepDayId, LargeAllocator<SleepDayId>> deferred_summary_days;
     std::vector<NightCatalogRawEdfSessionInput,
                 LargeAllocator<NightCatalogRawEdfSessionInput>> raw_edf_sessions;
+    struct History {
+        ReportCalendarDays done, deferred, clock_days;
+        size_t committed_windows = 0;
+        bool usable = true;
+    } history, parked_history;
+    decltype(raw_edf_sessions) parked_windows;
+    std::shared_ptr<const NightCatalogSummarySnapshot> parked_summary;
+    bool parked_fresh = false, parked_offset_valid = false;
+    int32_t parked_offset = 0;
+
+    void finish_history_day(bool deferred = false) {
+        if (!sweep || target.directory_day.valid() || !indexed_days || !day_cursor || !history.usable) return;
+        const auto day = days[day_cursor - 1];
+        try {
+            (deferred ? history.deferred : history.done).set(day, true);
+            history.committed_windows = raw_edf_sessions.size();
+        } catch (const std::bad_alloc &) {
+            // Discovery can finish without a checkpoint; never skip an untracked day.
+            history.usable = false;
+        }
+    }
+
+    bool skip_history_scan(SleepDayId day) const {
+        return history.done.contains(day) || (!summary_pass && history.deferred.contains(day));
+    }
     bool summary_pass = false;
     size_t day_cursor = 0;
     SleepDayId current_day;
@@ -757,6 +783,71 @@ bool NightCatalogRefreshService::active() const {
            runtime_->phase != NightCatalogRefreshRuntime::Phase::Error;
 }
 
+bool NightCatalogRefreshService::drain_io() {
+    if (!active()) return false;
+    if (runtime_->previous_source_loader.active())
+        return runtime_->previous_source_loader.poll();
+    if (runtime_->scan_ticket.valid() || runtime_->source_read.ticket.valid() ||
+        runtime_->source_read.prepared.valid()) return poll();
+    return false;
+}
+
+bool NightCatalogRefreshService::park_history() {
+    if (!active() || !runtime_->sweep || runtime_->target.directory_day.valid() ||
+        !runtime_->indexed_days || !runtime_->history.usable) return false;
+    auto &r = *runtime_;
+    r.parked_history = std::move(r.history);
+    r.raw_edf_sessions.resize(r.parked_history.committed_windows);
+    r.parked_windows = std::move(r.raw_edf_sessions);
+    r.parked_summary = r.summary;
+    r.parked_fresh = r.fresh_summary;
+    r.parked_offset_valid = r.current_offset_valid;
+    r.parked_offset = r.current_offset_minutes;
+    cancel();
+    return true;
+}
+
+void NightCatalogRefreshService::forget_history() {
+    if (!runtime_) return;
+    runtime_->parked_history = {};
+    runtime_->parked_summary.reset();
+    decltype(runtime_->parked_windows){}.swap(runtime_->parked_windows);
+}
+
+bool NightCatalogRefreshService::history_touches(SleepDayId first, SleepDayId last, bool parked) const {
+    if (!runtime_ || !first.valid() || last < first) return false;
+    const auto &h = parked ? runtime_->parked_history : runtime_->history;
+    if (!h.usable || (!parked && runtime_->current_day.valid() &&
+        !(runtime_->current_day < first) && !(last < runtime_->current_day))) return true;
+    for (const auto *dates : {&h.done, &h.deferred, &h.clock_days}) {
+        const auto day = dates->nearest(first.epoch_days(), true);
+        if (day.valid() && !(last < day)) return true;
+    }
+    return false;
+}
+
+bool NightCatalogRefreshService::history_matches(
+        const std::shared_ptr<const NightCatalogSummarySnapshot> &summary,
+        bool fresh, bool offset_valid, int32_t offset_minutes) const {
+    if (!runtime_ || offset_valid != runtime_->parked_offset_valid ||
+        (offset_valid && offset_minutes != runtime_->parked_offset)) return false;
+    const auto &old = runtime_->parked_summary;
+    if (runtime_->parked_fresh != (fresh && summary && !summary->rejected_records())) return false;
+    if (old == summary) return true;
+
+    const auto unchanged = [&](const auto &a, const auto &b) {
+        bool ok = true;
+        if (a) a->visit([&](const auto &row) {
+            if (!ok || !history_touches(row.sleep_day, row.sleep_day, true)) return;
+            bool found = false;
+            if (b) b->visit_day(row.sleep_day, [&](const auto &other) { found |= other.identity == row.identity; });
+            ok = found;
+        });
+        return ok;
+    };
+    return unchanged(old, summary) && unchanged(summary, old);
+}
+
 std::shared_ptr<const NightCatalog> NightCatalogRefreshService::take_snapshot() {
     if (active()) return {};
 
@@ -774,6 +865,7 @@ SleepDayId NightCatalogRefreshService::requested_scope_day() const {
     SleepDayId day;
     if (runtime_->phase == NightCatalogRefreshRuntime::Phase::NextNight && runtime_->day_cursor < runtime_->days.size()) {
         day = runtime_->days[runtime_->day_cursor];
+        if (runtime_->skip_history_scan(day)) return {};
     } else if (runtime_->phase == NightCatalogRefreshRuntime::Phase::WaitNight && runtime_->pending_night) {
         day = runtime_->pending_night->record(0)->sleep_day;
     } else return {};
@@ -825,6 +917,7 @@ bool NightCatalogRefreshService::accept_night() {
     }
 
     if (runtime_->indexed_days && status_.sessions != UINT32_MAX) ++status_.sessions;
+    runtime_->finish_history_day();
     runtime_->pending_night.reset();
     runtime_->pending_saved_sources.reset();
     runtime_->phase = NightCatalogRefreshRuntime::Phase::NextNight;
@@ -918,7 +1011,7 @@ OperationAdmission NightCatalogRefreshService::request_refresh(
     const SummaryArchive *archive,
     bool discover_saved_summary,
     std::shared_ptr<const ReportCalendarDays> indexed_days,
-    bool fresh_summary) {
+    bool fresh_summary, bool resume_history) {
     if (!runtime_ || !scan_port_ || !read_port_ || active()) {
         return OperationAdmission::Busy;
     }
@@ -1081,6 +1174,11 @@ OperationAdmission NightCatalogRefreshService::request_refresh(
         return submission.admission;
     }
 
+    if (resume_history) {
+        runtime_->history = std::move(runtime_->parked_history);
+        runtime_->raw_edf_sessions = std::move(runtime_->parked_windows);
+        forget_history();
+    }
     runtime_->scan_ticket = submission.ticket;
     runtime_->phase = runtime_->sweep
         ? NightCatalogRefreshRuntime::Phase::WaitDiscovery
@@ -2618,6 +2716,14 @@ bool NightCatalogRefreshService::poll() {
                 return true;
             }
 
+            if (runtime_->skip_history_scan(runtime_->days[runtime_->day_cursor])) {
+                const auto day = runtime_->days[runtime_->day_cursor++];
+                if (!runtime_->history.done.contains(day)) {
+                    try { runtime_->deferred_summary_days.push_back(day); }
+                    catch (const std::bad_alloc &) { fail("night_catalog_summary_days_alloc_failed", true); }
+                }
+                return true;
+            }
             if (runtime_->layout_issues &&
                 runtime_->layout_issues->blocked(runtime_->days[runtime_->day_cursor])) {
                 const auto day = runtime_->days[runtime_->day_cursor++];
@@ -2713,6 +2819,7 @@ bool NightCatalogRefreshService::poll() {
                 runtime_->edf_session_count == 0 && runtime_->defer_summary_day()) {
                 try {
                     runtime_->deferred_summary_days.push_back(runtime_->current_day);
+                    runtime_->finish_history_day(true);
                 } catch (const std::bad_alloc &) {
                     fail("night_catalog_summary_days_alloc_failed", true);
                     return true;
@@ -2824,6 +2931,14 @@ bool NightCatalogRefreshService::poll() {
                     fail(error);
                 } else {
                     const auto &session = runtime_->build_sessions[runtime_->build_cursor];
+                    // A later Summary can first mention the raw date after we
+                    // have already inspected its corrected EDF directory.
+                    if (runtime_->sweep && !runtime_->target.directory_day.valid() &&
+                        runtime_->indexed_days && runtime_->history.usable && session.has_clock_provenance &&
+                        session.raw_sleep_day != session.sleep_day) {
+                        try { runtime_->history.clock_days.set(session.raw_sleep_day, true); }
+                        catch (const std::bad_alloc &) { runtime_->history.usable = false; }
+                    }
                     if (runtime_->sweep && session.has_clock_provenance &&
                         session.raw_sleep_day != session.sleep_day && runtime_->needs_raw_window(session.raw_sleep_day)) {
                         const auto window = session.raw_therapy_window.valid()
@@ -3058,6 +3173,7 @@ bool NightCatalogRefreshService::poll() {
                 } else if (runtime_->indexed_days) {
                     // There is no replacement for this row. Its accepted
                     // month still owns it, even if its description is unreadable.
+                    runtime_->finish_history_day();
                     runtime_->clear_sources();
                     runtime_->current_day = {};
                     runtime_->phase = NightCatalogRefreshRuntime::Phase::NextNight;
@@ -3191,6 +3307,7 @@ bool NightCatalogRefreshService::poll() {
                 runtime_->clear_sources();
                 runtime_->current_day = {};
                 if (runtime_->pending_night->size() == 0) {
+                    runtime_->finish_history_day();
                     runtime_->pending_night.reset();
                     runtime_->phase = NightCatalogRefreshRuntime::Phase::NextNight;
                 } else {

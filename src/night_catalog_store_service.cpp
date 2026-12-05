@@ -214,6 +214,7 @@ struct NightCatalogStoreRuntime {
     StoreWriteKind write_kind = StoreWriteKind::None;
     uint32_t staging_generation = 0;
     bool staging = false;
+    bool staging_parked = false;
     bool staging_ready = false;
     bool installing = false;
     bool cleanup_pending = false;
@@ -272,7 +273,32 @@ bool NightCatalogStoreService::installing() const {
 }
 
 bool NightCatalogStoreService::cleanup_pending() const {
-    return runtime_ && runtime_->cleanup_pending;
+    return runtime_ && !runtime_->staging_parked && runtime_->cleanup_pending;
+}
+
+bool NightCatalogStoreService::staging_parked() const {
+    return runtime_ && runtime_->staging_parked;
+}
+
+bool NightCatalogStoreService::park_staging() {
+    if (active() || !staging() || !runtime_->staging_ready || installing()) return false;
+    runtime_->staging = false;
+    runtime_->staging_parked = true;
+    return true;
+}
+
+bool NightCatalogStoreService::resume_staging(uint32_t generation) {
+    if (!staging_parked() || active() || !generation) return false;
+    runtime_->staging_parked = false;
+    runtime_->staging = true;
+    runtime_->staging_generation = generation;
+    return true;
+}
+
+void NightCatalogStoreService::discard_parked_staging() {
+    if (!staging_parked()) return;
+    clear_staging();
+    runtime_->cleanup_pending = !runtime_->staging_root_clean;
 }
 
 void NightCatalogStoreService::reset_operation() {
@@ -418,6 +444,7 @@ void NightCatalogStoreService::clear_staging() {
     NightCatalogStagedDates empty;
     runtime_->staged.swap(empty);
     runtime_->staging = false;
+    runtime_->staging_parked = false;
     runtime_->staging_ready = false;
     runtime_->installing = false;
     runtime_->staging_generation = 0;
@@ -738,7 +765,7 @@ OperationAdmission NightCatalogStoreService::begin_staging(uint32_t generation) 
         !delete_port_ || generation == 0) {
         return reject_staging(generation, "night_catalog_staging_unavailable");
     }
-    if (active() || staging()) return OperationAdmission::Busy;
+    if (active() || staging() || staging_parked()) return OperationAdmission::Busy;
 
     reset_operation();
 
@@ -2652,6 +2679,7 @@ void NightCatalogStoreService::cancel() {
 }
 
 void NightCatalogStoreService::forget_media() {
+    discard_parked_staging();
     missing_first_ = missing_last_ = {};
     cancel();
     if (runtime_) runtime_->accepted_wire.reset();
