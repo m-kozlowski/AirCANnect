@@ -154,6 +154,8 @@ bool step(uint32_t now_ms) {
         snprintf(pass->path, sizeof(pass->path), "%d:%s", drive, REPORT_FALLBACK_ARTIFACT_ROOT);
     }
 
+    if (!pass->report->fallback_cleanup_allowed()) return false;
+
     bool pending = false;
     const auto r = pass->tick(pending);
     if (r != FR_OK || (pass->end && !pass->deleting)) {

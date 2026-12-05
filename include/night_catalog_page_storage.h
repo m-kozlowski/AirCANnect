@@ -13,6 +13,7 @@ struct NightCatalogChangedMonth {
     uint16_t year;
     uint8_t month;
     uint32_t added, changed, removed, visible;
+    uint64_t version;
 };
 
 using NightCatalogChangedDates = std::vector<NightCatalogChangedMonth, LargeAllocator<NightCatalogChangedMonth>>;
@@ -23,7 +24,7 @@ using NightCatalogAvailableYears = std::vector<NightCatalogYear, LargeAllocator<
 // loading, releasing or evicting an immutable month does not publish one.
 class NightCatalogCommitObserver {
 public:
-    virtual void months_available(const NightCatalogHead &head, NightCatalogAvailableYears years) = 0;
+    virtual void months_available(const NightCatalogHead &head, const NightCatalogAvailableYears &years) = 0;
     virtual void dates_committed(const NightCatalogHead &head, NightCatalogChangedDates dates) = 0;
 protected:
     ~NightCatalogCommitObserver() = default;
@@ -66,6 +67,7 @@ public:
     std::shared_ptr<const ReportCalendarDays> visible_days() const { return visible_; }
     std::shared_ptr<const ReportCalendarDays> present_days() const { return present_; }
     bool diagnostic_counts(uint32_t &conflicts, uint32_t &unresolved) const;
+    uint64_t month_version(SleepDayId day) const;
     size_t unavailable_sources() const { return unavailable_; }
     NightCatalogMonth *loaded() { return state_ == State::Loaded ? &page_ : nullptr; }
 
@@ -175,6 +177,7 @@ public:
     bool poll();
     bool commit();
     void cancel();
+    bool park(NightCatalogStagedDates &remaining);
     State state() const { return state_; }
     const char *error() const { return state_ == State::Failed ? error_ : ""; }
 
@@ -182,6 +185,7 @@ private:
     bool begin(NightCatalogPageStorage &target, std::shared_ptr<const ReportSignalStoreCatalog> store);
     void finish(State state);
     SleepDayId next_day() const;
+    void begin_group();
 
     NightCatalogPageStorage *target_ = nullptr;
     std::shared_ptr<const NightCatalog> upserts_;
@@ -190,6 +194,7 @@ private:
     NightCatalogHead staged_base_;
     int32_t month_first_ = 0;
     size_t row_ = 0, removal_ = 0;
+    size_t group_start_ = 0, group_end_ = 0;
     std::shared_ptr<const ReportSignalStoreCatalog> store_;
     State state_ = State::Idle;
     char error_[AC_STORAGE_ERROR_MAX] = {};

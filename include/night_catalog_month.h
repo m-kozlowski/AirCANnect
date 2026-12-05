@@ -5,6 +5,24 @@
 
 namespace aircannect {
 
+// Only clock corrections crossing a month boundary need entries. An
+// unmentioned month publishes independently.
+class NightCatalogMonthGroups {
+public:
+    void link(SleepDayId a, SleepDayId b);
+    uint32_t group(SleepDayId day) const;
+    template <class Visit> void visit_group(uint32_t key, Visit visit) const {
+        visit((key - 1) / 12, (key - 1) % 12 + 1);
+        for (const auto &member : members_) {
+            if (member.group == key) visit((member.month - 1) / 12, (member.month - 1) % 12 + 1);
+        }
+    }
+
+private:
+    struct Member { uint32_t month, group; };
+    std::vector<Member, LargeAllocator<Member>> members_;
+};
+
 // The year directory selects the page and retains negative decisions even
 // when a month no longer has any rows. Visibility is not source ownership.
 struct NightCatalogMonthRef {
@@ -13,10 +31,11 @@ struct NightCatalogMonthRef {
     uint32_t visible = 0;
     uint8_t slot = 0;
     uint8_t conflicts = 0, unresolved = 0;
+    uint64_t version = 0;
 };
 
 struct NightCatalogYear {
-    static constexpr size_t WireBytes = 8 + 12 * 15;
+    static constexpr size_t WireBytes = 8 + 12 * 23;
 
     uint16_t year = 0;
     NightCatalogMonthRef months[12] = {};

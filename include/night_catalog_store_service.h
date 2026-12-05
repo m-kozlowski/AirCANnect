@@ -56,12 +56,15 @@ struct NightCatalogStagedDate {
     uint64_t size = 0;
     bool installed = false;
     bool historical_only = false;
+    uint32_t publication_group = 0;
+    uint64_t base_version = 0;
 
     static bool scratch_path(SleepDayId day, char *out, size_t size);
 };
 using NightCatalogStagedDates = std::vector<NightCatalogStagedDate, LargeAllocator<NightCatalogStagedDate>>;
 
 class NightCatalogPageStorage;
+class NightCatalogMonthGroups;
 class ReportSignalStoreCatalog;
 
 class NightCatalogStoreService {
@@ -131,6 +134,7 @@ public:
     bool park_staging();
     bool resume_staging(uint32_t generation);
     void discard_parked_staging();
+    void discard_parked_group(const NightCatalogMonthGroups &groups, uint32_t key);
     bool staging_parked() const;
     OperationAdmission request_stage(
         std::shared_ptr<const NightCatalog> single_night,
@@ -138,8 +142,8 @@ public:
         std::shared_ptr<const NightCatalog> loaded_sources = {},
         std::shared_ptr<const NightCatalog> previous_date = {},
         bool historical_only = false);
-    // Install only this run's staged dates in a single monthly head commit.
-    OperationAdmission request_install(uint32_t generation);
+    // Targeted updates share one commit. History may name independent groups.
+    OperationAdmission request_install(uint32_t generation, const NightCatalogMonthGroups *groups = nullptr);
     // Original v9 store without a mounted monthly writer.
     OperationAdmission request_install(
         std::shared_ptr<const NightCatalog> compact_index,

@@ -1055,7 +1055,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         else if (intent == ReportRequestIntent::Build) clear_failure(command.sleep_day);
     }
 
-    void months_available(const NightCatalogHead &head, NightCatalogAvailableYears) override {
+    void months_available(const NightCatalogHead &head, const NightCatalogAvailableYears &) override {
         legacy_view.forget_media();
         legacy_view_requested = false;
         month_reader.read_committed(*catalog_reads, head, CATALOG_STORE_GENERATION);
@@ -1156,11 +1156,14 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         for (const auto &month : changes) {
             const auto first = calendar_days_from_civil(month.year, month.month, 1);
             const auto last = first + calendar_days_in_month(month.year, month.month);
+            if (catalog_store.staging_parked()) {
+                SleepDayId day;
+                SleepDayId::from_epoch_days(first, day);
+                catalog_refresh.revisit_parked_month(day, catalog_store);
+            }
             for (auto bits = month.added | month.changed | month.removed; bits; bits &= bits - 1) {
                 SleepDayId day;
                 SleepDayId::from_epoch_days(first + __builtin_ctz(bits), day);
-                if (catalog_store.staging_parked() && catalog_refresh.history_touches(day, day, true))
-                    forget_history_checkpoint();
                 report_consumer_dates_changed(day);
                 const bool removed = month.removed & (1u << __builtin_ctz(bits));
                 try {
@@ -1943,6 +1946,19 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
                         catalog_store.installing() || refresh_install_complete)) return;
         if (first.valid() && !catalog_refresh.history_touches(first, last, parked)) return;
 
+        if (catalog_store.staging_parked() && first.valid() && !(last < first)) {
+            for (auto day = first; ;) {
+                catalog_refresh.revisit_parked_month(day, catalog_store);
+                int year;
+                unsigned month, dom;
+                calendar_civil_from_days(day.epoch_days(), year, month, dom);
+                const int32_t next = day.epoch_days() + calendar_days_in_month(year, month) - dom + 1;
+                if (next > last.epoch_days() || !SleepDayId::from_epoch_days(next, day)) break;
+            }
+            schedule_reconcile(now_ms, false);
+            return;
+        }
+
         if (parked) forget_history_checkpoint();
         if (!parked || (staging_generation && !refresh_generation)) {
             catalog_refresh.cancel();
@@ -1953,13 +1969,16 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
     }
 
     bool park_history_for_writer(uint32_t now_ms) {
-        if (!historical_discovery() || !catalog_refresh.active() ||
-            store_purpose != CatalogStorePurpose::None || !catalog_store.park_staging()) return false;
+        if (!full_discovery() || refresh_post_therapy || refresh_install_complete ||
+            (!catalog_refresh.active() && !catalog_refresh.completed_month_groups()) ||
+            (store_purpose != CatalogStorePurpose::None && store_purpose != CatalogStorePurpose::Install) ||
+            !catalog_store.park_staging()) return false;
         if (!catalog_refresh.park_history()) {
             forget_history_checkpoint();
             catalog_refresh.cancel();
         }
         staging_generation = refresh_generation = 0;
+        store_purpose = CatalogStorePurpose::None;
         refresh_candidate.reset();
         resuming_history = false;
         schedule_reconcile(now_ms + (activity.therapy_active || pending_refresh.post_therapy
@@ -2257,7 +2276,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
     }
 
     bool post_therapy_settle_pending() const {
-        return edf_finalization_pending.load() || pending_session_ended.pending ||
+        return edf_finalization_pending.load() ||
                (pending_refresh.valid() && pending_refresh.post_therapy) ||
                (reconcile_pending && reconcile_post_therapy) ||
                refresh_post_therapy || pending_catalog_save_post_therapy ||
@@ -3422,7 +3441,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
             next.state = ReportTaskState::RefreshingCatalog;
         }
         next.post_therapy_settle_pending =
-            post_therapy_settle_pending();
+            pending_session_ended.pending || post_therapy_settle_pending();
         next_diagnostic.state = next.state;
         next_diagnostic.background_active = next.background_active;
 
@@ -4097,6 +4116,13 @@ bool ReportTask::publish_summary_observation(SummaryObservation observation) {
     return true;
 }
 
+bool ReportTask::fallback_cleanup_allowed() const {
+    if (!runtime_ || runtime_->edf_finalization_pending.load() || !runtime_->lock(0)) return false;
+    const bool allowed = !runtime_->control.post_therapy_settle_pending;
+    runtime_->unlock();
+    return allowed;
+}
+
 ReportTaskControlSnapshot ReportTask::control_snapshot() const {
     if (!runtime_ || !runtime_->lock(20)) return {};
     const ReportTaskControlSnapshot out = runtime_->control;
@@ -4473,7 +4499,14 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
         worked = true;
     }
     worked = runtime.apply_pending_activity() || worked;
-    if (runtime.activity.therapy_active || runtime.engine.catalog_update_required() ||
+    if (runtime.store_purpose == CatalogStorePurpose::StageCleanup &&
+        !runtime.catalog_store.staging() && runtime.post_therapy_settle_pending()) {
+        runtime.catalog_store.cancel();
+        runtime.store_purpose = CatalogStorePurpose::None;
+    }
+    if (runtime.activity.therapy_active || runtime.edf_finalization_pending.load() ||
+        (runtime.catalog_store.installing() && runtime.local_background_work_blocked()) ||
+        runtime.engine.catalog_update_required() ||
         (runtime.pending_refresh.valid() && runtime.pending_refresh.post_therapy && runtime.pending_refresh.target.valid()))
         worked = runtime.park_history_for_writer(now_ms) || worked;
     if (runtime.local_background_work_blocked()) runtime.oximetry_archive.pause_signals();
@@ -4750,6 +4783,7 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                 } else if (completed == CatalogStorePurpose::StageNight) {
                     (void)runtime.catalog_refresh.accept_night();
                 } else if (completed == CatalogStorePurpose::Install) {
+                    runtime.catalog_refresh.release_discovery();
                     runtime.refresh_install_complete = true;
                 }
             } else if (completed == CatalogStorePurpose::RebuildLoad) {
@@ -4857,6 +4891,7 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
     if (!runtime.local_background_work_blocked() &&
         runtime.store_purpose == CatalogStorePurpose::None &&
         !runtime.catalog_load_pending && !runtime.refresh_generation &&
+        !runtime.post_therapy_settle_pending() &&
         runtime.catalog_store.cleanup_pending() &&
         !runtime.catalog_store.staging() &&
         runtime.catalog_store.status().state != NightCatalogStoreState::Error) {
@@ -4990,7 +5025,8 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
 
             if (status.state == NightCatalogRefreshState::Ready &&
                 runtime.staging_generation && !runtime.refresh_install_complete) {
-                const auto admitted = runtime.catalog_store.request_install(runtime.refresh_generation);
+                const auto admitted = runtime.catalog_store.request_install(runtime.refresh_generation,
+                    runtime.full_discovery() ? runtime.catalog_refresh.completed_month_groups() : nullptr);
                 if (admitted == OperationAdmission::Accepted) {
                     runtime.store_purpose = CatalogStorePurpose::Install;
                 } else if (admitted == OperationAdmission::Rejected) {
@@ -5257,7 +5293,7 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                     status.generation == runtime.pending_refresh.generation;
                 if (!runtime.pending_refresh.source_change && runtime.catalog_refresh.history_matches(
                         summary, fresh, runtime.pending_refresh.current_offset_valid,
-                        runtime.pending_refresh.current_offset_minutes)) {
+                        runtime.pending_refresh.current_offset_minutes, &runtime.catalog_store)) {
                     if (!runtime.catalog_store.resume_staging(generation)) return worked;
                     runtime.staging_generation = generation;
                     runtime.resuming_history = true;

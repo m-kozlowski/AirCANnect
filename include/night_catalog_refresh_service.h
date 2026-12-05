@@ -16,6 +16,7 @@ namespace aircannect {
 struct NightCatalogLayoutIssues;
 struct ReportCalendarDays;
 class NightCatalogStoreService;
+class NightCatalogMonthGroups;
 class SummaryArchive;
 
 enum class NightCatalogRefreshState : uint8_t {
@@ -93,10 +94,14 @@ public:
     // Collect only I/O already submitted; keep the private discovery cursor.
     bool drain_io();
     bool park_history();
+    const NightCatalogMonthGroups *completed_month_groups() const;
+    void release_discovery();
     void forget_history();
+    void revisit_parked_month(SleepDayId day, NightCatalogStoreService &store);
     bool history_touches(SleepDayId first, SleepDayId last, bool parked) const;
     bool history_matches(const std::shared_ptr<const NightCatalogSummarySnapshot> &summary,
-                         bool fresh, bool offset_valid, int32_t offset_minutes) const;
+                         bool fresh, bool offset_valid, int32_t offset_minutes,
+                         NightCatalogStoreService *parked_store = nullptr);
     void cancel();
 
     bool active() const;

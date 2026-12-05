@@ -1,4 +1,5 @@
 #include "night_catalog_refresh_service.h"
+#include "night_catalog_month.h"
 
 #include <algorithm>
 #include <array>
@@ -543,6 +544,7 @@ struct NightCatalogRefreshRuntime {
     }
 
     void clear_summary() {
+        discovered = false;
         history = {};
         summary.reset();
         indexed_days.reset();
@@ -593,9 +595,11 @@ struct NightCatalogRefreshRuntime {
                 LargeAllocator<NightCatalogRawEdfSessionInput>> raw_edf_sessions;
     struct History {
         ReportCalendarDays done, deferred, clock_days;
+        NightCatalogMonthGroups groups;
         size_t committed_windows = 0;
         bool usable = true;
     } history, parked_history;
+    bool discovered = false;
     decltype(raw_edf_sessions) parked_windows;
     std::shared_ptr<const NightCatalogSummarySnapshot> parked_summary;
     bool parked_fresh = false, parked_offset_valid = false;
@@ -798,7 +802,7 @@ bool NightCatalogRefreshService::drain_io() {
 }
 
 bool NightCatalogRefreshService::park_history() {
-    if (!active() || !runtime_->sweep || runtime_->target.directory_day.valid() ||
+    if (!runtime_ || (!active() && !runtime_->discovered) || !runtime_->sweep || runtime_->target.directory_day.valid() ||
         !runtime_->indexed_days || !runtime_->history.usable) return false;
     auto &r = *runtime_;
     r.parked_history = std::move(r.history);
@@ -812,11 +816,36 @@ bool NightCatalogRefreshService::park_history() {
     return true;
 }
 
+const NightCatalogMonthGroups *NightCatalogRefreshService::completed_month_groups() const {
+    return runtime_ && runtime_->discovered ? &runtime_->history.groups : nullptr;
+}
+
+void NightCatalogRefreshService::release_discovery() {
+    if (runtime_ && runtime_->discovered) reset_transient();
+}
+
 void NightCatalogRefreshService::forget_history() {
     if (!runtime_) return;
     runtime_->parked_history = {};
     runtime_->parked_summary.reset();
     decltype(runtime_->parked_windows){}.swap(runtime_->parked_windows);
+}
+
+void NightCatalogRefreshService::revisit_parked_month(SleepDayId day, NightCatalogStoreService &store) {
+    if (!runtime_ || !day.valid() || !store.staging_parked()) return;
+    auto &history = runtime_->parked_history;
+    const auto key = history.groups.group(day);
+    history.groups.visit_group(key, [&](unsigned year, unsigned month) {
+        const auto mask = (uint32_t(1) << calendar_days_in_month(year, month)) - 1;
+        for (auto *days : {&history.done, &history.deferred, &history.clock_days})
+            days->set_month_days(year, month, mask, 0);
+    });
+
+    auto &windows = runtime_->parked_windows;
+    windows.erase(std::remove_if(windows.begin(), windows.end(),
+        [&](const auto &window) { return history.groups.group(window.sleep_day) == key; }), windows.end());
+    history.committed_windows = windows.size();
+    store.discard_parked_group(history.groups, key);
 }
 
 bool NightCatalogRefreshService::history_touches(SleepDayId first, SleepDayId last, bool parked) const {
@@ -833,7 +862,7 @@ bool NightCatalogRefreshService::history_touches(SleepDayId first, SleepDayId la
 
 bool NightCatalogRefreshService::history_matches(
         const std::shared_ptr<const NightCatalogSummarySnapshot> &summary,
-        bool fresh, bool offset_valid, int32_t offset_minutes) const {
+        bool fresh, bool offset_valid, int32_t offset_minutes, NightCatalogStoreService *parked_store) {
     if (!runtime_ || offset_valid != runtime_->parked_offset_valid ||
         (offset_valid && offset_minutes != runtime_->parked_offset)) return false;
     const auto &old = runtime_->parked_summary;
@@ -846,7 +875,8 @@ bool NightCatalogRefreshService::history_matches(
             if (!ok || !history_touches(row.sleep_day, row.sleep_day, true)) return;
             bool found = false;
             if (b) b->visit_day(row.sleep_day, [&](const auto &other) { found |= other.identity == row.identity; });
-            ok = found;
+            if (!found && parked_store) revisit_parked_month(row.sleep_day, *parked_store);
+            else ok = found;
         });
         return ok;
     };
@@ -2724,7 +2754,13 @@ bool NightCatalogRefreshService::poll() {
                 if (runtime_->indexed_days) {
                     // The store owns every staged upsert. End of discovery
                     // carries no rows and grants no authority to remove any.
-                    reset_transient();
+                    // The historical writer may still yield during installation.
+                    runtime_->discovered = true;
+                    decltype(runtime_->days){}.swap(runtime_->days);
+                    decltype(runtime_->saved_days){}.swap(runtime_->saved_days);
+                    decltype(runtime_->archived_days){}.swap(runtime_->archived_days);
+                    decltype(runtime_->str_directory){}.swap(runtime_->str_directory);
+                    runtime_->previous_catalog.reset();
                     published_.reset();
                     runtime_->phase = NightCatalogRefreshRuntime::Phase::Ready;
                     status_.state = NightCatalogRefreshState::Ready;
@@ -2952,6 +2988,16 @@ bool NightCatalogRefreshService::poll() {
                     fail(error);
                 } else {
                     const auto &session = runtime_->build_sessions[runtime_->build_cursor];
+                    if (runtime_->sweep && runtime_->indexed_days) {
+                        try {
+                            runtime_->history.groups.link(runtime_->current_day, session.sleep_day);
+                            if (session.has_clock_provenance)
+                                runtime_->history.groups.link(session.raw_sleep_day, session.sleep_day);
+                        } catch (const std::bad_alloc &) {
+                            fail("night_catalog_month_links_alloc_failed", true);
+                            return true;
+                        }
+                    }
                     // A later Summary can first mention the raw date after we
                     // have already inspected its corrected EDF directory.
                     if (runtime_->sweep && !runtime_->target.directory_day.valid() &&

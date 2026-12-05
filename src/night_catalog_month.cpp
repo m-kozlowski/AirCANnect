@@ -45,6 +45,25 @@ bool page_bits(const NightCatalog &page, SleepDayId first, uint32_t days,
 
 }  // namespace
 
+uint32_t NightCatalogMonthGroups::group(SleepDayId day) const {
+    int year;
+    unsigned month, dom;
+    if (!day.valid() || !calendar_civil_from_days(day.epoch_days(), year, month, dom)) return 0;
+    const auto key = unsigned(year) * 12 + month;
+    for (const auto &member : members_) if (member.month == key) return member.group;
+    return key;
+}
+
+void NightCatalogMonthGroups::link(SleepDayId a, SleepDayId b) {
+    const auto left = group(a), right = group(b);
+    if (!left || !right || left == right) return;
+
+    const auto newest = std::max(left, right), older = std::min(left, right);
+    // Append first: an allocation failure leaves the existing links intact.
+    members_.push_back({older, newest});
+    for (auto &member : members_) if (member.group == older) member.group = newest;
+}
+
 bool NightCatalogHead::open(std::shared_ptr<const LargeByteBuffer> bytes) {
     if (!bytes || bytes->size() != WireBytes ||
         memcmp(bytes->data(), head_magic, sizeof(head_magic))) return false;
@@ -99,15 +118,18 @@ bool NightCatalogHead::month_path(unsigned year, unsigned month, uint8_t slot,
 
 bool NightCatalogYear::decode(unsigned expected, const uint8_t *bytes,
                               size_t size, NightCatalogYear &out) {
-    if (!bytes || size != WireBytes ||
+    if (!bytes || size < 8 ||
         memcmp(bytes, year_magic, sizeof(year_magic)) ||
-        LittleEndian::get_le16(bytes + 4) != 2 ||
         LittleEndian::get_le16(bytes + 6) != expected) return false;
+
+    const auto format = LittleEndian::get_le16(bytes + 4);
+    const size_t stride = format == 2 ? 15 : 23;
+    if ((format != 2 && format != 3) || size != 8 + 12 * stride) return false;
 
     NightCatalogYear accepted;
     accepted.year = expected;
     for (unsigned i = 0; i < 12; ++i) {
-        const uint8_t *row = bytes + 8 + 15 * i;
+        const uint8_t *row = bytes + 8 + stride * i;
         auto &ref = accepted.months[i];
         ref.present = LittleEndian::get_le32(row);
         ref.removed = LittleEndian::get_le32(row + 4);
@@ -115,6 +137,7 @@ bool NightCatalogYear::decode(unsigned expected, const uint8_t *bytes,
         ref.slot = row[12];
         ref.conflicts = row[13];
         ref.unresolved = row[14];
+        if (format == 3) ref.version = LittleEndian::get_le64(row + 15);
         if (!valid_ref(ref, calendar_bits(expected, i + 1)) || !valid_counts(ref)) return false;
     }
     out = accepted;
@@ -125,19 +148,20 @@ std::shared_ptr<const LargeByteBuffer> NightCatalogYear::encode() const {
     auto bytes = LargeByteBuffer::allocate_shared(WireBytes);
     if (!bytes) return {};
     memcpy(bytes->data(), year_magic, sizeof(year_magic));
-    LittleEndian::put_le16(bytes->data() + 4, 2);
+    LittleEndian::put_le16(bytes->data() + 4, 3);
     LittleEndian::put_le16(bytes->data() + 6, year);
 
     for (unsigned i = 0; i < 12; ++i) {
         const auto &ref = months[i];
         if (!valid_ref(ref, calendar_bits(year, i + 1)) || !valid_counts(ref)) return {};
-        uint8_t *row = bytes->data() + 8 + 15 * i;
+        uint8_t *row = bytes->data() + 8 + 23 * i;
         LittleEndian::put_le32(row, ref.present);
         LittleEndian::put_le32(row + 4, ref.removed);
         LittleEndian::put_le32(row + 8, ref.visible);
         row[12] = ref.slot;
         row[13] = ref.conflicts;
         row[14] = ref.unresolved;
+        LittleEndian::put_le64(row + 15, ref.version);
     }
     return bytes;
 }

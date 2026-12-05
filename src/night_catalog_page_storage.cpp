@@ -156,6 +156,7 @@ void NightCatalogPageStorage::publish_availability() {
     // The old snapshot remains readable, but cannot satisfy a remount if
     // reading this head's selected directories fails halfway through.
     available_ = false;
+    available_years_.clear();
     next_year_ = 1;
     draft_counts_ = {};
     if (observer_) {
@@ -177,7 +178,17 @@ void NightCatalogPageStorage::accept_availability() {
     visible_ = std::move(draft_visible_);
     present_ = std::move(draft_present_);
     counts_ = draft_counts_;
-    if (observer_) observer_->months_available(head_, std::move(available_years_));
+    if (observer_) observer_->months_available(head_, available_years_);
+}
+
+uint64_t NightCatalogPageStorage::month_version(SleepDayId day) const {
+    int year;
+    unsigned month, dom;
+    if (!calendar_civil_from_days(day.epoch_days(), year, month, dom)) return 0;
+    for (const auto &directory : available_years_) {
+        if (directory.year == year) return directory.months[month - 1].version;
+    }
+    return 0;
 }
 
 bool NightCatalogPageStorage::diagnostic_counts(uint32_t &conflicts, uint32_t &unresolved) const {
@@ -343,12 +354,14 @@ void NightCatalogPageStorage::fail(const char *error) {
     // Keep serving the last accepted directory. The head must be reread
     // before reusing a slot whose write might have reached the card.
     auto head = head_;
+    auto years = std::move(available_years_);
     auto present = present_, visible = visible_;
     const auto counts = counts_;
     const auto generation = generation_;
     const bool available = available_;
     forget_media();
     head_ = draft_ = std::move(head);
+    available_years_ = std::move(years);
     visible_ = std::move(visible);
     present_ = std::move(present);
     counts_ = draft_counts_ = counts;
@@ -531,6 +544,8 @@ bool NightCatalogPageStorage::stage_year() {
     }
 
     last_staged_ = unsigned(year_.year) * 12 + month_;
+    if (old.version == UINT64_MAX) { fail("night_catalog_month_version_exhausted"); return false; }
+    ref.version = old.version + 1;
     if (observer_ && available_) {
         draft_counts_.conflicts += ref.conflicts;
         draft_counts_.unresolved += ref.unresolved;
@@ -539,9 +554,15 @@ bool NightCatalogPageStorage::stage_year() {
 
         const auto written = page_.written_days();
         try {
+            if (std::none_of(available_years_.begin(), available_years_.end(),
+                             [&](const auto &y) { return y.year == year_.year; })) {
+                available_years_.emplace_back();
+                available_years_.back().year = year_.year;
+            }
             staged_changes_.push_back({year_.year, uint8_t(month_), written & ~old.present,
                                        (written | visibility_changed) & old.present & ref.present,
-                                       ref.removed & ~old.removed, ref.visible & (written | visibility_changed)});
+                                       ref.removed & ~old.removed, ref.visible & (written | visibility_changed),
+                                       ref.version});
             if (const auto changed = old.present ^ ref.present) {
                 if (!draft_present_) draft_present_ = std::allocate_shared<ReportCalendarDays>(
                     LargeAllocator<ReportCalendarDays>(), *present_);
@@ -668,6 +689,14 @@ bool NightCatalogPageStorage::complete_write() {
         state_ = State::Ready;
         if (announce_months) publish_availability();
         else if (observer_) {
+            for (const auto &change : staged_changes_) {
+                for (auto &directory : available_years_) {
+                    if (directory.year == change.year) {
+                        directory.months[change.month - 1].version = change.version;
+                        break;
+                    }
+                }
+            }
             counts_ = draft_counts_;
             staged_changes_.erase(std::remove_if(staged_changes_.begin(), staged_changes_.end(),
                 [](const auto &month) { return !(month.added | month.changed | month.removed); }),
@@ -721,18 +750,30 @@ bool NightCatalogPublication::start_staged(NightCatalogPageStorage &target, Nigh
 
     // EDF and deferred Summary rows arrive in different passes. Only keys
     // need sorting; the private transaction visits each month exactly once.
-    std::sort(dates.begin(), dates.end(), [](const auto &a, const auto &b) { return b.sleep_day < a.sleep_day; });
+    std::sort(dates.begin(), dates.end(), [](const auto &a, const auto &b) {
+        if (a.publication_group != b.publication_group) return a.publication_group > b.publication_group;
+        return b.sleep_day < a.sleep_day;
+    });
     if (std::adjacent_find(dates.begin(), dates.end(), [](const auto &a, const auto &b) {
             return a.sleep_day == b.sleep_day;
         }) != dates.end() || !begin(target, std::move(store))) return false;
 
     staged_ = std::move(dates);
-    staged_base_ = target.head();
+    begin_group();
     return true;
 }
 
+void NightCatalogPublication::begin_group() {
+    group_start_ = row_;
+    group_end_ = row_ + 1;
+    while (group_end_ < staged_.size() &&
+           staged_[group_end_].publication_group == staged_[row_].publication_group) ++group_end_;
+    staged_base_ = target_->head();
+    state_ = State::Select;
+}
+
 SleepDayId NightCatalogPublication::next_day() const {
-    if (!staged_.empty()) return row_ < staged_.size() ? staged_[row_].sleep_day : SleepDayId{};
+    if (!staged_.empty()) return row_ < group_end_ ? staged_[row_].sleep_day : SleepDayId{};
     const auto *r = upserts_->record(row_);
     const auto erased = removal_ < removals_.size() ? removals_[removal_] : SleepDayId{};
     return r && erased < r->sleep_day ? r->sleep_day : erased;
@@ -753,6 +794,36 @@ void NightCatalogPublication::finish(State state) {
 }
 
 void NightCatalogPublication::cancel() { finish(State::Idle); }
+
+bool NightCatalogPublication::park(NightCatalogStagedDates &remaining) {
+    using Page = NightCatalogPageStorage::State;
+    if (!target_ || staged_.empty() || !staged_.front().publication_group) return false;
+    auto &pages = *target_;
+    if (pages.state() != Page::Ready && pages.state() != Page::Loaded &&
+        pages.state() != Page::Staged) return false;
+
+    // Let an admitted head write finish before giving the writer away.
+    if (state_ == State::Commit) {
+        if (pages.state() != Page::Ready || row_ == staged_.size()) return false;
+        group_start_ = row_;
+    }
+
+    pages.draft_ = pages.head_;
+    pages.year_ = {};
+    pages.page_ = {};
+    pages.last_staged_ = pages.unchecked_visibility_ = 0;
+    pages.draft_visible_.reset();
+    pages.draft_present_.reset();
+    pages.draft_counts_ = pages.counts_;
+    pages.staged_changes_.clear();
+    pages.state_ = Page::Ready;
+
+    staged_.erase(staged_.begin(), staged_.begin() + group_start_);
+    remaining = std::move(staged_);
+    target_ = nullptr;
+    finish(State::Idle);
+    return true;
+}
 
 bool NightCatalogPublication::commit() {
     if (state_ != State::Prepared || !target_) return false;
@@ -793,6 +864,12 @@ bool NightCatalogPublication::poll() {
         const auto first = month_first_;
         if (!staged_.empty()) {
             if (next_day().epoch_days() >= first) {
+                if (staged_[row_].publication_group &&
+                    target_->loaded()->ref().version != staged_[row_].base_version) {
+                    target_->fail("night_catalog_refresh_base_changed");
+                    finish(State::Failed);
+                    return true;
+                }
                 const auto admitted = target_->read_staged_date(staged_[row_], store_);
                 if (admitted == OperationAdmission::Busy) return false;
                 if (admitted == OperationAdmission::Accepted) ++row_;
@@ -829,7 +906,8 @@ bool NightCatalogPublication::poll() {
         return true;
     }
     if (state_ == State::Commit && target_->state() == Page::Ready) {
-        finish(State::Done);
+        if (row_ < staged_.size()) begin_group();
+        else finish(State::Done);
         return true;
     }
     if (state_ == State::Prepared) return false;

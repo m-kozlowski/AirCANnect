@@ -319,6 +319,7 @@ public:
     bool publish_summary_observation(SummaryObservation observation);
 
     ReportTaskControlSnapshot control_snapshot() const;
+    bool fallback_cleanup_allowed() const;
     // Nonblocking reads; leave out unchanged if publication is busy.
     bool operational_snapshot(ReportTaskOperationalSnapshot &out) const;
     bool diagnostic_snapshot(ReportTaskDiagnosticSnapshot &out) const;

@@ -281,7 +281,13 @@ bool NightCatalogStoreService::staging_parked() const {
 }
 
 bool NightCatalogStoreService::park_staging() {
-    if (active() || !staging() || !runtime_->staging_ready || installing()) return false;
+    if (!staging() || !runtime_->staging_ready) return false;
+    if (installing()) {
+        if (!runtime_->publication.park(runtime_->staged)) return false;
+        runtime_->installing = false;
+        runtime_->phase = NightCatalogStoreRuntime::Phase::Ready;
+        status_.state = NightCatalogStoreState::Ready;
+    } else if (active()) return false;
     runtime_->staging = false;
     runtime_->staging_parked = true;
     return true;
@@ -299,6 +305,13 @@ void NightCatalogStoreService::discard_parked_staging() {
     if (!staging_parked()) return;
     clear_staging();
     runtime_->cleanup_pending = !runtime_->staging_root_clean;
+}
+
+void NightCatalogStoreService::discard_parked_group(const NightCatalogMonthGroups &groups, uint32_t key) {
+    if (!staging_parked()) return;
+    auto &dates = runtime_->staged;
+    dates.erase(std::remove_if(dates.begin(), dates.end(),
+        [&](const auto &date) { return groups.group(date.sleep_day) == key; }), dates.end());
 }
 
 void NightCatalogStoreService::reset_operation() {
@@ -719,8 +732,8 @@ bool NightCatalogStagedDate::scratch_path(SleepDayId day, char *out, size_t out_
     char day_text[9] = {};
     if (!day.format_yyyymmdd(day_text, sizeof(day_text))) return false;
 
-    const int written = snprintf(out, out_size, "%s/%s.sources.bin",
-                                 CATALOG_STAGING_ROOT, day_text);
+    const int written = snprintf(out, out_size, "%s/%.4s/%.2s/%s.sources.bin",
+                                 CATALOG_STAGING_ROOT, day_text, day_text + 4, day_text);
     return written > 0 && static_cast<size_t>(written) < out_size;
 }
 
@@ -827,7 +840,8 @@ OperationAdmission NightCatalogStoreService::request_stage(
         // The per-night file was read from its final path in this refresh.
         // Only the missing index entry needs to be installed.
         if (!remember_staged_night(runtime_->staged, {night.sleep_day, night.source_revision.value(),
-                                                     night.source_flags, 0, true, historical_only}, !pages_)) {
+                                                     night.source_flags, 0, true, historical_only, 0,
+                                                     pages_ ? pages_->month_version(night.sleep_day) : 0}, !pages_)) {
             return reject_staging(generation, "night_catalog_staging_ledger_alloc_failed");
         }
         return OperationAdmission::Accepted;
@@ -837,6 +851,7 @@ OperationAdmission NightCatalogStoreService::request_stage(
     runtime_->saving = std::move(single_night);
     runtime_->save_baseline = std::move(previous_date);
     runtime_->pending_stage.historical_only = historical_only;
+    runtime_->pending_stage.base_version = pages_ ? pages_->month_version(night.sleep_day) : 0;
     runtime_->phase = NightCatalogStoreRuntime::Phase::PrepareWrite;
     status_ = {};
     status_.state = NightCatalogStoreState::Saving;
@@ -844,7 +859,7 @@ OperationAdmission NightCatalogStoreService::request_stage(
     return OperationAdmission::Accepted;
 }
 
-OperationAdmission NightCatalogStoreService::request_install(uint32_t generation) {
+OperationAdmission NightCatalogStoreService::request_install(uint32_t generation, const NightCatalogMonthGroups *groups) {
     if (active()) return OperationAdmission::Busy;
     if (!pages_ || !staging() || !runtime_->staging_ready || runtime_->installing ||
         !generation || generation != runtime_->staging_generation) {
@@ -852,6 +867,10 @@ OperationAdmission NightCatalogStoreService::request_install(uint32_t generation
     }
 
     reset_operation();
+    if (groups) {
+        for (auto &date : runtime_->staged) date.publication_group = groups->group(date.sleep_day);
+    }
+
     if (!runtime_->publication.start_staged(*pages_, std::move(runtime_->staged), materialized_)) {
         return reject_staging(generation, "night_catalog_staged_publication_failed");
     }
