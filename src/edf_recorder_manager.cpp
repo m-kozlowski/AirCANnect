@@ -218,6 +218,7 @@ struct EdfRecorderManager::ColdState {
     uint32_t stream_block_count = 0;
     uint32_t stream_block_ms = 0;
     bool stream_loss_logged = false;
+    bool session_had_numeric_frames = false;
 };
 
 void EdfRecorderManager::begin(EventBroker &events,
@@ -1255,6 +1256,7 @@ void EdfRecorderManager::start_session(const SessionStatus &session,
     cold_->stream_block_count = 0;
     cold_->stream_block_ms = 0;
     cold_->stream_loss_logged = false;
+    cold_->session_had_numeric_frames = false;
 
     status_ = {};
     restore_status_carryover(status_, carryover);
@@ -1407,6 +1409,13 @@ void EdfRecorderManager::end_session(const SessionStatus &session,
         status_.frame_drops >= status_.numeric_open_buffer_drops
             ? status_.frame_drops - status_.numeric_open_buffer_drops
             : status_.frame_drops;
+
+    if (!cold_->session_had_numeric_frames && !assembler_.status().frames) {
+        Log::logf(CAT_EDF, LOG_WARN,
+                  "session ended without numeric frames id=%lu gate_seen=%s attach_failures=%lu\n",
+                  static_cast<unsigned long>(status_.session_id), recording_gate_seen ? "yes" : "no",
+                  static_cast<unsigned long>(status_.attach_failures));
+    }
 
     Log::logf(CAT_EDF, LOG_DEBUG,
               "recorder session end id=%lu reason=%s frames=%lu events=%lu\n",
@@ -3113,7 +3122,9 @@ void EdfRecorderManager::drain_stream(uint32_t now_ms) {
             finish_stream_block();
             continue;
         }
-        if (!assembler_.ingest_frame(*frame)) {
+        const bool consumed = assembler_.ingest_frame(*frame);
+        cold_->session_had_numeric_frames |= assembler_.status().frames != 0;
+        if (!consumed) {
             pending_stream_frame_ = frame;
             note_stream_block(*frame, assembler_.status().blocked_reason);
             break;
