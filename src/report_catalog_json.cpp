@@ -280,22 +280,22 @@ std::shared_ptr<const ReportSummaryPage> ReportCatalogJson::page(SleepDayId anch
 
             const auto [owner, night] = therapy_days->contains(anchor) ? find_visible_row(anchor) : OwnedRow{};
             if (missing.valid()) return {};
-            int64_t start = 0, end = 0;
+            const auto start = night ? night->day_start_ms : 0;
+            const auto end = night ? night->day_end_ms : 0;
+            const auto read_days = ReportOximetryCatalog::read_days(anchor, start, end);
             if (night) {
-                write_night(nights.add<JsonObject>(), *this, *owner, *night, true);
-                start = night->day_start_ms;
-                end = night->day_end_ms;
-            } else {
-                // Civil noon is a search anchor only. The recording supplies the actual DST window.
-                anchor.local_noon_epoch_ms(start);
-                start -= 86400000;
-                end = start + 3 * 86400000;
+                auto row = nights.add<JsonObject>();
+                write_night(row, *this, *owner, *night, true);
+                if (read_days.partial) row["oximetry_partial"] = true;
             }
 
             std::vector<size_t, LargeAllocator<size_t>> slices;
-            if (oximetry) oximetry->visit_window(start, end, [&](size_t i, const auto &r) {
-                if (r.noon_s * 1000 < end && r.next_noon_s * 1000 > start)
-                    slices.push_back(i);
+            if (oximetry) oximetry->visit_day_pages(read_days, [&](const auto &page) {
+                oximetry->visit_page(page, [&](size_t i, const auto &r) {
+                    if (!night || std::max({start, r.start_ms, r.noon_s * 1000}) <
+                        std::min({end, r.report_end_ms(), r.next_noon_s * 1000}))
+                        slices.push_back(i);
+                });
             });
             std::sort(slices.begin(), slices.end(), [&](size_t a, size_t b) {
                 const auto &left = (*oximetry)[a], &right = (*oximetry)[b];
@@ -304,19 +304,15 @@ std::shared_ptr<const ReportSummaryPage> ReportCatalogJson::page(SleepDayId anch
             for (const auto i : slices) {
                 const auto &r = (*oximetry)[i];
                 if (!night) {
-                    char day[9]{};
-                    anchor.format_yyyymmdd(day, sizeof(day));
-                    if (strcmp(r.day, day)) continue;
                     if (!nights.size()) {
                         auto row = nights.add<JsonObject>();
-                        row["id"] = day;
+                        row["id"] = r.day;
                         row["start"] = r.noon_s * 1000;
                         row["end"] = r.next_noon_s * 1000;
                         row["oximetryOnly"] = true;
                         row["sessions"].to<JsonArray>();
                     }
-                } else if (std::max({start, r.start_ms, r.noon_s * 1000}) >=
-                           std::min({end, r.report_end_ms(), r.next_noon_s * 1000})) continue;
+                }
                 write_recording(recordings.add<JsonObject>(), r);
             }
 

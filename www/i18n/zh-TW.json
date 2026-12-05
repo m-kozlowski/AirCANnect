@@ -1118,6 +1118,7 @@
     "other": "{count} 份已儲存報告過期"
   },
   "report.period_loaded": "期間已載入",
+  "report.oximetry_partial": "血氧資料不完整：僅顯示最接近此夜的日期。",
   "report.period_summary": "期間摘要",
   "report.period_unavailable": "期間無法使用",
   "report.preferences_failed": "報告偏好設定儲存失敗",

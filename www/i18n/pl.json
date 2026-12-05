@@ -1167,6 +1167,7 @@
     "other": "{count} zapisanych raportów jest nieaktualnych"
   },
   "report.period_loaded": "Okres wczytany",
+  "report.oximetry_partial": "Oksymetria niepełna: pokazano tylko dni najbliższe tej nocy.",
   "report.period_summary": "Podsumowanie okresu",
   "report.period_unavailable": "Okres niedostępny",
   "report.preferences_failed": "Nie udało się zapisać ustawień raportu",

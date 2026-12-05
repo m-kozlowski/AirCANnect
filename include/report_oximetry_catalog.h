@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <string_view>
@@ -24,8 +26,10 @@ struct ReportRecordingDays {
     struct Range {
         int64_t start, end, latest_end;
         size_t first, past;
+        uint16_t exceptional;
     };
     std::vector<Range, LargeAllocator<Range>> ranges;
+    bool has_exceptions = false;
 };
 
 struct ReportOximetryRecording : OximetryCsv::Header {
@@ -49,6 +53,7 @@ struct ReportOximetryRecording : OximetryCsv::Header {
     bool invalid_tracks = false;
 
     std::string path() const;
+    std::string_view directory_day() const { return {csv_bytes ? id + 5 : id, 8}; }
     bool needs_tracks() const { return !planes && !invalid_tracks; }
     auto key() const { return std::make_pair(std::string_view(source), std::string_view(id)); }
     bool same_samples(const ReportOximetryRecording &r) const {
@@ -78,6 +83,7 @@ class ReportOximetryCatalog {
     struct Bounds {
         ReportCalendarDays days;
         int64_t start = INT64_MAX, end = INT64_MIN;
+        uint16_t exceptional = 0;
     };
     struct Slot {
         size_t first;
@@ -152,8 +158,51 @@ public:
     void index_recording_days();
     const ReportRecordingDays *recording_days() const { return days_.get(); }
 
+    // OXI-only reads name a day. CPAP reads use the stored UTC interval.
+    struct DayPage {
+        SleepDayId day;
+        char directory[9], following[9];
+        int64_t start, end;
+    };
+    using PageVisitor = std::function<void(const DayPage &)>;
+    struct ReadDays {
+        int64_t first, last;
+        bool partial;
+    };
+    // The widest captured CPAP window (2026-06-12) was 24h02m34s.
+    // Allow four local noon days for zone differences, DST and late sessions.
+    static constexpr int MaxCpapDays = 4;
+    static ReadDays read_days(SleepDayId night, int64_t start = 0, int64_t end = 0);
+    void visit_day_pages(ReadDays days, const PageVisitor &visit) const;
+
+    template<class Visitor>
+    void visit_page(const DayPage &page, Visitor visit) const {
+        for (auto source = begin(); source != end(); source = stem_range(source->source).second) {
+            for (const char *directory : {page.directory, page.following}) {
+                if (!*directory) continue;
+                const std::string live = std::string("live-") + directory;
+                for (std::string_view prefix : {std::string_view(directory), std::string_view(live)}) {
+                    const auto range = stem_range(source->source, prefix);
+                    for (auto it = range.first; it != range.second; ++it)
+                        if (!strcmp(it->day, page.directory)) visit(size_t(it - begin()), *it);
+                }
+            }
+        }
+
+        if (!days_ || !days_->has_exceptions) return;
+        visit_ranges(page.start, page.end, true, [&](size_t i, const auto &r) {
+            if (!strcmp(r.day, page.directory)) visit(i, r);
+        });
+    }
+
     template<class Visitor>
     void visit_window(int64_t start, int64_t end, Visitor visitor) const {
+        visit_ranges(start, end, false, visitor);
+    }
+
+private:
+    template<class Visitor>
+    void visit_ranges(int64_t start, int64_t end, bool exceptions_only, Visitor visitor) const {
         if (start >= end) return;
         const auto inspect = [&](size_t i) {
             const auto &r = row(i);
@@ -168,10 +217,16 @@ public:
             [](int64_t t, const auto &range) { return t < range.latest_end; });
         for (; it != ranges.end() && it->start < end; ++it) {
             if (it->end <= start) continue;
-            for (size_t i = it->first; i < it->past; ++i) inspect(i);
+            if (!exceptions_only) {
+                for (size_t i = it->first; i < it->past; ++i) inspect(i);
+            } else {
+                for (auto bits = it->exceptional; bits; bits &= bits - 1)
+                    inspect(it->first + __builtin_ctz(bits));
+            }
         }
     }
 
+public:
     const_iterator find_slice(std::string_view source, std::string_view id, int64_t noon) const {
         const auto key = std::make_pair(std::make_pair(source, id), noon);
         const auto it = std::lower_bound(begin(), end(), key,

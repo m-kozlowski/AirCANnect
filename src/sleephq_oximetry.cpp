@@ -9,10 +9,6 @@
 namespace aircannect {
 namespace {
 
-std::string_view directory_day(const ReportOximetryRecording &r) {
-    return {r.csv_bytes ? r.id + 5 : r.id, 8};
-}
-
 bool overlaps(const ReportOximetryRecording &a, const ReportOximetryRecording &b) {
     return a.start_ms < b.end_ms() && b.start_ms < a.end_ms();
 }
@@ -79,7 +75,7 @@ void SleepHqOximetryPlan::begin(Catalog catalog, std::string_view preference, st
     for (const auto &f : files_) {
         const auto &seed = *f.record;
         catalog_->visit_window(seed.start_ms, seed.end_ms(), [&](size_t, const auto &r) {
-            if (directory_day(r) == day || !selected(r) || strcmp(r.device, seed.device) ||
+            if (r.directory_day() == day || !selected(r) || strcmp(r.device, seed.device) ||
                 !overlaps(r, seed)) return;
             const auto it = std::lower_bound(counterparts.begin(), counterparts.end(), &r,
                 [](const File &f, const auto *row) {
@@ -99,14 +95,14 @@ void SleepHqOximetryPlan::begin(Catalog catalog, std::string_view preference, st
 const char *SleepHqOximetryPlan::next_source() {
     while (cursor_ < files_.size()) {
         const char *source = files_[cursor_].record->source;
-        const auto day = directory_day(*files_[cursor_].record);
+        const auto day = files_[cursor_].record->directory_day();
         if (scoped_) day.copy(inventory_day_, 8);
         bool needed = collecting_;
         do {
             const auto &f = files_[cursor_++];
             needed |= f.resume_import || (f.upload != OximetryArchiveFile::Other && !f.confirmed);
         } while (cursor_ < files_.size() && !strcmp(source, files_[cursor_].record->source) &&
-                 (!scoped_ || day == directory_day(*files_[cursor_].record)));
+                 (!scoped_ || day == files_[cursor_].record->directory_day()));
         if (needed) return source;
     }
     return nullptr;

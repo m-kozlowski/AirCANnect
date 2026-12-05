@@ -1155,6 +1155,7 @@
     "other": "{count} saved reports out of date"
   },
   "report.period_loaded": "Period loaded",
+  "report.oximetry_partial": "Oximetry is incomplete: only the days closest to this night are shown.",
   "report.period_summary": "Period summary",
   "report.period_unavailable": "Period unavailable",
   "report.preferences_failed": "report preferences save failed",

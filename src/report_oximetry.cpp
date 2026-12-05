@@ -92,18 +92,23 @@ bool live_bounds(std::string_view id, const uint8_t *tail, size_t length,
     return true;
 }
 
-bool night_window(time_t sample, ReportOximetryRecording &out) {
-    struct tm local{};
-    if (!localtime_r(&sample, &local)) return false;
-    if (local.tm_hour < 12) --local.tm_mday;
+void local_noons(tm &local, int64_t &start, int64_t &end) {
     local.tm_hour = 12;
     local.tm_min = local.tm_sec = 0;
     local.tm_isdst = -1;
-    out.noon_s = mktime(&local);
-    if (!strftime(out.day, sizeof(out.day), "%Y%m%d", &local)) return false;
+    start = mktime(&local);
     ++local.tm_mday;
     local.tm_isdst = -1;
-    out.next_noon_s = mktime(&local);
+    end = mktime(&local);
+}
+
+bool night_window(time_t sample, ReportOximetryRecording &out) {
+    tm local{};
+    if (!localtime_r(&sample, &local)) return false;
+    if (local.tm_hour < 12) --local.tm_mday;
+    local_noons(local, out.noon_s, out.next_noon_s);
+    const time_t noon = out.noon_s;
+    if (!localtime_r(&noon, &local) || !strftime(out.day, sizeof(out.day), "%Y%m%d", &local)) return false;
     return out.noon_s <= sample && sample < out.next_noon_s;
 }
 
@@ -151,7 +156,52 @@ bool ReportOximetryArchive::ring_offset(int64_t start_ms, const NightLookup &nig
 
 std::string ReportOximetryRecording::path() const {
     return std::string(OximetryArchiveRoot) + "/" + source + "/" +
-           std::string(csv_bytes ? id + 5 : id, 8) + "/" + id + (csv_bytes ? ".csv" : ".bin");
+           std::string(directory_day()) + "/" + id + (csv_bytes ? ".csv" : ".bin");
+}
+
+ReportOximetryCatalog::ReadDays ReportOximetryCatalog::read_days(SleepDayId night, int64_t start, int64_t end) {
+    const int64_t anchor = night.epoch_days();
+    if (start >= end) return {anchor, anchor, false};
+
+    const auto oxi_day = [](int64_t ms) -> int64_t {
+        const time_t stamp = ms / 1000 - (ms % 1000 < 0);
+        tm local{};
+        if (!localtime_r(&stamp, &local)) return ms < 0 ? INT32_MIN : INT32_MAX;
+        return calendar_days_from_civil(local.tm_year + 1900, local.tm_mon + 1, local.tm_mday)
+               - (local.tm_hour < 12);
+    };
+    const auto first = oxi_day(start), last = oxi_day(end - 1);
+    if (last - first < MaxCpapDays) return {first, last, false};
+
+    // Prefer the later day at equal distance (sessions can run past noon).
+    const auto begin = std::clamp(anchor - (MaxCpapDays - 1) / 2, first, last - MaxCpapDays + 1);
+    return {begin, begin + MaxCpapDays - 1, true};
+}
+
+void ReportOximetryCatalog::visit_day_pages(ReadDays days, const PageVisitor &visit) const {
+    if (!days_) return;
+    for (auto stamp = days.first; stamp <= days.last; ++stamp) {
+        SleepDayId day;
+        if (!SleepDayId::from_epoch_days(stamp, day) || !days_->days.contains(day)) continue;
+
+        int year;
+        unsigned month, dom;
+        calendar_civil_from_days(day.epoch_days(), year, month, dom);
+        tm local{};
+        local.tm_year = year - 1900;
+        local.tm_mon = month - 1;
+        local.tm_mday = dom;
+        DayPage page{day, {}, {}, 0, 0};
+        local_noons(local, page.start, page.end);
+        page.start *= 1000;
+        page.end *= 1000;
+
+        day.format_yyyymmdd(page.directory, sizeof(page.directory));
+        SleepDayId following;
+        if (SleepDayId::from_epoch_days(day.epoch_days() + 1, following))
+            following.format_yyyymmdd(page.following, sizeof(page.following));
+        visit(page);
+    }
 }
 
 void ReportOximetryCatalog::rebase(size_t p) {
@@ -233,9 +283,19 @@ void ReportOximetryCatalog::index_recording_days() {
     for (auto &slot : blocks_) {
         if (!slot.bounds) {
             auto bounds = std::allocate_shared<Bounds>(LargeAllocator<Bounds>());
-            for (const auto &r : *slot.data) {
+            for (size_t i = 0; i < slot.data->size(); ++i) {
+                const auto &r = (*slot.data)[i];
                 SleepDayId day;
-                if (SleepDayId::from_yyyymmdd(r.day, day)) bounds->days.set(day, true);
+                if (SleepDayId::from_yyyymmdd(r.day, day)) {
+                    bounds->days.set(day, true);
+                    if (r.directory_day() != r.day) {
+                        SleepDayId next;
+                        char text[9]{};
+                        if (!SleepDayId::from_epoch_days(day.epoch_days() + 1, next) ||
+                            !next.format_yyyymmdd(text, sizeof(text)) || r.directory_day() != text)
+                            bounds->exceptional |= uint16_t(1u << i);
+                    }
+                }
                 bounds->start = std::min(bounds->start, r.start_ms);
                 bounds->end = std::max(bounds->end, r.report_end_ms());
             }
@@ -247,8 +307,9 @@ void ReportOximetryCatalog::index_recording_days() {
             if (it != days.end() && it->key == group.key) it->bits |= group.bits;
             else days.insert(it, group);
         }
+        index->has_exceptions |= slot.bounds->exceptional != 0;
         index->ranges.push_back({slot.bounds->start, slot.bounds->end, 0,
-                                 slot.first, slot.first + slot.data->size()});
+                                 slot.first, slot.first + slot.data->size(), slot.bounds->exceptional});
     }
 
     std::sort(index->ranges.begin(), index->ranges.end(), [](const auto &a, const auto &b) {

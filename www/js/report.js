@@ -3235,6 +3235,7 @@
     function renderReportViewMode(night) {
       const period = reportViewMode === "period";
       const oximetryOnly = !period && !!(reportResult || night)?.oximetryOnly;
+      document.getElementById("reportOximetryPartial").hidden = period || !night?.oximetry_partial;
       const picker = document.getElementById("reportOximetryPicker");
       if (picker) {
         const pending = !period && night && !oximetryView.night && nightOximetryFiles(night).length > 0;
