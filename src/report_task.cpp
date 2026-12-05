@@ -5087,6 +5087,7 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                 }
                 if (runtime.refresh_install_complete && !runtime.refresh_source_change)
                     runtime.saved_summary_checked = true;
+                if (monthly_install && !target_day.valid() && fallback_cleanup_) fallback_cleanup_(*this);
                 if (!runtime.refresh_install_complete) {
                     runtime.pending_catalog_save = refreshed_catalog;
                     runtime.pending_catalog_save_generation = monthly_target

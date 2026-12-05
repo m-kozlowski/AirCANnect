@@ -524,6 +524,7 @@ struct NightCatalogRefreshRuntime {
         parsed_fallbacks = nullptr;
         fallback_record_capacity = 0;
         fallback_record_count = 0;
+        empty_fallback_day = {};
 
         scan_index = 0;
         current_path[0] = '\0';
@@ -729,6 +730,7 @@ struct NightCatalogRefreshRuntime {
     ParsedFallback *parsed_fallbacks = nullptr;
     size_t fallback_record_capacity = 0;
     size_t fallback_record_count = 0;
+    SleepDayId empty_fallback_day;
 
     NightCatalogBuilder builder;
     std::vector<NightCatalogSummaryInput, LargeAllocator<NightCatalogSummaryInput>> night_summary;
@@ -1980,6 +1982,13 @@ bool finish_fallback_read(NightCatalogRefreshRuntime &runtime,
         return true;
     }
 
+    if (runtime.previous_catalog && view.redundant_for(*runtime.previous_catalog)) {
+        runtime.empty_fallback_day = info.sleep_day;
+        ++runtime.scan_index;
+        runtime.phase = NightCatalogRefreshRuntime::Phase::SelectFallback;
+        return true;
+    }
+
     NightCatalogFallbackInput &out =
         runtime.fallback_records[runtime.fallback_record_count];
     ParsedFallback &parsed = runtime.parsed_fallbacks[runtime.fallback_record_count];
@@ -3044,7 +3053,7 @@ bool NightCatalogRefreshService::poll() {
 
             if (previous &&
                 ((runtime_->target.directory_day.valid() && (previous->source_flags & NIGHT_CATALOG_SOURCE_SUMMARY_FALLBACK)) ||
-                 (runtime_->fallback_record_count && !runtime_->edf_session_count &&
+                 ((runtime_->fallback_record_count || runtime_->empty_fallback_day == day) && !runtime_->edf_session_count &&
                   retain_unobserved_summary(*runtime_, *previous)))) {
                 const auto single = NightCatalogBuilder::select_night(*runtime_->previous_catalog, day);
                 runtime_->recovered_summary = single
@@ -3221,6 +3230,10 @@ bool NightCatalogRefreshService::poll() {
             if (!previous) return true;
 
             const auto *rebuilt = runtime_->building_catalog->find(previous->sleep_day);
+            if (runtime_->empty_fallback_day == previous->sleep_day && rebuilt &&
+                (rebuilt->source_flags & (NIGHT_CATALOG_SOURCE_SUMMARY_FALLBACK | NIGHT_CATALOG_SOURCE_EDF))) {
+                return true;
+            }
             if (!rebuilt && retain_unobserved_summary(*runtime_, *previous)) {
                 runtime_->preserve_day = previous->sleep_day;
                 ++status_.preserved_nights;

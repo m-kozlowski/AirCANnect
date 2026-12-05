@@ -60,11 +60,14 @@ struct ReportFallbackArtifactInfo {
 
 struct ReportFallbackArtifactView {
     ReportFallbackArtifactInfo info;
+    // Set only by a complete metadata decode, never by header inspection.
+    bool empty_acquisition = false;
     const uint8_t *session_bytes = nullptr;
     const uint8_t *section_bytes = nullptr;
 
     bool session(size_t index, NightCatalogTimeRange &out) const;
     bool section(size_t index, ReportFallbackSection &out) const;
+    bool redundant_for(const NightCatalog &catalog) const;
 };
 
 class ReportFallbackArtifactCodec {

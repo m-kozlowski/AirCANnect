@@ -335,6 +335,8 @@ public:
     std::shared_ptr<const ReportOximetryCatalog> oximetry_originals() const;
     // Register before begin() when another SD consumer needs the same clock mapping.
     using OximetryCatalogConsumer = void (*)(std::shared_ptr<const ReportOximetryCatalog>);
+    using FallbackCleanupRequest = void (*)(const ReportTask &);
+    void set_fallback_cleanup_request(FallbackCleanupRequest request) { fallback_cleanup_ = request; }
     void set_oximetry_catalog_consumer(OximetryCatalogConsumer consumer) {
         oximetry_consumer_ = consumer;
     }
@@ -370,6 +372,7 @@ private:
 
     Runtime *runtime_ = nullptr;
     OximetryCatalogConsumer oximetry_consumer_ = nullptr;
+    FallbackCleanupRequest fallback_cleanup_ = nullptr;
 };
 
 }  // namespace aircannect

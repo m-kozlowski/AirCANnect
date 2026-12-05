@@ -64,6 +64,7 @@
 #include "report_preferences_service.h"
 #include "report_spool_service.h"
 #include "report_task.h"
+#include "report_fallback_cleanup.h"
 #include "resmed_firmware_http_controller.h"
 #include "resmed_firmware_preparer.h"
 #include "resmed_firmware_repository.h"
@@ -1659,6 +1660,7 @@ void setup() {
                   "AS11 reconnect recovery failed to start\n");
     }
     report_task.set_oximetry_catalog_consumer(OximetryCsv::publish_catalog);
+    report_task.set_fallback_cleanup_request(ReportFallbackCleanup::request);
     if (!report_task.begin(StorageService::read_port(),
                            StorageService::atomic_write_port(),
                            StorageService::scan_port(),

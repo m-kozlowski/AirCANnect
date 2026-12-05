@@ -1053,6 +1053,13 @@ bool ReportEngine::finish_fallback_metadata_load(uint32_t now_ms) {
     }
 
     char path[AC_STORAGE_PATH_MAX] = {};
+    if (!(night->source_flags & NIGHT_CATALOG_SOURCE_SPOOL_FALLBACK) && view.redundant_for(*build_sources_)) {
+        // A committed removal can precede physical cleanup on this mount.
+        fallback_checked_ = true;
+        metadata_loader_.reset();
+        return start_build(now_ms, std::move(build_sources_));
+    }
+
     report_fallback_artifact_path(night->sleep_day, path, sizeof(path));
     const auto restored = NightCatalogBuilder::restore_fallback(
         *build_sources_, path, view, static_cast<int64_t>(load.modified));

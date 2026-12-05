@@ -43,6 +43,7 @@
 #include "storage_path_service.h"
 #include "storage_range_write_service.h"
 #include "storage_receipt_migration.h"
+#include "report_fallback_cleanup.h"
 #include "storage_read_file.h"
 #include "storage_scan_service.h"
 #include "storage_stream_service.h"
@@ -2706,6 +2707,7 @@ bool process_usb_mode() {
 
         if (!OximetryCsv::release_media()) return true;
         ReceiptMigration::release_media();
+        ReportFallbackCleanup::release_media();
 
         if (!released) {
             (void)process_close_all();
@@ -2806,7 +2808,10 @@ void task_entry(void *) {
         const bool capture_running = storage_therapy_active.load() &&
                                       !capture_paused.load();
         delete_service.set_paused(!delete_work_allowed.load() || capture_running);
-        if (!Storage::mounted()) ReceiptMigration::release_media();
+        if (!Storage::mounted()) {
+            ReceiptMigration::release_media();
+            ReportFallbackCleanup::release_media();
+        }
         else if (!delete_work_allowed.load() || capture_running) ReceiptMigration::pause();
 
         if (read_release_requested.exchange(false, std::memory_order_acq_rel)) {
@@ -2948,7 +2953,8 @@ void task_entry(void *) {
                                          !capture_running)) {
                     did_work = true;
                 } else if (storage_mounted && !capture_running && !StorageUsb::suspended() &&
-                           delete_work_allowed.load() && ReceiptMigration::step(now_ms)) {
+                           delete_work_allowed.load() &&
+                           (ReceiptMigration::step(now_ms) || ReportFallbackCleanup::step(now_ms))) {
                     did_work = true;
                 }
             }
