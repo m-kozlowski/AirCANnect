@@ -211,6 +211,7 @@ OperationSubmission StorageAtomicWriteService::request_write(
     job_->source_size = source_size;
     job_->free_reserve_bytes = command.free_reserve_bytes;
     job_->staged_source = !command.staged_path.empty();
+    job_->change = command.change;
     job_->replace_existing = command.replace_existing;
     copy_cstr(job_->path, sizeof(job_->path), command.path.c_str());
     copy_cstr(job_->staged_path, sizeof(job_->staged_path),
@@ -469,7 +470,7 @@ bool StorageAtomicWriteService::publish_locked(const char *&error) {
         error = "previous_preserve_failed";
         return false;
     }
-    if (!Storage::rename(NEW_FILE_PATH, job_->path)) {
+    if (!Storage::rename(NEW_FILE_PATH, job_->path, job_->change)) {
         if (had_previous) {
             (void)Storage::rename(PREVIOUS_FILE_PATH, job_->path);
         }

@@ -55,6 +55,8 @@ struct NightCatalogRefreshTarget {
     char datalog_sleep_day[9] = {};
     // Scan a wider inventory, but read only raw days in this night's sources.
     bool all_datalog_days = false;
+    // A paged source update stages this directory and any raw-clock counterpart.
+    SleepDayId directory_day;
 
     bool valid() const {
         return sleep_day.valid() && datalog_sleep_day[0] != '\0';

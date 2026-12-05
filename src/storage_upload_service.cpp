@@ -579,6 +579,7 @@ bool StorageUploadService::submit_publication_locked(const char *&error) {
     command.staged_size = job_->status.total_bytes;
     command.free_reserve_bytes = job_->free_reserve_bytes;
     command.lane = StorageAtomicWriteLane::Foreground;
+    command.change = StoragePathChange::UserMutation;
     command.generation = next_publish_generation_;
     command.replace_existing =
         job_->conflict == StorageUploadConflict::Replace;

@@ -92,6 +92,7 @@ struct ReportSourceChange {
     uint32_t revision = 0;
     ReportOximetryChange oximetry{};
     RemovedStorageFiles removals{};
+    bool datalog_directory = false;
 
     bool valid() const {
         return first_day.valid() && last_day.valid() &&
@@ -119,6 +120,7 @@ struct ReportSourceChange {
         if (other.first_day < first_day) first_day = other.first_day;
         if (last_day < other.last_day) last_day = other.last_day;
         if (revision < other.revision) revision = other.revision;
+        datalog_directory |= other.datalog_directory;
     }
 };
 

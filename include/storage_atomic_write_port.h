@@ -23,6 +23,7 @@ struct StorageAtomicWriteCommand : StorageWritePayload {
     StorageAtomicWriteLane lane = StorageAtomicWriteLane::Maintenance;
     uint32_t generation = 0;
     bool replace_existing = true;
+    StoragePathChange change = StoragePathChange::InternalMove;
 
     bool valid() const {
         uint64_t source_size = 0;

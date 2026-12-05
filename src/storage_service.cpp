@@ -491,7 +491,19 @@ void storage_path_changed(const char *path, StoragePathChange change) {
     removed_files.note_monthly_index_change(path, change);
     auto &owners = removed_files.owners;
     ReportOximetryChange ox;
-    if (below("/DATALOG") || name == "/STR.edf" || below(EDF_SESSION_METADATA_ROOT) ||
+    SleepDayId directory_day;
+    const char *root = storage_path_in_tree(path, "/DATALOG", false) ? "/DATALOG" :
+        storage_path_in_tree(path, EDF_SESSION_METADATA_ROOT, false) ? EDF_SESSION_METADATA_ROOT : nullptr;
+    if (root && name.size() > strlen(root) + 1) {
+        auto component = name.substr(strlen(root) + 1);
+        component = component.substr(0, component.find('/'));
+        if (component.size() == 8) {
+            char date[9]{};
+            component.copy(date, 8);
+            SleepDayId::from_yyyymmdd(date, directory_day);
+        }
+    }
+    if ((root && name.size() <= strlen(root) + 1) || name == "/STR.edf" ||
         below(REPORT_FALLBACK_ARTIFACT_ROOT)) owners |= RemovedStorageFiles::NightSources;
     if (name == NIGHT_CATALOG_STORE_PATH) owners |= RemovedStorageFiles::NightStore;
     if (below(REPORT_SIGNAL_STORE_ROOT) && ends("/sources.bin")) {
@@ -521,8 +533,14 @@ void storage_path_changed(const char *path, StoragePathChange change) {
         else if (suffix.substr(0, 6) == "clock/" && ends(".json"))
             ox = ReportOximetryChange::published(true, source);
     }
-    if (!owners && !ox.pending) return;
+    if (!owners && !ox.pending && !directory_day.valid()) return;
 
+    if (directory_day.valid()) {
+        ReportSourceChange dated{directory_day, directory_day};
+        dated.datalog_directory = true;
+        merge_report_source_change(pending_report_source_changes, pending_report_source_change_count,
+                                   dated);
+    }
     portENTER_CRITICAL(&oximetry_change_lock);
     pending_removed_files.removals.merge(removed_files);
     pending_removed_files.oximetry.merge(ox);
@@ -540,7 +558,8 @@ bool deliver_report_source_change() {
 
     auto notice = removed;
     notice.oximetry.merge(publication);
-    if (!notice.removals.owners && !notice.oximetry.pending && !pending_report_source_change_count) return false;
+    if (!notice.removals.owners && !notice.oximetry.pending &&
+        (deleting || !pending_report_source_change_count)) return false;
 
     ReportSourceChangeCallback callback = nullptr;
     void *context = nullptr;
@@ -565,12 +584,8 @@ bool deliver_report_source_change() {
                          OperationAdmission::Accepted) {
         return false;
     }
-
-    // Only this storage worker appends and consumes pending notices.
-    for (size_t i = 1; i < pending_report_source_change_count; ++i) {
-        pending_report_source_changes[i - 1] =
-            pending_report_source_changes[i];
-    }
+    for (size_t i = 1; i < pending_report_source_change_count; ++i)
+        pending_report_source_changes[i - 1] = pending_report_source_changes[i];
     pending_report_source_changes[--pending_report_source_change_count] = {};
     return true;
 }
