@@ -70,7 +70,8 @@ ReportRequestEnqueueResult ReportRequestQueue::enqueue(
     ReportRequestPriority priority,
     uint32_t generation,
     bool force_rebuild,
-    ReportRequestIntent intent) {
+    ReportRequestIntent intent,
+    std::shared_ptr<const NightCatalog> sources) {
     if (!artifact.valid() || generation == 0 || !slots_ ||
         (intent == ReportRequestIntent::LoadMetadata && force_rebuild)) {
         return {};
@@ -99,6 +100,7 @@ ReportRequestEnqueueResult ReportRequestQueue::enqueue(
         if (slots_[existing].artifact == artifact) {
 
             ReportArtifactRequest &request = slots_[existing];
+            request.sources = std::move(sources);
             const bool priority_upgrade = report_request_priority_higher(
                 priority, request.priority);
             const bool rebuild_upgrade =
@@ -144,9 +146,16 @@ ReportRequestEnqueueResult ReportRequestQueue::enqueue(
     request.priority = priority;
     request.force_rebuild = force_rebuild;
     request.intent = intent;
+    request.sources = std::move(sources);
     return {replaced ? ReportRequestEnqueueStatus::Replaced
                      : ReportRequestEnqueueStatus::Queued,
             request.ticket};
+}
+
+void ReportRequestQueue::update_sources(std::shared_ptr<const NightCatalog> sources, SleepDayId day) {
+    for (size_t i = 0; i < count_; ++i) {
+        if (!day.valid() || slots_[i].artifact.sleep_day == day) slots_[i].sources = sources;
+    }
 }
 
 ReportRequestSelection ReportRequestQueue::take_next(

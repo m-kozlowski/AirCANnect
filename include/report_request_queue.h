@@ -2,11 +2,14 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <memory>
 
 #include "operation_outcome.h"
 #include "report_artifact_key.h"
 
 namespace aircannect {
+
+class NightCatalog;
 
 enum class ReportRequestPriority : uint8_t {
     Foreground,
@@ -32,6 +35,7 @@ struct ReportArtifactRequest {
     uint32_t ready_at_ms = 0;
     uint8_t attempts = 0;
     ReportRequestIntent intent = ReportRequestIntent::Build;
+    std::shared_ptr<const NightCatalog> sources;
 };
 
 enum class ReportRequestEnqueueStatus : uint8_t {
@@ -66,7 +70,9 @@ public:
                                        ReportRequestPriority priority,
                                        uint32_t generation,
                                        bool force_rebuild = false,
-                                       ReportRequestIntent intent = ReportRequestIntent::Build);
+                                       ReportRequestIntent intent = ReportRequestIntent::Build,
+                                       std::shared_ptr<const NightCatalog> sources = {});
+    void update_sources(std::shared_ptr<const NightCatalog> sources, SleepDayId day = {});
     ReportRequestSelection take_next(uint32_t now_ms,
                                      ReportArtifactRequest &request);
     OperationOutcome retry(ReportArtifactRequest request,

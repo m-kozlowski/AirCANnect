@@ -134,11 +134,49 @@ struct ReportPublishedState {
     std::shared_ptr<const ReportCatalogJson> catalog_json;
     std::shared_ptr<const NightCatalogLayoutIssues> layout_issues;
     std::shared_ptr<const ReportOximetryCatalog> originals;
+    std::shared_ptr<const ReportCalendarDays> indexed_days;
+    std::shared_ptr<const NightCatalog> months[2];
+    uint32_t absent_metadata[2]{};
+    bool migrating = false;
+
+    uint64_t period_inputs(const ReportPeriodKey &key) const {
+        if (indexed_days) {
+            return report_period_store_revision(key, *indexed_days, store_catalog.get(), layout_issues.get());
+        }
+        return catalog ? report_period_revision(key, *catalog, store_catalog.get(), layout_issues.get()) : 0;
+    }
+
+    const NightCatalog *month_for(SleepDayId day) const {
+        for (const auto &month : months) {
+            if (month && month->find(day)) return month.get();
+        }
+        return nullptr;
+    }
+};
+
+struct PeriodWindow {
+    // Bounds are worker-only. Cached inputs and mode are installed with the
+    // result under the command mutex. Only invalidation crosses it.
+    SleepDayId first, last;
+    uint64_t inputs = 0;
+    bool monthly = false;
+    std::atomic<bool> stale{true};
+
+    void set(const ReportPeriodKey &key, uint64_t stamp, bool paged) {
+        first = key.first();
+        last = key.end;
+        inputs = stamp;
+        monthly = paged;
+        stale = false;
+    }
+
+    void changed(SleepDayId day) {
+        if (!day.valid() || (!(day < first) && !(last < day))) stale = true;
+    }
 };
 
 enum class CatalogStorePurpose : uint8_t {
     None,
-    Load,
     Save,
     SourceUpdate,
     RebuildLoad,
@@ -253,10 +291,7 @@ int64_t align_block_start(int64_t timestamp_ms) {
 
 }  // namespace
 
-struct ReportTask::Runtime {
-    using RebuildSelection =
-        std::vector<ReportArtifactKey, LargeAllocator<ReportArtifactKey>>;
-
+struct ReportTask::Runtime : NightCatalogCommitObserver {
     enum WakeInput : uint32_t {
         Command = 1, Activity = 2, Capture = 4, RefreshInputs = 8, Sources = 16,
         Summary = 32, Archive = 64, Media = 128, Status = 256,
@@ -368,21 +403,12 @@ struct ReportTask::Runtime {
                 return OperationAdmission::Accepted;
             }
 
-            if (published && published->catalog) {
-                const auto revision = report_period_revision(
-                    key, *published->catalog, published->store_catalog.get(),
-                    issues.get());
-
-                for (auto &cached : period_cache) {
-                    if (cached && cached->key == key && cached->revision == revision) {
-                        if (retry_failed && cached->error[0]) {
-                            retry_slot = &cached;
-                            break;
-                        }
-                        if (period_ready) *period_ready = cached;
-                        unlock();
-                        return OperationAdmission::Accepted;
-                    }
+            if (auto *slot = cached_period_locked(key, published)) {
+                if (retry_failed && (*slot)->error[0]) retry_slot = slot;
+                else {
+                    if (period_ready) *period_ready = *slot;
+                    unlock();
+                    return OperationAdmission::Accepted;
                 }
             }
         }
@@ -395,7 +421,7 @@ struct ReportTask::Runtime {
         const auto rebuild_state = command.kind == ReportTaskCommandKind::Rebuild
             ? published_state() : nullptr;
         if (command.kind == ReportTaskCommandKind::Rebuild &&
-            (!rebuild_state || !rebuild_state->catalog)) {
+            (!rebuild_state || !rebuild_state->indexed_days)) {
             unlock();
             return OperationAdmission::Rejected;
         }
@@ -451,36 +477,13 @@ struct ReportTask::Runtime {
         if (retry_slot) retry_slot->reset();
 
         if (command.kind == ReportTaskCommandKind::Rebuild) {
-            RebuildSelection selected;
-            const auto &snapshot = *rebuild_state->catalog;
-            size_t count = 0;
-            for (size_t i = 0; i < snapshot.size(); ++i) {
-                const auto &night = *snapshot.record(i);
-                if (!(night.sleep_day < command.first_day) &&
-                    !(command.last_day < night.sleep_day)) ++count;
-            }
-
-            try {
-                selected.reserve(count);
-                for (size_t i = 0; i < snapshot.size(); ++i) {
-                    const auto &night = *snapshot.record(i);
-                    if (night.sleep_day < command.first_day ||
-                        command.last_day < night.sleep_day) continue;
-
-                    selected.push_back(ReportArtifactKey::result(
-                        night.sleep_day, night.source_revision));
-                }
-            } catch (const std::bad_alloc &) {
-                unlock();
-                return OperationAdmission::Rejected;
-            }
-
-            rebuild_selection.swap(selected);
+            rebuild_days = rebuild_state->indexed_days;
             rebuild = {};
             rebuild.generation = command.generation;
             rebuild.active = true;
             rebuild.first_day = command.first_day;
             rebuild.last_day = command.last_day;
+            rebuild_next = rebuild_days->nearest(command.last_day.epoch_days(), false);
         }
 
         commands[command_count++] = command;
@@ -489,7 +492,7 @@ struct ReportTask::Runtime {
         return OperationAdmission::Accepted;
     }
 
-    bool pop(ReportTaskCommand &command) {
+    bool pop(ReportTaskCommand &command, bool read_only = false) {
         if (!lock()) return false;
         if (command_count == 0) {
             unlock();
@@ -498,6 +501,8 @@ struct ReportTask::Runtime {
 
         size_t selected = SIZE_MAX;
         for (size_t i = 0; i < command_count; ++i) {
+            if (read_only && (commands[i].kind != ReportTaskCommandKind::MaterializeNight ||
+                             commands[i].intent != ReportRequestIntent::LoadMetadata)) continue;
             if (commands[i].kind == ReportTaskCommandKind::PreviewDates ||
                 commands[i].kind == ReportTaskCommandKind::RepairDates) {
                 if (!catalog || local_background_work_blocked() ||
@@ -507,9 +512,11 @@ struct ReportTask::Runtime {
                     capture_sources.active() || period_running || rebuild.active ||
                     !engine.idle() || generation_cleanup.deleting()) continue;
             }
-            if (commands[i].kind == ReportTaskCommandKind::Period &&
-                (period_running || !catalog || store_catalog_load_pending ||
-                 store_catalog_loader.status().active() || activity.ota_install_active)) continue;
+            if (commands[i].kind == ReportTaskCommandKind::Period) {
+                if (period_running || activity.ota_install_active) continue;
+                if (!catalog_pages.present_days() &&
+                    (!catalog || store_catalog_load_pending || store_catalog_loader.status().active())) continue;
+            }
             if (selected == SIZE_MAX) selected = i;
             if (commands[i].priority == ReportRequestPriority::Foreground) {
                 selected = i;
@@ -532,17 +539,67 @@ struct ReportTask::Runtime {
         return true;
     }
 
-    void start_period(const std::shared_ptr<const NightCatalog> &source,
-                      const std::shared_ptr<const ReportSignalStoreCatalog> &stored,
-                      uint64_t revision) {
-        const auto issues = catalog_store.layout_issues();
-        if (period_service.start(period_key, source, stored, revision, issues)) return;
+    std::shared_ptr<const ReportPeriodResult> *cached_period_locked(
+            const ReportPeriodKey &key, const std::shared_ptr<const ReportPublishedState> &state) {
+        if (!state || (!state->indexed_days && !state->catalog)) return nullptr;
+
+        for (size_t i = 0; i < 5; ++i) {
+            if (!period_cache[i] || !(period_cache[i]->key == key)) continue;
+            const auto &window = period_windows[i];
+            if (window.monthly == bool(state->indexed_days) &&
+                window.inputs == state->period_inputs(key) && !window.stale) return &period_cache[i];
+        }
+        return nullptr;
+    }
+
+    void start_period(const std::shared_ptr<const ReportPublishedState> &state) {
+        period_completed.reset();
+        const auto revision = state ? state->period_inputs(period_key) : 0;
+        current_period.set(period_key, revision, state && state->indexed_days);
+
+        if (state && (state->indexed_days
+                ? period_service.start_months(period_key, state->indexed_days, state->store_catalog,
+                                              state->layout_issues)
+                : period_service.start(period_key, state->catalog, state->store_catalog, revision,
+                                       state->layout_issues))) return;
 
         auto failed = std::make_shared<ReportPeriodResult>();
         failed->key = period_key;
         failed->revision = revision;
         copy_cstr(failed->error, sizeof(failed->error), "period_alloc");
         period_completed = std::move(failed);
+    }
+
+    // Called on the worker for committed dates, or with no date on mount/replay.
+    void report_consumer_dates_changed(SleepDayId day = {}) {
+        current_period.changed(day);
+        for (auto &window : period_windows) window.changed(day);
+        display_dirty = true;
+    }
+
+    bool poll_display_summary() {
+        const auto days = catalog_pages.present_days();
+        if (!days) return false;
+
+        if (display_dirty) {
+            display_builder.begin(days);
+            display_dirty = false;
+        } else if (!display_builder.needed_month().valid()) return false;
+
+        const auto day = display_builder.needed_month();
+        if (day.valid()) {
+            bool pending = false;
+            const auto month = task_owner.month_snapshot(day, pending);
+            if (!month || !month->find(day)) return false;
+
+            display_builder.append(*month);
+            if (display_builder.needed_month().valid()) return true;
+        }
+
+        display_summary = display_builder.finish();
+        display_builder = {};
+        publish_state();
+        return true;
     }
 
     bool layout_blocked(SleepDayId day) const {
@@ -646,6 +703,10 @@ struct ReportTask::Runtime {
             !capture_storage_ready() ||
             !deadline_due(now_ms, capture_retry_at_ms)) return false;
 
+        const auto day = rollover_session.raw_segment_start_ms
+            ? rollover_session.canonical_sleep_day : capture_session.canonical_sleep_day;
+        if (catalog_pages.present_days() && !select_work_scope(day)) return false;
+
         if (rollover_session.raw_segment_start_ms) {
             if (layout_blocked(rollover_session.canonical_sleep_day)) {
                 record_failure("capture", "report_layout_night_blocked",
@@ -735,7 +796,11 @@ struct ReportTask::Runtime {
             return false;
         }
 
-        const auto next = capture_input.build(catalog, end_ms);
+        const auto previous = catalog_pages.present_days() && catalog
+            ? catalog->find(day) ? NightCatalogBuilder::select_night(*catalog, day) : empty_scope
+            : catalog;
+        if (catalog && !previous) return false;
+        const auto next = capture_input.build(previous, end_ms);
         if (!next) {
             capture_checked_revision = 0;
             capture_retry_at_ms = now_ms + CATALOG_RETRY_MAX_MS;
@@ -889,12 +954,23 @@ struct ReportTask::Runtime {
         pending_oximetry_change = {};
         auto removals = pending_removals;
         if (catalog_store.active() || catalog_store.staging()) removals.owners &= ~RemovedStorageFiles::NightStore;
+        if (catalog_store.active() || catalog_store.staging() || catalog_refresh.active() ||
+            date_repair.active() || pending_catalog_save || pending_source_update) {
+            removals.owners &= ~RemovedStorageFiles::MonthlyIndex;
+        }
         if (summary_archive.status().active) removals.owners &= ~RemovedStorageFiles::SummaryJournal;
         pending_removals.owners &= ~removals.owners;
         if (!(pending_removals.owners & RemovedStorageFiles::NightStore))
             pending_removals.first_source = pending_removals.last_source = {};
+        if (removals.owners & RemovedStorageFiles::MonthlyIndex) {
+            requested_month = {};
+            requested_month_signal.reset();
+            failed_month = 0;
+            for (auto &entry : period_cache) entry.reset();
+        }
         unlock();
 
+        if (removals.owners & RemovedStorageFiles::MonthlyIndex) invalidate_month_index();
         if (removals.owners & RemovedStorageFiles::SummaryJournal) summary_archive.forget_media();
         if (removals.owners & RemovedStorageFiles::NightStore)
             catalog_store.invalidate_sources(removals.first_source, removals.last_source);
@@ -918,20 +994,324 @@ struct ReportTask::Runtime {
 #pragma GCC diagnostic pop
     }
 
+    static unsigned month_key(SleepDayId day) {
+        int year;
+        unsigned month, dom;
+        return day.valid() && calendar_civil_from_days(day.epoch_days(), year, month, dom)
+            ? unsigned(year) * 12 + month : 0;
+    }
+
+    void request_month(SleepDayId day, ReportMonthRead *read = nullptr) {
+        if (!day.valid() || !lock()) return;
+        const bool admitted = !requested_month.valid() ||
+            (failed_month && month_key(requested_month) == failed_month && month_key(day) != failed_month);
+        if (admitted) {
+            requested_month = day;
+            requested_month_signal.reset();
+        }
+        if (read && month_key(requested_month) == month_key(day)) {
+            if (!requested_month_signal) {
+                try {
+                    requested_month_signal = read->signal ? read->signal :
+                        std::make_shared<ReportMonthRead::Signal>(nullptr);
+                } catch (const std::bad_alloc &) { read->error = "report_month_alloc_failed"; }
+            }
+            read->signal = requested_month_signal;
+        }
+        unlock();
+        if (admitted) wake(Command);
+    }
+
+    void request_directory() {
+        if (!legacy_view_requested.exchange(true)) wake(Command);
+    }
+
+    void admit_night_command(const ReportTaskCommand &command) {
+        const auto state = published_state();
+        bool pending = false;
+        auto scope = state && state->indexed_days ? task_owner.month_snapshot(command.sleep_day, pending)
+                                                  : catalog;
+        if (!scope || pending) {
+            if (pending || !catalog) (void)enqueue(command);
+            return;
+        }
+
+        const auto *night = scope->find(command.sleep_day);
+        if (!night || layout_blocked(command.sleep_day)) return;
+        const auto intent = command.intent;
+        engine.use_month(scope);
+        const auto queued = engine.request(ReportArtifactKey::result(command.sleep_day, night->source_revision),
+                                           command.priority, command.generation, command.force_rebuild, intent);
+        engine.use_month(catalog);
+
+        if (queued.status == ReportRequestEnqueueStatus::Full) (void)enqueue(command);
+        else if (queued.status == ReportRequestEnqueueStatus::Invalid)
+            record_failure("queue_build", "report_request_rejected", command.sleep_day);
+        else if (intent == ReportRequestIntent::Build) clear_failure(command.sleep_day);
+    }
+
+    void months_available(const NightCatalogHead &head, NightCatalogAvailableYears) override {
+        legacy_view.forget_media();
+        legacy_view_requested = false;
+        month_reader.read_committed(*catalog_reads, head, CATALOG_STORE_GENERATION);
+        resident_months[0].reset();
+        resident_months[1].reset();
+        reading_month = {};
+        settled = false;
+        empty_scope = NightCatalogBuilder::build({});
+        durable_scope = empty_scope;
+        catalog = durable_scope;
+
+        record_durable_catalog_generation(next_catalog_generation());
+        catalog_generation = durable_catalog_generation;
+        const auto present = catalog_pages.present_days();
+        initial_scope = present ? present->nearest(INT32_MAX, false) : SleepDayId{};
+        if (initial_scope.valid()) request_month(initial_scope);
+        report_consumer_dates_changed();
+        publish_state();
+    }
+
+    void invalidate_month_index() {
+        catalog_migration.cancel();
+        legacy_view.forget_media();
+        legacy_reader.forget_media();
+        legacy_view_requested = false;
+        month_reader.forget_media();
+        reading_month = {};
+        reading_month_signal.reset();
+        for (auto &month : resident_months) month.reset();
+        initial_scope = {};
+        durable_scope.reset();
+        catalog.reset();
+        catalog_pages.invalidate_index();
+        engine.clear();
+        engine.use_month({});
+
+        period_service.cancel();
+        period_service.clear_cache();
+        display_builder = {};
+        display_summary = {};
+        catalog_store.forget_media();
+        store_catalog_loader.cancel();
+        store_catalog_loader.reset();
+        store_catalog_load_pending = true;
+        catalog_load_pending = true;
+        index_mounted = false;
+        month_retry_at = catalog_store_retry_at_ms = 0;
+        publish_state();
+    }
+
+    bool poll_index_start(uint32_t now_ms) {
+        using Page = NightCatalogPageStorage::State;
+        using Migration = NightCatalogMigration::State;
+        if (!deadline_due(now_ms, catalog_store_retry_at_ms)) return false;
+
+        const auto phase = catalog_migration.state();
+        if (phase == Migration::Failed || catalog_pages.state() == Page::Error) {
+            catalog_migration.cancel();
+            catalog_pages.invalidate_index();
+            index_mounted = false;
+            catalog_store_retry_at_ms = now_ms + retry_delay(catalog_store_retry_attempt);
+            advance_retry(catalog_store_retry_attempt);
+            record_failure("load_catalog", "report_index_migration_failed", {},
+                           deadline_remaining(now_ms, catalog_store_retry_at_ms));
+            return true;
+        }
+
+        if (phase == Migration::Copy || phase == Migration::Commit) return catalog_migration.poll();
+        if (phase == Migration::Idle) {
+            if (!index_mounted) {
+                if (catalog_pages.state() == Page::Idle) return catalog_pages.mount(CATALOG_STORE_GENERATION);
+                if (catalog_pages.state() != Page::Ready) return catalog_pages.poll();
+                catalog_store.use_month_index(catalog_pages, store_catalog);
+                index_mounted = true;
+                return true;
+            }
+            return catalog_migration.start(legacy_reader, catalog_pages,
+                                           CATALOG_STORE_GENERATION, store_catalog);
+        }
+
+        catalog_load_pending = false;
+        catalog_store_retry_attempt = 0;
+        catalog_store_retry_at_ms = 0;
+        oximetry_clock_catalog_ready = true;
+        catalog_store.use_month_index(catalog_pages, store_catalog);
+        // A missing head after migration means there is no index to serve
+        // while waiting for the ordinary history refresh deadline.
+        if (!catalog_pages.head().bytes()) schedule_reconcile(now_ms, false);
+        publish_state();
+        return true;
+    }
+
+    void dates_committed(const NightCatalogHead &head, NightCatalogChangedDates changes) override {
+        month_reader.read_committed(*catalog_reads, head, CATALOG_STORE_GENERATION);
+        if (reading_month.valid()) request_month(reading_month);
+        reading_month = {};
+
+        for (const auto &month : changes) {
+            const auto first = calendar_days_from_civil(month.year, month.month, 1);
+            const auto last = first + calendar_days_in_month(month.year, month.month);
+            for (auto bits = month.added | month.changed | month.removed; bits; bits &= bits - 1) {
+                SleepDayId day;
+                SleepDayId::from_epoch_days(first + __builtin_ctz(bits), day);
+                report_consumer_dates_changed(day);
+                const bool removed = month.removed & (1u << __builtin_ctz(bits));
+                if (removed) engine.publish_date(day, {});
+                else if (pending_source_update && pending_source_update->find(day))
+                    engine.publish_date(day, pending_source_update);
+                else if (pending_catalog_save && pending_catalog_save->find(day))
+                    engine.publish_date(day, pending_catalog_save);
+                else {
+                    // This commit changed the day, even when its new page
+                    // isn't resident. Work pinned to its old source must stop.
+                    engine.publish_date(day, {});
+                }
+
+                // ring_offset considers UTC date minus two through plus one.
+                const int64_t utc = int64_t(day.epoch_days()) * 86400000;
+                oximetry_archive.night_offsets_changed(utc - 86400000, utc + 3 * 86400000);
+            }
+            for (auto &lease : resident_months) {
+                if (!lease || !lease->size()) continue;
+                const auto day = lease->record(0)->sleep_day;
+                if (day.epoch_days() < first || day.epoch_days() >= last) continue;
+                lease.reset();
+                if (catalog_pages.present_days()->contains(day)) request_month(day);
+            }
+        }
+        if (catalog_store.active()) record_durable_catalog_generation(catalog_store.status().generation);
+        else record_durable_catalog_generation(next_catalog_generation());
+        catalog_generation = durable_catalog_generation;
+        settled = false;
+        publish_state();
+    }
+
+    bool select_work_scope(SleepDayId day) {
+        if (!day.valid() || pending_catalog_save || catalog_refresh.active() ||
+            refresh_generation || store_purpose != CatalogStorePurpose::None) return false;
+
+        bool pending;
+        auto scope = task_owner.month_snapshot(day, pending);
+        if (pending) return false;
+        if (!scope) scope = empty_scope;
+        if (!scope) return false;
+
+        if (scope == durable_scope && catalog) return true;
+        durable_scope = scope;
+        catalog = std::move(scope);
+        engine.use_month(catalog);
+        store_catalog_loader.cancel();
+        store_catalog_loader.reset();
+        store_catalog_load_pending = true;
+        store_catalog_load_generation = catalog_generation;
+        return true;
+    }
+
+    std::shared_ptr<const ReportCalendarDays> indexed_dates(bool visible) const {
+        auto days = visible ? catalog_pages.visible_days() : catalog_pages.present_days();
+        if (days) return days;
+        const auto dir = legacy_view.legacy_directory();
+        return dir ? std::shared_ptr<const ReportCalendarDays>(dir, visible ? &dir->visible : &dir->present)
+                   : nullptr;
+    }
+
+    bool poll_requested_month(uint32_t now_ms) {
+        if (!deadline_due(now_ms, month_retry_at)) return false;
+        const bool legacy = catalog_migration.first_adoption() && !catalog_pages.present_days();
+        if (legacy && !legacy_view.legacy_directory() && legacy_view_requested.load()) {
+            if (legacy_view.active()) {
+                const bool worked = legacy_view.poll();
+                if (legacy_view.legacy_directory()) {
+                    if (!catalog) catalog = NightCatalogBuilder::build({});
+                    if (!catalog_generation) catalog_generation = next_catalog_generation();
+                    publish_state();
+                } else if (!legacy_view.active()) month_retry_at = now_ms + CATALOG_RETRY_MIN_MS;
+                return worked;
+            }
+            return catalog_migration.request_directory(legacy_view) == OperationAdmission::Accepted;
+        }
+        const auto dates = indexed_dates(false);
+        if (!dates) return false;
+        using Page = NightCatalogPageStorage::State;
+        if (!reading_month.valid()) {
+            if (!lock(0)) return false;
+            if (failed_month && month_key(requested_month) == failed_month) {
+                if (!deadline_due(now_ms, failed_month_retry_at)) { unlock(); return false; }
+                failed_month = 0;
+            }
+            reading_month = requested_month;
+            requested_month = {};
+            reading_month_signal = std::move(requested_month_signal);
+            unlock();
+            if (!reading_month.valid()) return false;
+
+            if (!dates->contains(reading_month) ||
+                (resident_months[0] && resident_months[0]->find(reading_month)) ||
+                (resident_months[1] && resident_months[1]->find(reading_month))) {
+                reading_month = {};
+                return true;
+            }
+            if (legacy ? catalog_migration.request_month(legacy_view, reading_month) == OperationAdmission::Accepted
+                       : month_reader.load(reading_month)) return true;
+        } else if (legacy && legacy_view.active()) {
+            return legacy_view.poll();
+        } else if (legacy ? legacy_view.status().state == NightCatalogStoreState::Ready :
+                            month_reader.state() == Page::Loaded) {
+            auto next = legacy ? legacy_view.take_snapshot() : month_reader.loaded()->records();
+            if (next && next->find(reading_month)) {
+                resident_months[1] = std::move(resident_months[0]);
+                absent_metadata[1] = absent_metadata[0];
+                absent_metadata[0] = 0;
+                resident_months[0] = std::move(next);
+                reading_month = {};
+                month_retry_at = 0;
+                publish_state();
+                if (initial_scope.valid() && resident_months[0]->find(initial_scope) &&
+                    select_work_scope(initial_scope)) {
+                    initial_scope = {};
+                    publish_state();
+                }
+                return true;
+            }
+        } else if (!legacy && month_reader.state() != Page::Error) {
+            return month_reader.poll();
+        }
+
+        if (!lock(0)) return false;
+        const char *error = "report_month_load_failed";
+        failed_month = month_key(reading_month);
+        failed_month_retry_at = now_ms + CATALOG_RETRY_MIN_MS;
+        if (reading_month_signal) reading_month_signal->store(error);
+        // Pollers may already have requested another day in this same page.
+        // Finish that wait too, but leave a different pending month alone.
+        if (month_key(requested_month) == failed_month) {
+            if (requested_month_signal) requested_month_signal->store(error);
+            requested_month_signal.reset();
+            requested_month = {};
+        }
+        unlock();
+
+        record_failure("load_month", error, reading_month, CATALOG_RETRY_MIN_MS);
+        if (!legacy) month_reader.read_committed(*catalog_reads, catalog_pages.head(), CATALOG_STORE_GENERATION);
+        reading_month = {};
+        reading_month_signal.reset();
+        return true;
+    }
+
     bool publish_state() {
         presentation_pending = true;
         const auto previous = published_state();
-        const auto json = catalog
-            ? build_report_catalog_json(catalog, store_catalog,
-                                        catalog_generation,
-                                        previous ? previous->catalog_json : nullptr,
-                                        oximetry_archive.catalog())
-            : nullptr;
+        const auto visible = indexed_dates(true);
+        const auto json = build_paged_report_catalog_json(visible, store_catalog,
+            durable_catalog_generation, previous ? previous->catalog_json : nullptr,
+            oximetry_archive.catalog());
 
         std::shared_ptr<const ReportPublishedState> next =
             std::make_shared<ReportPublishedState>(ReportPublishedState{
                 catalog, store_catalog, display_summary, json,
-                catalog_store.layout_issues(), oximetry_archive.originals()});
+                catalog_store.layout_issues(), oximetry_archive.originals(), indexed_dates(false),
+                {resident_months[0], resident_months[1]},
+                {absent_metadata[0], absent_metadata[1]}, catalog_load_pending});
         if (!next) return false;
 
 #pragma GCC diagnostic push
@@ -948,6 +1328,7 @@ struct ReportTask::Runtime {
         if (!next) return;
 
         store_catalog = std::move(next);
+        if (catalog_pages.present_days()) catalog_store.use_month_index(catalog_pages, store_catalog);
         generation_cleanup.publish(store_catalog);
         engine.publish_store_catalog(store_catalog);
         if (!publish_state()) {
@@ -956,6 +1337,13 @@ struct ReportTask::Runtime {
     }
 
     void accept_store_metadata(const ReportSignalStoreMetadata &metadata) {
+        // A scan started from the old projection cannot supersede a newer
+        // metadata read or build that completed while it was running.
+        if (store_catalog_loader.status().active()) {
+            store_catalog_loader.cancel();
+            store_catalog_loader.reset();
+            store_catalog_load_pending = true;
+        }
         auto next = store_catalog
             ? ReportSignalStoreCatalogBuilder::upsert(*store_catalog, metadata)
             : ReportSignalStoreCatalogBuilder::build(&metadata, 1);
@@ -986,25 +1374,15 @@ struct ReportTask::Runtime {
         observe_catalog_generation(generation);
         catalog_generation = monotonic_generation(
             generation, catalog_generation);
-        bool reconcile_store = !catalog || discover_stored_nights;
-        visit_report_catalog_changes(catalog.get(), next.get(),
-            [&](const NightCatalogRecord *old, const NightCatalogRecord *row) {
-                if (!row) reconcile_store = true;
-                const bool was = old && old->timezone_offset_valid;
-                const bool now = row && row->timezone_offset_valid;
-                if (was && now && old->timezone_offset_minutes == row->timezone_offset_minutes &&
-                    old->day_start_ms == row->day_start_ms && old->day_end_ms == row->day_end_ms) return;
-
-                if (was) oximetry_archive.night_offsets_changed(old->day_start_ms, old->day_end_ms);
-                if (now) oximetry_archive.night_offsets_changed(row->day_start_ms, row->day_end_ms);
-            });
+        const bool reconcile_store = !catalog_pages.present_days() && (!catalog || discover_stored_nights);
 
         catalog = std::move(next);
         oximetry_clock_catalog_ready = true;
-        display_summary = build_display_report_summary(*catalog);
-        engine.publish_catalog(catalog);
+        if (!catalog_pages.present_days()) display_summary = build_display_report_summary(*catalog);
+        if (catalog_pages.present_days()) engine.use_month(catalog);
+        else engine.publish_catalog(catalog);
 
-        if (!summary_acquisition.snapshot()) {
+        if (!catalog_pages.present_days() && !summary_acquisition.snapshot()) {
             summary_acquisition.seed(
                 NightCatalogSummarySnapshot::from_catalog(*catalog));
         }
@@ -1080,7 +1458,7 @@ struct ReportTask::Runtime {
             const bool post_therapy = post_therapy_build.sleep_day == night->sleep_day;
             summary_acquisition.seed(repaired_summary);
             accept_catalog(merged, next_catalog_generation(), false);
-            pending_catalog_save = catalog;
+            pending_catalog_save = catalog_pages.present_days() ? loaded : catalog;
             pending_catalog_save_generation = catalog_generation;
             if (post_therapy) {
                 post_therapy_build = ReportArtifactKey::result(
@@ -1088,7 +1466,8 @@ struct ReportTask::Runtime {
             }
         } else {
             catalog = merged;
-            engine.publish_catalog(catalog);
+            if (catalog_pages.present_days()) engine.use_month(catalog);
+            else engine.publish_catalog(catalog);
             if (!publish_state()) {
                 record_failure("publish_status", "report_snapshot_alloc_failed");
             }
@@ -1150,7 +1529,10 @@ struct ReportTask::Runtime {
             (index->size() && !index->record(0)->sources_external)) return;
 
         catalog = index;
-        engine.publish_catalog(catalog);
+        if (catalog_pages.present_days()) {
+            durable_scope = index;
+            engine.use_month(catalog);
+        } else engine.publish_catalog(catalog);
         if (!publish_state()) {
             record_failure("publish_status", "report_snapshot_alloc_failed");
         }
@@ -1229,8 +1611,9 @@ struct ReportTask::Runtime {
         if (!sleep_day.valid() || !lock(timeout_ms)) return false;
 
         const auto state = published_state();
-        const NightCatalogRecord *night =
-            state && state->catalog ? state->catalog->find(sleep_day) : nullptr;
+        const auto *month = state && state->indexed_days ? state->month_for(sleep_day)
+            : state ? state->catalog.get() : nullptr;
+        const NightCatalogRecord *night = month ? month->find(sleep_day) : nullptr;
         const auto &entries = intent == ReportRequestIntent::LoadMetadata
             ? metadata_failures : failures;
 
@@ -1267,19 +1650,22 @@ struct ReportTask::Runtime {
         return false;
     }
 
-    bool local_background_work_blocked() const {
+    bool device_work_blocks_reports() const {
         return edf_finalization_pending.load() ||
                activity.therapy_active || activity.realtime_stream_active ||
-               activity.foreground_report_demand ||
                activity.ota_install_active || activity.export_work_claimed ||
-               activity.manual_update_check_active ||
+               activity.manual_update_check_active;
+    }
+
+    bool local_background_work_blocked() const {
+        return device_work_blocks_reports() || activity.foreground_report_demand ||
                engine.foreground_active() || period_running;
     }
 
     // Only park a completed pass. A false poll from an owner waiting on I/O
     // or admission is not proof of quiescence.
     bool completed_pass() {
-        if (!catalog || idle_cursor < catalog->size() || idle_pass_failed ||
+        if (!catalog || next_idle_day().valid() || reading_month.valid() || idle_pass_failed ||
             catalog_load_pending || store_catalog_load_pending || layout_retry_at_ms ||
             catalog_store.cleanup_pending() || capture_sources_pending || capture_build.valid() ||
             status_pending || presentation_pending ||
@@ -1290,7 +1676,7 @@ struct ReportTask::Runtime {
 
         if (!lock(0)) return false;
         const bool ready = published_operational.condition == ReportTaskCondition::Complete &&
-            !control.background_active && !queued_inputs();
+            !control.background_active && !queued_inputs() && !requested_month.valid();
         unlock();
         return ready;
     }
@@ -1387,6 +1773,7 @@ struct ReportTask::Runtime {
 
     void reset_background_pass() {
         idle_cursor = 0;
+        idle_bound = INT32_MAX;
         idle_retry_at_ms = 0;
         idle_pass_failed = false;
         idle_generation = increment_generation(idle_generation);
@@ -1513,7 +1900,8 @@ struct ReportTask::Runtime {
             store_catalog_load_pending = catalog != nullptr;
             store_catalog_load_retry_at_ms = 0;
         }
-        reset_background_pass();
+        // Pausing for export or a foreground read does not change any date.
+        // Cancelled work has not advanced the cursor and resumes there.
         return true;
     }
 
@@ -1626,12 +2014,19 @@ struct ReportTask::Runtime {
             return false;
         }
 
+        const auto day = source_changes[0].first_day;
+        const bool paged = catalog_pages.present_days() != nullptr;
+        if (paged && !select_work_scope(day)) return false;
+
         ReportSourceChange covered = source_changes[0];
         bool full_local_refresh = false;
         for (size_t i = 0; i < source_change_count; ++i) {
             const ReportSourceChange &change = source_changes[i];
             covered.merge(change);
 
+            // Only the first pending date has a loaded baseline. Other
+            // notifications will select their own month when consumed.
+            if (paged && i) continue;
             const NightCatalogRefreshTarget candidate =
                 source_change_target(catalog.get(), change.first_day);
             if (candidate.sleep_day.valid() && !candidate.valid()) {
@@ -1816,7 +2211,7 @@ struct ReportTask::Runtime {
         }
 
         const OperationAdmission admitted = store_catalog_loader.start(
-            catalog, store_catalog_load_generation, store_catalog);
+            catalog, store_catalog_load_generation, store_catalog, !catalog_pages.present_days());
         if (admitted == OperationAdmission::Busy) return false;
 
         if (admitted == OperationAdmission::Accepted) {
@@ -1928,8 +2323,10 @@ struct ReportTask::Runtime {
             return true;
         }
 
-        const NightCatalogRecord *night =
-            catalog->find(post_therapy_build.sleep_day);
+        const auto day = post_therapy_build.sleep_day;
+        if (catalog_pages.present_days() && !select_work_scope(day)) return false;
+
+        const NightCatalogRecord *night = catalog ? catalog->find(day) : nullptr;
         if (!night || !local_source_available(*night)) {
             post_therapy_build = {};
             return true;
@@ -2037,6 +2434,18 @@ struct ReportTask::Runtime {
         return consumed;
     }
 
+    SleepDayId next_idle_day() const {
+        const auto days = catalog_pages.present_days();
+        if (days) return days->nearest(idle_bound, false);
+        const auto *row = catalog ? catalog->record(idle_cursor) : nullptr;
+        return row ? row->sleep_day : SleepDayId{};
+    }
+
+    void advance_idle(SleepDayId day) {
+        idle_bound = day.epoch_days() - 1;
+        ++idle_cursor;
+    }
+
     bool schedule_background(uint32_t now_ms) {
         if (!catalog || store_catalog_load_pending ||
             post_therapy_build.valid() ||
@@ -2045,7 +2454,8 @@ struct ReportTask::Runtime {
             return false;
         }
 
-        if (idle_cursor >= catalog->size()) {
+        const auto day = next_idle_day();
+        if (!day.valid()) {
             if (!idle_pass_failed ||
                 !deadline_due(now_ms, idle_retry_at_ms)) {
                 return false;
@@ -2058,19 +2468,20 @@ struct ReportTask::Runtime {
             return false;
         }
 
-        const NightCatalogRecord *night = catalog->record(idle_cursor);
+        if (catalog_pages.present_days() && !catalog->find(day)) return select_work_scope(day);
+        const NightCatalogRecord *night = catalog->find(day);
         if (night && layout_blocked(night->sleep_day)) {
-            ++idle_cursor;
+            advance_idle(day);
             return true;
         }
         if (night && night->unresolved_history) {
-            ++idle_cursor;
+            advance_idle(day);
             record_failure("build_background", "report_history_time_unresolved", night->sleep_day);
             return true;
         }
         if (!night || !night->sleep_day.valid() ||
             !night->source_revision.valid()) {
-            ++idle_cursor;
+            advance_idle(day);
             record_failure("queue_background", "report_catalog_night_invalid",
                            night ? night->sleep_day : SleepDayId{});
             return true;
@@ -2078,14 +2489,14 @@ struct ReportTask::Runtime {
         const bool ready = store_catalog &&
             store_catalog->ready(night->sleep_day, night->source_revision);
         if (ready) {
-            ++idle_cursor;
+            advance_idle(day);
             return true;
         }
 
         ReportNightFailureStatus failure;
         if (find_failure(night->sleep_day, failure, 0) &&
             (!failure.retryable || failure.retry_after_ms != 0)) {
-            ++idle_cursor;
+            advance_idle(day);
             return true;
         }
         if (activity.supports_as11_spools && spool_availability_needed &&
@@ -2094,7 +2505,7 @@ struct ReportTask::Runtime {
         }
         if ((!activity.as11_rpc_available || !activity.supports_as11_spools) &&
             !local_source_available(*night)) {
-            ++idle_cursor;
+            advance_idle(day);
             return true;
         }
 
@@ -2108,7 +2519,7 @@ struct ReportTask::Runtime {
             idle_generation);
         if (queued.status == ReportRequestEnqueueStatus::Full) return false;
         if (queued.status == ReportRequestEnqueueStatus::Invalid) {
-            ++idle_cursor;
+            advance_idle(day);
             record_failure("queue_background", "report_request_rejected", night->sleep_day);
         }
         return true;
@@ -2122,11 +2533,25 @@ struct ReportTask::Runtime {
         const auto replacement = engine.catalog_replacement();
         const ReportEngineStatus status = engine.status();
         std::shared_ptr<const NightCatalog> updated;
+        auto baseline = durable_scope;
         const char *error = nullptr;
         if (!catalog) {
             error = "fallback_catalog_missing";
         } else if (!replacement) {
             error = "fallback_replacement_missing";
+        } else if (catalog_pages.present_days()) {
+            const auto &key = status.active_request.artifact;
+            if (!select_work_scope(key.sleep_day)) return false;
+
+            baseline = durable_scope;
+            const auto *prior = baseline ? baseline->find(key.sleep_day) : nullptr;
+            if (!prior || prior->source_revision != key.source_revision) {
+                error = "report_source_revision_stale";
+            } else {
+                updated = replacement->size() == 1 ? replacement :
+                    NightCatalogBuilder::select_night(*replacement, key.sleep_day);
+                if (!updated) error = "fallback_catalog_replace_failed";
+            }
         } else {
             updated = NightCatalogBuilder::upsert_night(
                 *catalog, *replacement, status.active_request.artifact.sleep_day);
@@ -2139,7 +2564,7 @@ struct ReportTask::Runtime {
         }
 
         const uint32_t generation = next_catalog_generation();
-        const auto admitted = catalog_store.request_save(updated, generation);
+        const auto admitted = catalog_store.request_save(updated, generation, {}, baseline);
         if (admitted == OperationAdmission::Busy) return false;
         if (admitted != OperationAdmission::Accepted) {
             engine.catalog_update_failed("fallback_catalog_save_rejected");
@@ -2147,10 +2572,18 @@ struct ReportTask::Runtime {
         }
 
         store_purpose = CatalogStorePurpose::SourceUpdate;
-        pending_source_update = replacement;
+        pending_source_update = updated;
         source_update_from_rpc =
             status.fallback.state == ReportFallbackAcquisitionState::Ready;
         return true;
+    }
+
+    SleepDayId selected_rebuild_day() const {
+        return rebuild_next < rebuild.first_day ? SleepDayId{} : rebuild_next;
+    }
+
+    void advance_rebuild_day() {
+        if (rebuild_days) rebuild_next = rebuild_days->nearest(rebuild_next.epoch_days() - 1, false);
     }
 
     bool advance_rebuild() {
@@ -2160,8 +2593,15 @@ struct ReportTask::Runtime {
             return false;
         }
 
-        if (rebuild_cursor < rebuild_selection.size()) {
-            const ReportArtifactKey selected = rebuild_selection[rebuild_cursor];
+        if (const auto day = selected_rebuild_day(); day.valid()) {
+            if (rebuild_days && catalog_pages.present_days()->contains(day) &&
+                (!durable_scope || !durable_scope->find(day))) {
+                unlock();
+                return select_work_scope(day);
+            }
+            const auto *selected_row = catalog ? catalog->find(day) : nullptr;
+            const ReportArtifactKey selected = ReportArtifactKey::result(
+                day, selected_row ? selected_row->source_revision : SourceRevision{});
 
             if (layout_blocked(selected.sleep_day)) {
                 unlock();
@@ -2266,7 +2706,7 @@ struct ReportTask::Runtime {
                 return false;
             }
 
-            ++rebuild_cursor;
+            advance_rebuild_day();
             rebuild_sources_ready = false;
             rebuild_previous_sources.reset();
             if (queued.status == ReportRequestEnqueueStatus::Invalid) {
@@ -2286,16 +2726,16 @@ struct ReportTask::Runtime {
             rebuild_ticket = queued.ticket;
             unlock();
 #ifdef ARDUINO
-            char day[9] = {};
-            key.sleep_day.format_yyyymmdd(day, sizeof(day));
-            Log::logf(CAT_REPORT, LOG_INFO, "rebuild started night=%s", day);
+            char date[9] = {};
+            key.sleep_day.format_yyyymmdd(date, sizeof(date));
+            Log::logf(CAT_REPORT, LOG_INFO, "rebuild started night=%s", date);
 #endif
             clear_failure(key.sleep_day);
             return true;
         }
 
         rebuild.active = false;
-        RebuildSelection{}.swap(rebuild_selection);
+        rebuild_days.reset();
         rebuild_previous_sources.reset();
         rebuild_started = false;
         unlock();
@@ -2304,12 +2744,15 @@ struct ReportTask::Runtime {
 
     bool fail_rebuild(const char *error) {
         if (!lock()) return false;
-        if (!rebuild_started || rebuild_cursor >= rebuild_selection.size()) {
+        const auto day = selected_rebuild_day();
+        if (!rebuild_started || !day.valid()) {
             unlock();
             return false;
         }
 
-        const ReportArtifactKey selected = rebuild_selection[rebuild_cursor++];
+        const auto *row = catalog ? catalog->find(day) : nullptr;
+        const auto selected = ReportArtifactKey::result(day, row ? row->source_revision : SourceRevision{});
+        advance_rebuild_day();
         rebuild_sources_ready = false;
         rebuild_previous_sources.reset();
         ++rebuild.completed;
@@ -2382,9 +2825,16 @@ struct ReportTask::Runtime {
 
         // Cache reads do not complete a build or consume its retry state.
         if (completion.request.intent == ReportRequestIntent::LoadMetadata) {
+            const auto day = completion.request.artifact.sleep_day;
             if (completion.outcome.disposition == OperationDisposition::Succeeded) {
-                clear_failure(completion.request.artifact.sleep_day,
-                              ReportRequestIntent::LoadMetadata);
+                clear_failure(day, ReportRequestIntent::LoadMetadata);
+            } else if (strcmp(completion.error, "report_store_metadata_missing") == 0 &&
+                       (!store_catalog || !store_catalog->find(day))) {
+                for (unsigned i = 0; i < 2; ++i) {
+                    if (resident_months[i] && resident_months[i]->find(day))
+                        absent_metadata[i] |= uint32_t(1) << (day.epoch_days() & 31);
+                }
+                publish_state();
             } else if (completion.outcome.disposition == OperationDisposition::Failed) {
                 remember_failure(completion, now_ms);
                 record_failure("load_metadata", completion.error,
@@ -2501,9 +2951,7 @@ struct ReportTask::Runtime {
                 ReportRequestPriority::Foreground &&
             (deferred || completion.outcome.disposition !=
                 OperationDisposition::Cancelled)) {
-            const auto *current = catalog && idle_cursor < catalog->size()
-                ? catalog->record(idle_cursor) : nullptr;
-            if (current && current->sleep_day == completed_day) ++idle_cursor;
+            if (next_idle_day() == completed_day) advance_idle(completed_day);
             if (!succeeded && !retained && !deferred) {
                 idle_pass_failed = true;
                 idle_retry_at_ms = now_ms + MATERIALIZE_RETRY_MS;
@@ -2576,7 +3024,8 @@ struct ReportTask::Runtime {
         if (issues && !issues->days.empty()) {
             copy_cstr(out.warning, sizeof(out.warning), "report_layout_night_blocked");
         }
-        out.catalog_nights = catalog ? catalog->size() : 0;
+        out.catalog_nights = catalog_pages.present_days() ? catalog_pages.present_days()->size()
+                                                         : catalog ? catalog->size() : 0;
         out.materialized_nights = store_catalog ? store_catalog->size() : 0;
         if (!initialized) return out;
 
@@ -2739,7 +3188,8 @@ struct ReportTask::Runtime {
         out.date_repair_request_generation = date_repair_request_generation;
         out.date_repair_request_rejected = date_repair_request_rejected;
         out.task_started = task_started;
-        out.catalog_nights = catalog ? catalog->size() : 0;
+        out.catalog_nights = catalog_pages.present_days() ? catalog_pages.present_days()->size()
+                                                         : catalog ? catalog->size() : 0;
         out.materialized_nights = store_catalog ? store_catalog->size() : 0;
         out.command_failures = command_failures;
         out.last_failure = last_failure;
@@ -2772,7 +3222,11 @@ struct ReportTask::Runtime {
         out.catalog_files_indexed = catalog_status.files_indexed;
         out.catalog_sessions = catalog_status.sessions;
         out.summary_rejected_records = summary_acquisition.status().rejected_records;
-        if (catalog) {
+        if (catalog_pages.present_days()) {
+            out.history_counts_known = catalog_pages.diagnostic_counts(
+                out.time_conflict_nights, out.unresolved_history_nights);
+        } else if (catalog && !catalog_load_pending && !catalog_migration.first_adoption()) {
+            out.history_counts_known = true;
             out.time_conflict_nights = catalog->time_conflict_nights();
             out.unresolved_history_nights = catalog->unresolved_history_nights();
         }
@@ -2833,7 +3287,6 @@ struct ReportTask::Runtime {
         } else if (date_repair.active()) {
             next.state = ReportTaskState::RepairingDates;
         } else if (catalog_load_pending ||
-                   store_purpose == CatalogStorePurpose::Load ||
                    store_purpose == CatalogStorePurpose::RebuildLoad ||
                    store_catalog_loader.status().active()) {
             next.state = ReportTaskState::LoadingCatalog;
@@ -2893,18 +3346,13 @@ struct ReportTask::Runtime {
     }
 
     bool poll_storage_pause(uint32_t now_ms) {
-        if (date_repair.active()) {
-            const bool worked = date_repair.poll(date_repair_wait_reason() == ReportTaskWaitReason::None);
-            publish_status();
-            return worked;
-        }
-        if (date_repair.status().durable && date_repair.status().state == ReportDateRepairState::Failed) {
-            return false;
-        }
         if (!storage_pause_started) {
             if (!lock(0)) return true;
 
             command_count = 0;
+            requested_month = {};
+            requested_month_signal.reset();
+            failed_month = 0;
             for (auto &command : commands) command = {};
             rebuild = {};
             period_running = false;
@@ -2931,7 +3379,24 @@ struct ReportTask::Runtime {
             oximetry_clock_catalog_ready = false;
             period_service.clear_cache();
             catalog_refresh.cancel();
+            date_repair.forget_media();
+            date_repair_observed = false;
+            date_preview_generation = 0;
+            date_preview_store.reset();
             catalog_store.forget_media();
+            catalog_migration.cancel();
+            legacy_reader.forget_media();
+            legacy_view.forget_media();
+            legacy_view_requested = false;
+            index_mounted = false;
+            month_reader.forget_media();
+            resident_months[0].reset();
+            resident_months[1].reset();
+            durable_scope.reset();
+            empty_scope.reset();
+            initial_scope = {};
+            reading_month = {};
+            month_retry_at = 0;
             catalog_pages.forget_media();
             saved_summary_checked = false;
             capture_sources.forget_media();
@@ -2966,7 +3431,7 @@ struct ReportTask::Runtime {
             engine.publish_store_catalog({});
             summary_acquisition.seed({});
             if (!generation_cleanup.forget_media()) return worked;
-            RebuildSelection{}.swap(rebuild_selection);
+            rebuild_days.reset();
             rebuild_started = false;
             rebuild_ticket = {};
             rebuild_sources_ready = false;
@@ -3008,6 +3473,8 @@ struct ReportTask::Runtime {
             reset_background_pass();
             invalidate_spool_availability();
             observed_engine_completion = {};
+            display_builder = {};
+            display_dirty = true;
             display_summary = {};
             (void)publish_state();
             storage_paused.store(true);
@@ -3027,6 +3494,23 @@ struct ReportTask::Runtime {
     ReportSpoolAvailabilityProbe spool_availability_probe;
     NightCatalogRefreshService catalog_refresh;
     NightCatalogPageStorage catalog_pages;
+    StorageReadPort *catalog_reads = nullptr;
+    NightCatalogPageStorage month_reader;
+    NightCatalogStoreService legacy_reader;
+    NightCatalogStoreService legacy_view;
+    std::atomic<bool> legacy_view_requested{false};
+    bool index_mounted = false;
+    NightCatalogMigration catalog_migration;
+    std::shared_ptr<const NightCatalog> resident_months[2];
+    std::shared_ptr<const NightCatalog> durable_scope;
+    std::shared_ptr<const NightCatalog> empty_scope;
+    SleepDayId initial_scope;
+    SleepDayId requested_month, reading_month;
+    std::shared_ptr<ReportMonthRead::Signal> requested_month_signal, reading_month_signal;
+    unsigned failed_month = 0;
+    uint32_t failed_month_retry_at = 0;
+    uint32_t absent_metadata[2]{};
+    uint32_t month_retry_at = 0;
     NightCatalogStoreService catalog_store;
     NightCatalogStoreService capture_sources;
     ReportSignalStoreCatalogLoadService store_catalog_loader;
@@ -3043,7 +3527,7 @@ struct ReportTask::Runtime {
 #endif
     std::shared_ptr<const LargeByteBuffer> published_date_preview;
     // Preview identity checks must not pin retired report generations.
-    std::weak_ptr<const NightCatalog> date_preview_catalog;
+    uint32_t date_preview_generation = 0;
     std::weak_ptr<const ReportSignalStoreCatalog> date_preview_store;
     ReportPeriodService period_service;
     ReportOximetrySignalBuilder oximetry_signals;
@@ -3052,6 +3536,7 @@ struct ReportTask::Runtime {
     std::weak_ptr<const ReportOximetryCatalog> delivered_ring_sources;
     std::atomic<bool> oximetry_requested{false};
     ReportPeriodKey period_key;
+    PeriodWindow current_period, period_windows[5];
     bool period_running = false;
     std::shared_ptr<const ReportPeriodResult> period_cache[5];
     std::shared_ptr<const ReportPeriodResult> period_completed;
@@ -3059,9 +3544,9 @@ struct ReportTask::Runtime {
 
     ReportTaskCommand commands[AC_REPORT_TASK_COMMAND_CAPACITY] = {};
     ReportRebuildStatus rebuild;
-    RebuildSelection rebuild_selection;
+    std::shared_ptr<const ReportCalendarDays> rebuild_days;
+    SleepDayId rebuild_next;
     bool rebuild_started = false;
-    size_t rebuild_cursor = 0;
     OperationTicket rebuild_ticket;
     bool rebuild_sources_ready = false;
     std::shared_ptr<const NightCatalog> rebuild_previous_sources;
@@ -3076,6 +3561,8 @@ struct ReportTask::Runtime {
     std::shared_ptr<const NightCatalog> catalog;
     std::shared_ptr<const ReportSignalStoreCatalog> store_catalog;
     DisplayReportSummary display_summary;
+    DisplayReportSummaryBuilder display_builder;
+    bool display_dirty = true;
     std::shared_ptr<const ReportPublishedState> published;
     bool presentation_pending = false;
     bool settled = false;
@@ -3177,6 +3664,7 @@ struct ReportTask::Runtime {
     uint8_t store_catalog_load_retry_attempt = 0;
 
     size_t idle_cursor = 0;
+    int32_t idle_bound = INT32_MAX;
     uint32_t idle_generation = 0x80000000u;
     uint32_t idle_retry_at_ms = 0;
     bool idle_pass_failed = false;
@@ -3271,7 +3759,10 @@ bool ReportTask::begin(StorageReadPort &read_port,
 #endif
 
     runtime_->catalog_refresh.begin(scan_port, read_port);
-    runtime_->catalog_pages.begin(read_port, write_port);
+    runtime_->catalog_reads = &read_port;
+    runtime_->catalog_pages.begin(read_port, write_port, runtime_);
+    runtime_->legacy_reader.begin(read_port);
+    runtime_->legacy_view.begin(read_port);
     runtime_->catalog_store.begin(
         read_port, range_write_port, write_port, delete_port);
     if (path_port) runtime_->catalog_store.configure_layout(scan_port, *path_port);
@@ -3413,16 +3904,9 @@ OperationAdmission ReportTask::request_period(
 
 std::shared_ptr<const ReportPeriodResult> ReportTask::period_snapshot(ReportPeriodKey key) const {
     if (!runtime_ || !key.valid()) return {};
-    const auto state = runtime_->published_state();
-    if (!state || !state->catalog) return {};
-    const auto revision = report_period_revision(
-        key, *state->catalog, state->store_catalog.get(), state->layout_issues.get());
-
     if (!runtime_->lock(0)) return {};
-    std::shared_ptr<const ReportPeriodResult> result;
-    for (const auto &cached : runtime_->period_cache) {
-        if (cached && cached->key == key && cached->revision == revision) { result = cached; break; }
-    }
+    const auto *slot = runtime_->cached_period_locked(key, runtime_->published_state());
+    const auto result = slot ? *slot : nullptr;
     runtime_->unlock();
     return result;
 }
@@ -3546,18 +4030,71 @@ ReportEngineCompletion ReportTask::last_completion() const {
     return out;
 }
 
-std::shared_ptr<const NightCatalog> ReportTask::catalog_snapshot() const {
-    if (!runtime_) return {};
-    const std::shared_ptr<const ReportPublishedState> state =
-        runtime_->published_state();
-    return state ? state->catalog : nullptr;
+std::shared_ptr<const ReportCalendarDays> ReportTask::indexed_days_snapshot(bool request_if_missing) const {
+    const auto state = runtime_ ? runtime_->published_state() : nullptr;
+    if (runtime_ && request_if_missing && (!state || !state->indexed_days)) runtime_->request_directory();
+    return state ? state->indexed_days : nullptr;
+}
+
+std::shared_ptr<const NightCatalog> ReportTask::month_snapshot(SleepDayId day, bool &pending,
+                                                             ReportMonthRead *read) const {
+    if (read && read->signal && (read->error = read->signal->load())) {
+        pending = false;
+        return {};
+    }
+    const auto state = runtime_ ? runtime_->published_state() : nullptr;
+    pending = !state || !state->indexed_days;
+    if (pending && runtime_) runtime_->request_directory();
+    if (pending || !day.valid()) return {};
+
+    int year;
+    unsigned month, dom;
+    calendar_civil_from_days(day.epoch_days(), year, month, dom);
+    const auto first = day.epoch_days() - static_cast<int32_t>(dom) + 1;
+    const auto indexed = state->indexed_days->nearest(first, true);
+    if (!indexed.valid() || indexed.epoch_days() >= first + int(calendar_days_in_month(year, month))) return {};
+
+    for (const auto &lease : state->months) {
+        if (lease && lease->find(indexed)) {
+            if (read) *read = {};
+            return lease;
+        }
+    }
+
+    pending = true;
+    runtime_->request_month(indexed, read);
+    if (read && read->error) pending = false;
+    return {};
 }
 
 std::shared_ptr<const ReportCatalogJson>
 ReportTask::catalog_json_snapshot() const {
     if (!runtime_) return {};
     const auto state = runtime_->published_state();
+    if (!state || !state->catalog_json) runtime_->request_directory();
     return state ? state->catalog_json : nullptr;
+}
+
+std::shared_ptr<const ReportSummaryPage> ReportTask::summary_page(
+        SleepDayId day, ReportSummaryView view, bool &awaiting_month) const {
+    awaiting_month = false;
+    const auto state = runtime_ ? runtime_->published_state() : nullptr;
+    if (!state || !state->catalog_json) return {};
+    if (!state->indexed_days) return state->catalog_json->page(day, view);
+
+    SleepDayId missing;
+    auto page = state->catalog_json->page(day, view, state->months[0].get(),
+                                          state->months[1].get(), missing, state->absent_metadata);
+    if (missing.valid()) {
+        if (state->month_for(missing)) {
+            ReportNightFailureStatus failure;
+            if (runtime_->find_failure(missing, failure, 20, ReportRequestIntent::LoadMetadata)) return {};
+            runtime_->task_owner.request_night(missing, ReportRequestPriority::Foreground,
+                std::max(uint32_t{1}, state->catalog_json->generation), false, ReportRequestIntent::LoadMetadata);
+        } else runtime_->request_month(missing);
+        awaiting_month = true;
+    }
+    return page;
 }
 
 void ReportTask::request_oximetry_index() {
@@ -3590,7 +4127,7 @@ ReportMemoryUsage ReportTask::memory_usage() const {
     if (!state) return out;
 
     if (state->catalog) {
-        out.nights = state->catalog->size();
+        out.nights = state->indexed_days ? state->indexed_days->size() : state->catalog->size();
         out.night_catalog_bytes = state->catalog->storage_bytes();
     }
     if (state->store_catalog) {
@@ -3609,6 +4146,7 @@ ReportNightQuery ReportTask::query_night(SleepDayId sleep_day) const {
     const std::shared_ptr<const ReportPublishedState> state =
         runtime_->published_state();
     if (!state || !state->catalog) {
+        runtime_->request_directory();
         out.state = ReportStoreQueryState::CatalogPending;
         return out;
     }
@@ -3618,9 +4156,13 @@ ReportNightQuery ReportTask::query_night(SleepDayId sleep_day) const {
         return out;
     }
 
-    const NightCatalogRecord *source = state->catalog->find(sleep_day);
+    const auto *month = state->indexed_days ? state->month_for(sleep_day) : state->catalog.get();
+    const NightCatalogRecord *source = month ? month->find(sleep_day) : nullptr;
     if (!source) {
-        out.state = ReportStoreQueryState::NightMissing;
+        if (state->indexed_days && state->indexed_days->contains(sleep_day)) {
+            runtime_->request_month(sleep_day);
+            out.state = ReportStoreQueryState::CatalogPending;
+        } else out.state = ReportStoreQueryState::NightMissing;
         return out;
     }
     out.source_revision = source->source_revision;
@@ -3634,7 +4176,8 @@ ReportNightQuery ReportTask::query_night(SleepDayId sleep_day) const {
     const auto *metadata = stored ? state->store_catalog->cached(sleep_day) : nullptr;
     if (!stored ||
         (stored->flags & REPORT_SIGNAL_STORE_NIGHT_TIME_UNRESOLVED)) {
-        out.state = ReportStoreQueryState::StorePending;
+        out.state = !stored && state->migrating ? ReportStoreQueryState::MetadataPending :
+                                                  ReportStoreQueryState::StorePending;
         return out;
     }
 
@@ -3847,9 +4390,10 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
     const bool summary_media_available = runtime.storage_status && runtime.storage_status->mounted();
     if ((oximetry_consumer_ || runtime.oximetry_requested.load()) && summary_media_available &&
         !runtime.activity.ota_install_active && !runtime.activity.realtime_stream_active) {
-        if (runtime.oximetry_archive.scan_pending()) {
+        if (runtime.oximetry_archive.scan_pending() && runtime.oximetry_clock_catalog_ready &&
+            !runtime.catalog_load_pending) {
             const auto before = runtime.oximetry_archive.catalog();
-            worked = runtime.oximetry_archive.poll(now_ms, runtime.catalog.get()) || worked;
+            worked = runtime.oximetry_archive.poll_indexed(now_ms, *this) || worked;
             if (before != runtime.oximetry_archive.catalog()) runtime.publish_state();
         }
         if (runtime.originals_dirty.load()) {
@@ -3862,7 +4406,7 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
         }
         const auto &ring = runtime.oximetry_archive.ring_sources();
         if (oximetry_consumer_ && runtime.oximetry_clock_catalog_ready && !runtime.catalog_load_pending &&
-            ring && (ring.owner_before(runtime.delivered_ring_sources) ||
+            !runtime.oximetry_archive.scan_pending() && ring && (ring.owner_before(runtime.delivered_ring_sources) ||
                      runtime.delivered_ring_sources.owner_before(ring))) {
             oximetry_consumer_(ring);
             runtime.delivered_ring_sources = ring;
@@ -3933,22 +4477,23 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
     }
     if (runtime.date_repair.status().state == ReportDateRepairState::Complete &&
         !runtime.date_repair_observed) {
-        runtime.date_repair_observed = true;
-        runtime.date_preview_catalog.reset();
-        runtime.date_preview_store.reset();
-        runtime.catalog_store.forget_media();
-        runtime.catalog_load_pending = true;
-        runtime.store_catalog_load_pending = true;
-        runtime.store_catalog_loader.reset();
+        if (!runtime.lock(0)) return worked;
         for (auto &entry : runtime.period_cache) entry.reset();
-        runtime.period_service.clear_cache();
+        runtime.unlock();
+
+        runtime.date_repair_observed = true;
+        runtime.date_preview_generation = 0;
+        runtime.date_preview_store.reset();
+        runtime.invalidate_month_index();
         runtime.schedule_reconcile(now_ms, false);
     }
     // Recover old date-repair journals before moving paths they may reference.
     // No report reader or writer may interpret an unfinished move as missing data.
     if (!runtime.catalog_store.layout_ready()) {
         if (summary_media_available) {
-            if (runtime.catalog_store.active()) {
+            if (!runtime.index_mounted) {
+                worked = runtime.poll_index_start(now_ms) || worked;
+            } else if (runtime.catalog_store.active()) {
                 worked = runtime.catalog_store.poll(
                     !runtime.activity.therapy_active &&
                     !runtime.activity.ota_install_active) || worked;
@@ -3967,11 +4512,6 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                     runtime.catalog_store_retry_attempt = 0;
                     runtime.generation_cleanup.publish_layout(
                         issues);
-                    if (runtime.catalog_store.snapshot()) {
-                        // Layout recovery already owns the persisted index.
-                        // Use the normal load completion without decoding it again.
-                        runtime.store_purpose = CatalogStorePurpose::Load;
-                    }
                     if (retried && runtime.catalog) {
                         runtime.store_catalog_load_pending = true;
                         runtime.reset_background_pass();
@@ -3997,6 +4537,27 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
     worked = runtime.apply_capture_session() || worked;
     const bool startup_allowed = runtime.startup_idle_allowed(now_ms);
     const bool local_blocked = runtime.local_background_work_blocked();
+    const bool catalog_load_allowed = !runtime.activity.ota_install_active &&
+        (!runtime.activity.manual_update_check_active || runtime.activity.foreground_report_demand);
+
+    if (catalog_load_allowed) worked = runtime.poll_requested_month(now_ms) || worked;
+    if (catalog_load_allowed) worked = runtime.poll_display_summary() || worked;
+    if (runtime.catalog_load_pending && runtime.store_purpose == CatalogStorePurpose::None) {
+        if (catalog_load_allowed && summary_media_available) {
+            worked = runtime.poll_index_start(now_ms) || worked;
+            if (runtime.indexed_dates(false) && !runtime.device_work_blocks_reports()) {
+                ReportTaskCommand command;
+                if (runtime.pop(command, true)) {
+                    runtime.admit_night_command(command);
+                    worked = true;
+                }
+                worked = runtime.engine.poll(now_ms, 1) || worked;
+                worked = runtime.observe_engine(now_ms) || worked;
+            }
+        }
+        runtime.publish_status();
+        return worked;
+    }
 
     if (runtime.layout_retry_at_ms && deadline_due(now_ms, runtime.layout_retry_at_ms) &&
         startup_allowed && !local_blocked && runtime.catalog_storage_ready() &&
@@ -4023,15 +4584,15 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
             const auto issues = runtime.catalog_store.layout_issues();
             const bool blocked = issues && !issues->days.empty();
             const bool accepted = !blocked && (apply
-                ? runtime.date_preview_catalog.lock() == runtime.catalog &&
+                ? runtime.date_preview_generation && runtime.date_preview_generation == runtime.catalog_generation &&
                   runtime.date_preview_store.lock() == runtime.store_catalog && runtime.date_repair.apply()
-                : runtime.date_repair.start(runtime.catalog));
+                : runtime.date_repair.start_months(runtime.store_catalog));
 
             runtime.date_repair_request_generation = command.generation;
             runtime.date_repair_request_rejected = !accepted;
 
             if (accepted && !apply) {
-                runtime.date_preview_catalog = runtime.catalog;
+                runtime.date_preview_generation = runtime.catalog_generation;
                 runtime.date_preview_store = runtime.store_catalog;
             }
             if (accepted && apply) runtime.date_repair_observed = false;
@@ -4040,40 +4601,14 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
             runtime.publish_status();
             return true;
         } else if (command.kind == ReportTaskCommandKind::Period) {
-            const auto revision = report_period_revision(
-                runtime.period_key, *runtime.catalog, runtime.store_catalog.get(),
-                runtime.catalog_store.layout_issues().get());
-            runtime.start_period(runtime.catalog, runtime.store_catalog, revision);
+            runtime.start_period(runtime.published_state());
         } else if (command.kind == ReportTaskCommandKind::Rebuild) {
             runtime.rebuild_started = true;
-            runtime.rebuild_cursor = 0;
             runtime.rebuild_sources_ready = false;
             runtime.rebuild_previous_sources.reset();
             (void)runtime.engine.cancel_background();
-        } else if (!runtime.catalog) {
-            (void)runtime.enqueue(command);
         } else {
-            const NightCatalogRecord *night =
-                runtime.catalog->find(command.sleep_day);
-            if (night && !runtime.layout_blocked(command.sleep_day)) {
-                const ReportRequestEnqueueResult queued =
-                    runtime.engine.request(
-                        ReportArtifactKey::result(
-                            night->sleep_day, night->source_revision),
-                        command.priority,
-                        command.generation,
-                        command.force_rebuild,
-                        command.intent);
-                if (queued.status == ReportRequestEnqueueStatus::Full) {
-                    (void)runtime.enqueue(command);
-                } else if (queued.status ==
-                           ReportRequestEnqueueStatus::Invalid) {
-                    runtime.record_failure("queue_build", "report_request_rejected",
-                                           command.sleep_day);
-                } else if (command.intent == ReportRequestIntent::Build) {
-                    runtime.clear_failure(command.sleep_day);
-                }
-            }
+            runtime.admit_night_command(command);
         }
         worked = true;
     }
@@ -4116,28 +4651,6 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                     (void)runtime.catalog_refresh.accept_night();
                 } else if (completed == CatalogStorePurpose::Install) {
                     runtime.refresh_install_complete = true;
-                    runtime.record_durable_catalog_generation(status.generation);
-                }
-            } else if (completed == CatalogStorePurpose::Load) {
-                runtime.catalog_load_pending = false;
-                if (status.state == NightCatalogStoreState::Ready) {
-                    runtime.record_durable_catalog_generation(status.generation);
-                    publish_catalog(runtime.catalog_store.snapshot(),
-                                    status.generation);
-                    for (size_t i = 0; i < runtime.catalog->size(); ++i) {
-                        if (runtime.catalog->record(i)->sources_external) continue;
-
-                        runtime.pending_catalog_save = runtime.catalog;
-                        runtime.pending_catalog_save_generation =
-                            runtime.catalog_generation;
-                        break;
-                    }
-                } else {
-                    runtime.oximetry_clock_catalog_ready = strcmp(status.error, "read_not_found") == 0;
-                    if (strcmp(status.error, "read_not_found") != 0) {
-                        runtime.record_failure("load_catalog", status.error);
-                    }
-                    if (!runtime.catalog) runtime.schedule_reconcile(now_ms, false);
                 }
             } else if (completed == CatalogStorePurpose::RebuildLoad) {
                 auto loaded = runtime.catalog_store.take_snapshot();
@@ -4181,8 +4694,10 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                         runtime.post_therapy_build = ReportArtifactKey::result(
                             day, night->source_revision);
                     }
+                    if (runtime.catalog_pages.present_days()) runtime.durable_scope = saved;
                     runtime.accept_catalog(saved, status.generation, false);
-                } else if (runtime.engine.catalog_replacement() == replacement) {
+                } else if (runtime.engine.catalog_update_required() &&
+                           runtime.engine.status().active_request.artifact.sleep_day == day) {
                     runtime.engine.catalog_update_failed(status.error);
                 }
 #ifdef ARDUINO
@@ -4239,29 +4754,6 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
         }
     }
 
-    const bool catalog_load_allowed =
-        !runtime.activity.ota_install_active &&
-        (!runtime.activity.manual_update_check_active ||
-         runtime.activity.foreground_report_demand);
-
-    if (catalog_load_allowed && runtime.catalog_load_pending &&
-        runtime.store_purpose == CatalogStorePurpose::None &&
-        deadline_due(now_ms, runtime.catalog_store_retry_at_ms)) {
-        // A media reload must rediscover metadata even if its index read fails.
-        runtime.store_catalog.reset();
-        const OperationAdmission admitted =
-            runtime.catalog_store.request_load(CATALOG_STORE_GENERATION);
-        if (admitted == OperationAdmission::Accepted) {
-            runtime.store_purpose = CatalogStorePurpose::Load;
-            runtime.catalog_store_retry_at_ms = 0;
-        } else if (admitted == OperationAdmission::Rejected) {
-            runtime.catalog_load_pending = false;
-            if (!runtime.catalog) runtime.schedule_reconcile(now_ms, false);
-            runtime.record_failure("load_catalog", "report_catalog_load_rejected");
-        }
-        worked = true;
-    }
-
     if (!runtime.local_background_work_blocked() &&
         runtime.store_purpose == CatalogStorePurpose::None &&
         !runtime.catalog_load_pending && !runtime.refresh_generation &&
@@ -4290,8 +4782,7 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
         worked = runtime.store_catalog_loader.poll() || worked;
     }
     worked = runtime.observe_store_catalog_load(now_ms) || worked;
-    if (catalog_load_allowed && !runtime.catalog_load_pending &&
-        runtime.store_purpose != CatalogStorePurpose::Load) {
+    if (catalog_load_allowed && !runtime.catalog_load_pending) {
         worked = runtime.start_store_catalog_load(now_ms) || worked;
     }
 
@@ -4345,12 +4836,22 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
 
     if (runtime.catalog_refresh.active() &&
         (!runtime.refresh_rollover || runtime.capture_storage_ready())) {
-        worked = runtime.catalog_refresh.poll() || worked;
+        const auto day = runtime.catalog_refresh.requested_scope_day();
+        if (day.valid()) {
+            bool pending = false;
+            auto month = runtime.task_owner.month_snapshot(day, pending);
+            if (!pending) {
+                runtime.catalog_refresh.supply_month(std::move(month));
+                worked = true;
+            }
+        } else {
+            worked = runtime.catalog_refresh.poll() || worked;
+        }
     }
 
-    if (runtime.catalog_refresh.pending_night() &&
+    if (runtime.catalog_refresh.pending_night() && !runtime.catalog_refresh.requested_scope_day().valid() &&
         runtime.store_purpose == CatalogStorePurpose::None) {
-        const auto admitted = runtime.catalog_refresh.stage_pending_night(runtime.catalog_store);
+        const auto admitted = runtime.catalog_refresh.stage_pending_night(runtime.catalog_store, runtime.empty_scope);
         if (admitted == OperationAdmission::Accepted) {
             runtime.store_purpose = CatalogStorePurpose::StageNight;
         } else if (admitted == OperationAdmission::Rejected) {
@@ -4379,11 +4880,14 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                 runtime.refresh_candidate = runtime.catalog_refresh.take_snapshot();
             }
             auto refreshed_catalog = runtime.refresh_candidate;
+            const auto target_day = runtime.refresh_target.sleep_day;
+            const auto indexed = runtime.task_owner.indexed_days_snapshot();
+            const bool monthly_target = target_day.valid() && indexed;
+            const bool monthly_install = runtime.refresh_install_complete && indexed;
 
             if (status.state == NightCatalogRefreshState::Ready &&
                 runtime.staging_generation && !runtime.refresh_install_complete) {
-                const auto admitted = runtime.catalog_store.request_install(
-                    refreshed_catalog, runtime.refresh_generation);
+                const auto admitted = runtime.catalog_store.request_install(runtime.refresh_generation);
                 if (admitted == OperationAdmission::Accepted) {
                     runtime.store_purpose = CatalogStorePurpose::Install;
                 } else if (admitted == OperationAdmission::Rejected) {
@@ -4391,6 +4895,15 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                               runtime.catalog_store.status().error);
                 }
                 return true;
+            }
+
+            std::shared_ptr<const NightCatalog> post_therapy_page;
+            SleepDayId post_therapy_day = target_day;
+            if (monthly_install && runtime.refresh_post_therapy && status.state == NightCatalogRefreshState::Ready) {
+                post_therapy_day = indexed->nearest(INT32_MAX, false);
+                bool pending = false;
+                if (post_therapy_day.valid()) post_therapy_page = runtime.task_owner.month_snapshot(post_therapy_day, pending);
+                if (pending) return worked;
             }
 
             const char *rebuild_error = nullptr;
@@ -4403,13 +4916,36 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                     : status.error[0] ? status.error : status.warning[0] && !str_warning
                     ? status.warning : runtime.rebuild_source_error(*refreshed_catalog);
 
-                if (!rebuild_error) {
+                if (!rebuild_error && !monthly_target) {
                     refreshed_catalog = NightCatalogBuilder::upsert_night(
                         *runtime.catalog, *refreshed_catalog, runtime.refresh_target.sleep_day);
                     if (!refreshed_catalog) rebuild_error = "report_rebuild_alloc_failed";
                 }
-                runtime.rebuild_previous_sources.reset();
             }
+
+            if (monthly_target && !rebuild_error && status.state == NightCatalogRefreshState::Ready) {
+                bool pending = false;
+                const auto month = runtime.task_owner.month_snapshot(target_day, pending);
+                if (pending) return worked;
+
+                auto base = runtime.empty_scope;
+                if (indexed->contains(target_day)) {
+                    base = month ? NightCatalogBuilder::select_night(*month, target_day) : nullptr;
+                }
+                if (refreshed_catalog && refreshed_catalog->size() != 1) {
+                    refreshed_catalog = NightCatalogBuilder::select_night(*refreshed_catalog, target_day);
+                }
+
+                if (base && refreshed_catalog && refreshed_catalog->find(target_day)) {
+                    runtime.durable_scope = base;
+                } else {
+                    status.state = NightCatalogRefreshState::Error;
+                    status.retryable = true;
+                    copy_cstr(status.error, sizeof(status.error), "night_catalog_refresh_scope_unavailable");
+                    if (runtime.refresh_rebuild) rebuild_error = status.error;
+                }
+            }
+            if (runtime.refresh_rebuild) runtime.rebuild_previous_sources.reset();
 
             if (rebuild_error) {
                 runtime.fail_rebuild(rebuild_error);
@@ -4441,24 +4977,25 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                               status.warning, static_cast<unsigned long>(status.preserved_nights));
                 }
 #endif
-                runtime.accept_catalog(refreshed_catalog,
-                                       runtime.refresh_generation,
-                                       !runtime.refresh_rollover && (!runtime.refresh_target.valid() ||
-                                           runtime.store_catalog_load_pending || runtime.store_catalog_loader.status().active()));
+                if (!monthly_target && !monthly_install) {
+                    runtime.accept_catalog(refreshed_catalog, runtime.refresh_generation,
+                        !runtime.refresh_rollover && (!runtime.refresh_target.valid() ||
+                        runtime.store_catalog_load_pending || runtime.store_catalog_loader.status().active()));
+                }
                 if (runtime.refresh_install_complete && !runtime.refresh_source_change)
                     runtime.saved_summary_checked = true;
                 if (!runtime.refresh_install_complete) {
-                    runtime.pending_catalog_save = runtime.catalog;
-                    runtime.pending_catalog_save_generation = runtime.catalog_generation;
+                    runtime.pending_catalog_save = refreshed_catalog;
+                    runtime.pending_catalog_save_generation = monthly_target
+                        ? runtime.refresh_generation : runtime.catalog_generation;
                     runtime.pending_catalog_save_post_therapy =
                         runtime.pending_catalog_save_post_therapy || runtime.refresh_post_therapy;
                 }
 
                 if (runtime.refresh_post_therapy) {
-                    const NightCatalogRecord *night =
-                        runtime.refresh_target.valid()
-                        ? runtime.catalog->find(runtime.refresh_target.sleep_day)
-                        : runtime.catalog->record(0);
+                    const auto &scope = monthly_install ? post_therapy_page : refreshed_catalog;
+                    const auto *night = !scope ? nullptr : post_therapy_day.valid()
+                        ? scope->find(post_therapy_day) : scope->record(0);
                     runtime.post_therapy_build =
                         night && local_source_available(*night)
                         ? ReportArtifactKey::result(
@@ -4595,6 +5132,9 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
         runtime.catalog_storage_ready() &&
         deadline_due(now_ms, runtime.pending_refresh.due_ms) &&
         deadline_due(now_ms, runtime.catalog_refresh_retry_at_ms)) {
+        const auto indexed = runtime.task_owner.indexed_days_snapshot();
+        if (!runtime.pending_refresh.target.valid() && !indexed) return worked;
+
         if (!runtime.pending_refresh.target.valid() && runtime.staging_generation &&
             static_cast<int32_t>(runtime.staging_generation - runtime.catalog_generation) <= 0) {
             runtime.discard_refresh_stage();
@@ -4622,32 +5162,30 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
             return true;
         }
 
-        std::shared_ptr<const NightCatalogSummarySnapshot> summary =
-            runtime.pending_refresh.source_change
-                ? nullptr : runtime.summary_acquisition.snapshot();
-        if (summary && runtime.catalog &&
-            runtime.summary_acquisition.status().state ==
-                ReportSummaryAcquisitionState::Ready &&
-            runtime.summary_acquisition.status().generation ==
-                runtime.pending_refresh.generation) {
-            const auto retained = NightCatalogSummarySnapshot::preserve_expired_history(
-                *summary, *runtime.catalog);
-            if (!retained) {
-                runtime.catalog_refresh_retry_at_ms =
-                    now_ms + retry_delay(runtime.catalog_refresh_retry_attempt);
+        const auto target_day = runtime.pending_refresh.target.sleep_day;
+        auto previous = target_day.valid() ? runtime.catalog : nullptr;
+        if (target_day.valid() && indexed) {
+            if (!runtime.select_work_scope(target_day)) return worked;
+
+            previous = indexed->contains(target_day)
+                ? NightCatalogBuilder::select_night(*runtime.catalog, target_day) : runtime.empty_scope;
+            if (!previous) {
+                runtime.catalog_refresh_retry_at_ms = now_ms + retry_delay(runtime.catalog_refresh_retry_attempt);
                 advance_retry(runtime.catalog_refresh_retry_attempt);
-                copy_cstr(runtime.catalog_refresh_error,
-                          sizeof(runtime.catalog_refresh_error),
-                          "night_catalog_summary_preserve_failed");
-                runtime.record_failure("refresh_catalog", runtime.catalog_refresh_error,
-                    runtime.pending_refresh.target.sleep_day,
+                runtime.record_failure("refresh_catalog", "night_catalog_refresh_scope_unavailable", target_day,
                     deadline_remaining(now_ms, runtime.catalog_refresh_retry_at_ms));
                 return true;
             }
-
-            summary = retained;
-            runtime.summary_acquisition.seed(summary);
         }
+
+        std::shared_ptr<const NightCatalogSummarySnapshot> summary =
+            runtime.pending_refresh.source_change || target_day.valid()
+                ? nullptr : runtime.summary_acquisition.snapshot();
+        const bool fresh_summary = summary &&
+            runtime.summary_acquisition.status().state ==
+                ReportSummaryAcquisitionState::Ready &&
+            runtime.summary_acquisition.status().generation ==
+                runtime.pending_refresh.generation;
 
         // Keep the Summary request identity when renewing a queued publication.
         const uint32_t refresh_generation = runtime.staging_generation
@@ -4658,11 +5196,12 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                 runtime.pending_refresh.current_offset_valid,
                 runtime.pending_refresh.current_offset_minutes,
                 refresh_generation,
-                runtime.catalog,
+                previous,
                 runtime.pending_refresh.target,
                 runtime.catalog_store.layout_issues(),
                 &runtime.summary_archive,
-                !runtime.saved_summary_checked && !runtime.pending_refresh.source_change);
+                !runtime.saved_summary_checked && !runtime.pending_refresh.source_change,
+                target_day.valid() ? nullptr : indexed, fresh_summary);
         if (admitted == OperationAdmission::Accepted) {
             runtime.refresh_base_generation = runtime.catalog_generation;
             if (runtime.pending_refresh.post_therapy) {
@@ -4720,7 +5259,7 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
         const OperationAdmission admitted =
             runtime.catalog_store.request_save(
                 runtime.pending_catalog_save,
-                runtime.pending_catalog_save_generation);
+                runtime.pending_catalog_save_generation, {}, runtime.durable_scope);
         if (admitted == OperationAdmission::Accepted) {
             runtime.store_purpose = CatalogStorePurpose::Save;
             runtime.catalog_store_save_generation =
@@ -4808,24 +5347,23 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
     worked = runtime.observe_engine(now_ms) || worked;
     worked = runtime.advance_rebuild() || worked;
     if (runtime.period_running) {
+        if (runtime.current_period.stale) runtime.start_period(runtime.published_state());
+
+        const auto day = runtime.period_service.needed_month();
+        if (day.valid()) {
+            bool pending = false;
+            runtime.period_service.supply_month(month_snapshot(day, pending));
+        }
         worked = runtime.period_service.poll() || worked;
         if (!runtime.period_completed) runtime.period_completed = runtime.period_service.take_completed();
 
-        if (runtime.period_completed &&
-            strcmp(runtime.period_completed->error, "report_store_metadata_changed") == 0) {
+        if (runtime.period_completed && (runtime.current_period.monthly ||
+            strcmp(runtime.period_completed->error, "report_store_metadata_changed") == 0)) {
             const auto state = runtime.published_state();
-            if (state && state->catalog) {
-                const auto revision = report_period_revision(
-                    runtime.period_key, *state->catalog, state->store_catalog.get(),
-                    state->layout_issues.get());
-
-                // A foreground publication can replace night.meta during this read.
-                // Retry only against a newer published identity, never disk alone.
-                if (revision != runtime.period_completed->revision) {
-                    runtime.period_completed.reset();
-                    runtime.start_period(state->catalog, state->store_catalog, revision);
-                    worked = true;
-                }
+            if (state && (runtime.current_period.monthly != bool(state->indexed_days) ||
+                runtime.current_period.inputs != state->period_inputs(runtime.period_key))) {
+                runtime.start_period(state);
+                worked = true;
             }
         }
 
@@ -4838,6 +5376,8 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                 }
             }
             if (!slot) slot = &runtime.period_cache[runtime.period_cache_cursor++ % 5];
+            runtime.period_windows[slot - runtime.period_cache].set(
+                runtime.period_key, runtime.current_period.inputs, runtime.current_period.monthly);
             *slot = runtime.period_completed;
 
             runtime.completion_serial = increment_generation(runtime.completion_serial);
@@ -4864,12 +5404,6 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
     if (worked || internal_progress) return true;
     runtime.settled = runtime.completed_pass();
     return false;
-}
-
-void ReportTask::publish_catalog(
-    std::shared_ptr<const NightCatalog> catalog,
-    uint32_t generation) {
-    if (runtime_) runtime_->accept_catalog(std::move(catalog), generation);
 }
 
 void ReportTask::notify_storage_completion() {

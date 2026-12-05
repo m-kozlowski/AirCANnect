@@ -68,7 +68,7 @@ void ReportSignalStoreCatalogLoadService::begin(StorageReadPort &read_port) {
 OperationAdmission ReportSignalStoreCatalogLoadService::start(
     std::shared_ptr<const NightCatalog> source,
     uint32_t generation,
-    std::shared_ptr<const ReportSignalStoreCatalog> known) {
+    std::shared_ptr<const ReportSignalStoreCatalog> known, bool complete_catalog) {
     if (!runtime_ || status_.active()) return OperationAdmission::Busy;
     if (!source || generation == 0) return OperationAdmission::Rejected;
 
@@ -77,14 +77,14 @@ OperationAdmission ReportSignalStoreCatalogLoadService::start(
     status_.generation = generation;
 
     if (known) {
-        runtime_->known = ReportSignalStoreCatalogBuilder::reconcile(
-            std::move(known), *runtime_->source);
+        runtime_->known = complete_catalog ? ReportSignalStoreCatalogBuilder::reconcile(
+            std::move(known), *runtime_->source) : std::move(known);
         if (!runtime_->known) {
             fail("report_store_catalog_allocation_failed");
             return OperationAdmission::Rejected;
         }
 
-        if (runtime_->known->size() == runtime_->source->size()) {
+        if (complete_catalog && runtime_->known->size() == runtime_->source->size()) {
             runtime_->completed = std::move(runtime_->known);
             status_.nights_checked = runtime_->source->size();
             status_.nights_loaded = status_.nights_checked;

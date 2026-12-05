@@ -1,10 +1,13 @@
 #pragma once
 
 #include <stdint.h>
+#include <memory>
+#include "sleep_day_id.h"
 
 namespace aircannect {
 
 class NightCatalog;
+struct ReportCalendarDays;
 
 struct DisplayNightSummary {
     bool valid = false;
@@ -49,6 +52,29 @@ struct DisplayPeriodSummary {
 struct DisplayReportSummary {
     DisplayNightSummary latest;
     DisplayPeriodSummary last_30_days;
+};
+
+// Descending month leases. The window starts at the latest resolved row,
+// which need not belong to the newest indexed month.
+class DisplayReportSummaryBuilder {
+public:
+    void begin(std::shared_ptr<const ReportCalendarDays> days);
+    SleepDayId needed_month() const { return next_; }
+    void append(const NightCatalog &catalog);
+    DisplayReportSummary finish() const;
+
+private:
+    std::shared_ptr<const ReportCalendarDays> days_;
+    SleepDayId next_;
+    int32_t first_day_ = INT32_MIN;
+    DisplayReportSummary summary_;
+    uint32_t duration_nights = 0;
+    double weighted_ahi = 0, weighted_rdi = 0;
+    uint32_t weighted_minutes = 0;
+    double weighted_pressure = 0, weighted_pressure_95 = 0;
+    uint32_t pressure_minutes = 0, pressure_95_minutes = 0;
+    double weighted_leak = 0, weighted_leak_95 = 0;
+    uint32_t leak_minutes = 0, leak_95_minutes = 0;
 };
 
 DisplayReportSummary build_display_report_summary(

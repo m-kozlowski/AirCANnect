@@ -11,6 +11,8 @@ static constexpr size_t AC_STORAGE_MAX_SELECTIONS = 64;
 static constexpr const char *AC_STORAGE_RETAINED_LINKS_ROOT =
     "/aircannect/report/layout-links";
 
+enum class StoragePathChange { InternalMove, Removal, UserMutation };
+
 const char *storage_basename_from_path(const char *path);
 bool storage_append_child_path(const char *parent,
                                const char *name,
@@ -19,6 +21,7 @@ bool storage_append_child_path(const char *parent,
 bool storage_valid_child_name(const char *name);
 bool storage_user_path_valid(const char *path);
 // Lexical match on valid user paths; the storage owner checks existence.
+bool storage_path_in_tree(const char *path, const char *root, bool include_ancestors);
 bool storage_path_retained_links(const char *path, bool include_ancestors = false);
 bool storage_resolve_user_path(const char *base,
                                const char *path,

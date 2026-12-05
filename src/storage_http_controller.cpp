@@ -1276,7 +1276,7 @@ void StorageHttpController::send_storage_delete_start(
                                          selection.count,
                                          &id,
                                          error,
-                                         sizeof(error))) {
+                                         sizeof(error), 0, StoragePathChange::UserMutation)) {
         send_storage_job_start_failed(
             request, error, "delete_start_failed");
         return;

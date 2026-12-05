@@ -41,6 +41,11 @@ public:
 
     bool contains(SleepDayId day, bool require_sessions = false) const;
 
+    // Apply this fetch to one accepted date. A cached or failed fetch is
+    // not evidence that an unobserved date has expired.
+    std::shared_ptr<const NightCatalogSummarySnapshot> for_refresh_day(
+        SleepDayId day, const NightCatalog *accepted, bool fresh_fetch) const;
+
     static std::shared_ptr<const NightCatalogSummarySnapshot> build(
         const ReportSummaryRecord *records,
         size_t record_count,
@@ -104,6 +109,8 @@ private:
     static int32_t page_number(SleepDayId day) { return day.epoch_days() / 32; }
     Page &edit(SleepDayId day);
     void append(const NightCatalogSummaryInput &input);
+    void preserve_record(const NightCatalog &catalog, const NightCatalogRecord &night,
+                         bool expire_missing);
 
     Pages pages_;
     size_t record_count_ = 0;

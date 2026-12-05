@@ -22,6 +22,11 @@ struct ReportCatalogJson {
     uint32_t generation = 0;
 
     std::shared_ptr<const ReportSummaryPage> page(SleepDayId anchor, ReportSummaryView view) const;
+    // A night or calendar needs one month; a 14-day trend can cross into a second.
+    // A visible row outside the supplied months requires I/O, not an empty response.
+    std::shared_ptr<const ReportSummaryPage> page(SleepDayId anchor, ReportSummaryView view,
+        const NightCatalog *first, const NightCatalog *second, SleepDayId &missing,
+        const uint32_t *absent_metadata = nullptr) const;
     const ReportOximetryRecording *recording(std::string_view source, std::string_view id,
                                              int64_t noon_s) const;
 };
@@ -30,6 +35,14 @@ std::shared_ptr<const ReportCatalogJson> build_report_catalog_json(
     std::shared_ptr<const NightCatalog> catalog,
     std::shared_ptr<const ReportSignalStoreCatalog> store,
     uint32_t generation,
+    std::shared_ptr<const ReportCatalogJson> previous = {},
+    std::shared_ptr<const ReportOximetryCatalog> oximetry = {});
+
+// Monthly publication already determined visibility at commit. Rows are
+// supplied as immutable page leases to page(), not retained by this directory.
+std::shared_ptr<const ReportCatalogJson> build_paged_report_catalog_json(
+    std::shared_ptr<const ReportCalendarDays> visible,
+    std::shared_ptr<const ReportSignalStoreCatalog> store, uint32_t generation,
     std::shared_ptr<const ReportCatalogJson> previous = {},
     std::shared_ptr<const ReportOximetryCatalog> oximetry = {});
 

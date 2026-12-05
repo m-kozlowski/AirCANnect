@@ -47,6 +47,7 @@ public:
     const NightCatalogYear *directory() const { return state_ == State::Directory ? &year_ : nullptr; }
     bool load(SleepDayId day);
     bool poll();
+    void invalidate_index();
     void forget_media();
     ~NightCatalogPageStorage();
 

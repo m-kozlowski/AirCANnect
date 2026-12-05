@@ -40,7 +40,8 @@ public:
                         uint32_t *id_out = nullptr,
                         char *error_out = nullptr,
                         size_t error_out_size = 0,
-                        uint64_t stop_at_free_bytes = 0) override;
+                        uint64_t stop_at_free_bytes = 0,
+                        StoragePathChange change = StoragePathChange::Removal) override;
 
     // status
     bool status(StorageDeleteStatus &out,
@@ -93,6 +94,7 @@ private:
     bool base_checked_ = false;
     bool cancel_requested_ = false;
     uint64_t stop_at_free_bytes_ = 0;
+    StoragePathChange change_ = StoragePathChange::Removal;
 
     // requested roots
     uint32_t root_offsets_[AC_STORAGE_MAX_SELECTIONS] = {};

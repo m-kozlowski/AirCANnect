@@ -8,6 +8,7 @@
 #include "operation_outcome.h"
 #include "oximetry_archive.h"
 #include "sleep_day_id.h"
+#include "storage_path.h"
 
 namespace aircannect {
 
@@ -65,10 +66,15 @@ struct ReportOximetryChange {
 
 struct RemovedStorageFiles {
     enum Owner : uint8_t {
-        NightSources = 1, NightStore = 2, SummaryJournal = 4, Firmware = 8
+        NightSources = 1, NightStore = 2, SummaryJournal = 4, Firmware = 8, MonthlyIndex = 16
     };
     uint8_t owners = 0;
     SleepDayId first_source, last_source;
+
+    void note_monthly_index_change(const char *path, StoragePathChange change) {
+        if (change == StoragePathChange::UserMutation &&
+            storage_path_in_tree(path, "/aircannect/report/index-v1", true)) owners |= MonthlyIndex;
+    }
 
     void merge(const RemovedStorageFiles &other) {
         owners |= other.owners;

@@ -5,6 +5,7 @@
 #include <sys/stat.h>
 
 #include "storage_admission.h"
+#include "storage_path.h"
 #include "storage_manager.h"
 #include "storage_io_diagnostics.h"
 
@@ -23,9 +24,9 @@ bool ensure_dir(const char *path);
 bool exists(const char *path);
 bool file_stat(const char *path, struct stat &info);
 int mounted_fat_drive();
-bool remove(const char *path);
-bool rmdir(const char *path);
-bool rename(const char *from, const char *to, bool refresh_catalogs = false);
+bool remove(const char *path, StoragePathChange change = StoragePathChange::Removal);
+bool rmdir(const char *path, StoragePathChange change = StoragePathChange::Removal);
+bool rename(const char *from, const char *to, StoragePathChange change = StoragePathChange::InternalMove);
 File open(const char *path, const char *mode);
 File open_sequential(const char *path);
 // Optional output is the VFS constructor's path-stat snapshot. Request it
@@ -38,7 +39,7 @@ int open_descriptor(const char *path, int flags);
 int close_descriptor(const char *path, int descriptor);
 
 // Registered before the worker starts; callbacks run on the storage task.
-using PathChangeCallback = void (*)(const char *path, bool refresh_catalogs);
+using PathChangeCallback = void (*)(const char *path, StoragePathChange change);
 void set_path_change_callback(PathChangeCallback callback);
 
 // Before mutations; nullptr releases the reader for remount/resource pressure.

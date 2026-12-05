@@ -3,18 +3,10 @@
 #include <stdio.h>
 
 #include "night_catalog.h"
+#include "report_calendar_days.h"
 
 namespace aircannect {
 namespace {
-
-const NightCatalogRecord *latest_record(const NightCatalog &catalog) {
-    for (size_t i = 0; i < catalog.size(); ++i) {
-        const NightCatalogRecord *record = catalog.record(i);
-        if (!record || record->unresolved_history || !record->sleep_day.valid()) continue;
-        return record;
-    }
-    return nullptr;
-}
 
 void format_date(SleepDayId sleep_day, char (&out)[11]) {
     char compact[9] = {};
@@ -24,14 +16,8 @@ void format_date(SleepDayId sleep_day, char (&out)[11]) {
              compact, compact + 4, compact + 6);
 }
 
-}  // namespace
-
-DisplayReportSummary build_display_report_summary(
-    const NightCatalog &catalog) {
-    DisplayReportSummary out;
-    const NightCatalogRecord *latest = latest_record(catalog);
-    if (!latest) return out;
-
+void set_latest(DisplayReportSummary &out, const NightCatalog &catalog,
+                const NightCatalogRecord *latest) {
     out.latest.valid = true;
     format_date(latest->sleep_day, out.latest.date);
     out.latest.duration_valid =
@@ -60,24 +46,30 @@ DisplayReportSummary build_display_report_summary(
         latest->metrics.has(NightCatalogMetric::Leak95);
     out.latest.leak_95_l_min = latest->metrics.leak_95_l_min;
 
-    const int32_t first_day = latest->sleep_day.epoch_days() - 29;
-    uint32_t duration_nights = 0;
-    double weighted_ahi = 0.0;
-    double weighted_rdi = 0.0;
-    uint32_t weighted_minutes = 0;
-    double weighted_pressure = 0.0;
-    uint32_t pressure_minutes = 0;
-    double weighted_pressure_95 = 0.0;
-    uint32_t pressure_95_minutes = 0;
-    double weighted_leak = 0.0;
-    uint32_t leak_minutes = 0;
-    double weighted_leak_95 = 0.0;
-    uint32_t leak_95_minutes = 0;
+}
+
+}  // namespace
+
+void DisplayReportSummaryBuilder::begin(std::shared_ptr<const ReportCalendarDays> days) {
+    *this = {};
+    days_ = std::move(days);
+    if (days_) next_ = days_->nearest(INT32_MAX, false);
+}
+
+void DisplayReportSummaryBuilder::append(const NightCatalog &catalog) {
+    if (days_ && (!next_.valid() || !catalog.find(next_))) return;
+    auto &out = summary_;
+
     for (size_t i = 0; i < catalog.size(); ++i) {
         const NightCatalogRecord *record = catalog.record(i);
         if (!record || !record->sleep_day.valid()) continue;
-        if (record->sleep_day.epoch_days() < first_day) break;
+        if (record->sleep_day.epoch_days() < first_day_) break;
         if (record->unresolved_history) continue;
+
+        if (!out.latest.valid) {
+            set_latest(out, catalog, record);
+            first_day_ = record->sleep_day.epoch_days() - 29;
+        }
         if (record->session_count > 0) ++out.last_30_days.used_nights;
         const bool duration_valid =
             record->metrics.has(NightCatalogMetric::DurationMinutes) ||
@@ -126,6 +118,15 @@ DisplayReportSummary build_display_report_summary(
         }
     }
 
+    if (days_) {
+        const auto oldest = catalog.record(catalog.size() - 1)->sleep_day;
+        next_ = days_->nearest(oldest.epoch_days() - 1, false);
+        if (next_.epoch_days() < first_day_) next_ = {};
+    }
+}
+
+DisplayReportSummary DisplayReportSummaryBuilder::finish() const {
+    auto out = summary_;
     out.last_30_days.valid = out.last_30_days.used_nights > 0;
     if (duration_nights > 0 &&
         duration_nights == out.last_30_days.used_nights) {
@@ -165,6 +166,12 @@ DisplayReportSummary build_display_report_summary(
             static_cast<float>(weighted_leak_95 / leak_95_minutes);
     }
     return out;
+}
+
+DisplayReportSummary build_display_report_summary(const NightCatalog &catalog) {
+    DisplayReportSummaryBuilder builder;
+    builder.append(catalog);
+    return builder.finish();
 }
 
 }  // namespace aircannect

@@ -58,6 +58,7 @@ constexpr const char *REPORT_PHASE_HEADER = "X-Report-Grid-Phase-Ms";
 constexpr const char *REPORT_ENVELOPE_HEADER = "X-Report-Envelope";
 
 enum class PendingKind : uint8_t {
+    Summary,
     Events,
     Signal,
     Oximetry,
@@ -181,14 +182,8 @@ bool parse_level(AsyncWebServerRequest *request,
     return false;
 }
 
-bool request_etag_matches(AsyncWebServerRequest *request,
-                          const char *etag) {
-    if (!request || !etag || !etag[0] ||
-        !request->hasHeader("If-None-Match")) {
-        return false;
-    }
-
-    String values = request->getHeader("If-None-Match")->value();
+bool etag_matches(const String &values, const char *etag) {
+    if (!etag || !etag[0]) return false;
     int start = 0;
     while (start < static_cast<int>(values.length())) {
         int end = values.indexOf(',', start);
@@ -208,6 +203,11 @@ bool request_etag_matches(AsyncWebServerRequest *request,
         start = end + 1;
     }
     return false;
+}
+
+bool request_etag_matches(AsyncWebServerRequest *request, const char *etag) {
+    return request && request->hasHeader("If-None-Match") &&
+        etag_matches(request->getHeader("If-None-Match")->value(), etag);
 }
 
 std::string_view trim_view(std::string_view value) {
@@ -352,6 +352,27 @@ void add_signal_headers(AsyncWebServerResponse *response,
              static_cast<unsigned long>(grid_phase_ms));
     response->addHeader(REPORT_PHASE_HEADER, number);
     response->addHeader(REPORT_ENVELOPE_HEADER, envelope ? "1" : "0");
+}
+
+std::unique_ptr<AsyncWebServerResponse> summary_response(
+        std::shared_ptr<const ReportSummaryPage> page, const String &conditional) {
+    std::unique_ptr<AsyncWebServerResponse> response;
+    if (etag_matches(conditional, page->etag)) {
+        response.reset(new (std::nothrow) AsyncBasicResponse(304, "", ""));
+    } else {
+        response.reset(new (std::nothrow) AsyncPreparedResponse(
+            "application/json", page->bytes.size(),
+            [page](uint8_t *buffer, size_t capacity, size_t offset) -> size_t {
+                if (offset >= page->bytes.size()) return 0;
+                const auto count = std::min(capacity, page->bytes.size() - offset);
+                memcpy(buffer, page->bytes.data() + offset, count);
+                return count;
+            }));
+    }
+
+    if (!response) return http_json_error_response(503, "response_alloc");
+    add_common_headers(response.get(), page->etag, {}, 0);
+    return response;
 }
 
 void send_not_modified(AsyncWebServerRequest *request,
@@ -609,6 +630,8 @@ struct ReportHttpController::PendingResponses {
         std::shared_ptr<const ReportOximetryCatalog> archive;
         const ReportOximetryRecording *recording = nullptr;
         PendingKind kind = PendingKind::Events;
+        ReportSummaryView view = ReportSummaryView::Night;
+        String conditional;
         std::shared_ptr<AsyncDeferredResponse::State> response;
         StorageStreamCommand command;
         std::shared_ptr<StorageByteStream> stream;
@@ -621,6 +644,7 @@ struct ReportHttpController::PendingResponses {
         SourceRevision source_revision;
         uint32_t generation = 0;
         bool versioned = false;
+        bool raw_attached = false;
         bool deflate_active = false;
         bool sidecar_attached = false;
         size_t header_used = 0;
@@ -638,12 +662,13 @@ struct ReportHttpController::PendingResponses {
         char level[8] = {};
         char present_blocks[REPORT_SIGNAL_STORE_MAX_BLOCKS + 1] = {};
 
-        bool used() const { return raw_response_size != 0; }
+        bool used() const { return kind == PendingKind::Summary || raw_response_size != 0; }
     };
 
     StaticSemaphore_t mutex_storage = {};
     SemaphoreHandle_t mutex = nullptr;
     Entry entries[REPORT_HTTP_PENDING_CAPACITY] = {};
+    void submit(AsyncWebServerRequest *request, Entry entry, uint32_t media_revision);
 };
 
 ReportHttpController::ReportHttpController() = default;
@@ -749,22 +774,36 @@ void ReportHttpController::poll() {
 
         const bool timed_out =
             millis_deadline_reached(now_ms, entry.deadline_ms);
+        if (entry.kind == PendingKind::Summary) {
+            bool waiting = false;
+            const auto page = expired || timed_out ? nullptr :
+                report_task_->summary_page(entry.sleep_day, entry.view, waiting);
+            xSemaphoreTake(pending_->mutex, portMAX_DELAY);
+            if (waiting) slot = std::move(entry);
+            else slot = {};
+            xSemaphoreGive(pending_->mutex);
+
+            if (!expired && !waiting) {
+                entry.response->publish(page ? summary_response(page, entry.conditional) :
+                    http_json_error_response(503, timed_out ? "report_month_timeout" : "summary_alloc"));
+            }
+            continue;
+        }
         StorageStreamStatus status;
         bool waiting = false;
-        bool raw_attached = false;
 
         auto fallback_to_raw = [&] {
             finish_stream(entry.sidecar_stream);
             entry.sidecar_stream.reset();
             entry.sidecar_attached = false;
+            entry.deflate_active = false;
             entry.sidecar_command = {};
             entry.header_used = 0;
             entry.response_size = entry.raw_response_size;
             status = StorageStreamStatus();
         };
 
-        if (!expired && !timed_out && !entry.sidecar_command.path.empty() &&
-            !entry.deflate_active) {
+        if (!expired && !timed_out && !entry.sidecar_command.path.empty()) {
             if (!entry.sidecar_stream) {
                 if (!stream_port_->request_stream(
                         entry.sidecar_command,
@@ -804,7 +843,7 @@ void ReportHttpController::poll() {
                 }
             }
 
-            if (!waiting && !entry.sidecar_command.path.empty() &&
+            if (!waiting && !entry.deflate_active && !entry.sidecar_command.path.empty() &&
                 entry.sidecar_attached) {
                 if (entry.header_used < ReportSignalTile::HeaderBytes) {
                     const StorageStreamRead read = stream_port_->read(
@@ -869,15 +908,17 @@ void ReportHttpController::poll() {
                 waiting = true;
             } else if (status.state == StorageStreamState::Ready &&
                        entry.stream && status.size == entry.raw_response_size) {
-                raw_attached = stream_port_->attach(*entry.stream);
-                waiting = !raw_attached;
+                if (!entry.raw_attached) entry.raw_attached = stream_port_->attach(*entry.stream);
+                waiting = !entry.raw_attached;
             }
         }
 
         // Admission now protects the source range. Check its version after
         // admission so a concurrent append cannot enter under an old cache key.
-        bool version_changed;
-        if (entry.kind == PendingKind::Oximetry) {
+        const bool admitted = !expired && !timed_out && !waiting &&
+            status.state == StorageStreamState::Ready && (entry.raw_attached || entry.deflate_active);
+        bool version_changed = false;
+        if (admitted && entry.kind == PendingKind::Oximetry) {
             const auto current = report_task_->catalog_json_snapshot();
             version_changed = !current || !current->oximetry;
             if (!version_changed && current->oximetry != entry.archive) {
@@ -885,10 +926,16 @@ void ReportHttpController::poll() {
                 const auto *r = current->recording(previous.source, previous.id, previous.noon_s);
                 version_changed = !r || !r->planes || !r->same_track(previous);
             }
-        } else {
+        } else if (admitted) {
             const ReportNightQuery current = report_task_->query_night(entry.sleep_day);
-            version_changed = current.state != ReportStoreQueryState::Ready ||
-                current.source_revision != entry.source_revision || current.generation != entry.generation;
+            if (current.state == ReportStoreQueryState::CatalogPending) {
+                // query_night queued the missing page. Keep the protected range
+                // and its original version until the worker can answer.
+                waiting = true;
+            } else {
+                version_changed = current.state != ReportStoreQueryState::Ready ||
+                    current.source_revision != entry.source_revision || current.generation != entry.generation;
+            }
         }
 
         const bool keep_pending = !expired && !timed_out &&
@@ -932,7 +979,7 @@ void ReportHttpController::poll() {
             ? &ready.sidecar_stream : &ready.stream;
         const bool output_attached = use_deflate
             ? ready.sidecar_attached
-            : raw_attached;
+            : ready.raw_attached;
         if (source_size > static_cast<uint64_t>(SIZE_MAX) ||
             status.state != StorageStreamState::Ready ||
             status.size != source_size || !*output_stream ||
@@ -1121,6 +1168,7 @@ void ReportHttpController::send_preferences_update(
 
 void ReportHttpController::send_summary(
     AsyncWebServerRequest *request) const {
+    const auto media_revision = StorageUsb::status().revision;
     if (!report_task_ || !report_task_available(request, *report_task_)) return;
 
     if (request->hasArg("days") || request->hasArg("sessions")) {
@@ -1213,7 +1261,7 @@ void ReportHttpController::send_summary(
     report_task_->request_oximetry_index();
     const auto summary = report_task_->catalog_json_snapshot();
     if (!summary) {
-        if (report_task_->catalog_snapshot()) {
+        if (report_task_->indexed_days_snapshot()) {
             send_json_error(request, 503, "summary_alloc");
         } else {
             send_preparing(request);
@@ -1230,33 +1278,26 @@ void ReportHttpController::send_summary(
         send_json_error(request, 400, "bad_report_date");
         return;
     }
-    const auto page = summary->page(day, view);
+    bool awaiting_month = false;
+    const auto page = report_task_->summary_page(day, view, awaiting_month);
+    const String conditional = request->hasHeader("If-None-Match")
+        ? request->getHeader("If-None-Match")->value() : String();
     if (!page) {
-        send_json_error(request, 503, "response_alloc");
+        if (!awaiting_month || !pending_) {
+            send_json_error(request, 503, "response_alloc");
+            return;
+        }
+        PendingResponses::Entry entry;
+        entry.kind = PendingKind::Summary;
+        entry.sleep_day = day;
+        entry.view = view;
+        entry.conditional = conditional;
+        pending_->submit(request, std::move(entry), media_revision);
         return;
     }
-    if (request_etag_matches(request, page->etag)) {
-        send_not_modified(request, page->etag, {}, 0);
-        return;
-    }
-
-    AsyncWebServerResponse *response = new (std::nothrow)
-        AsyncPreparedResponse(
-            "application/json",
-            page->bytes.size(),
-            [page](uint8_t *buffer, size_t capacity, size_t offset) -> size_t {
-                if (offset >= page->bytes.size()) return 0;
-                const auto count = std::min(capacity, page->bytes.size() - offset);
-                memcpy(buffer, page->bytes.data() + offset, count);
-                return count;
-            });
-    if (!response) {
-        send_json_error(request, 503, "response_alloc");
-        return;
-    }
-
-    add_common_headers(response, page->etag, {}, 0);
-    request->send(response);
+    auto response = summary_response(page, conditional);
+    if (response) request->send(response.release());
+    else request->send(503);
 }
 
 void ReportHttpController::send_result(AsyncWebServerRequest *request) {
@@ -1599,7 +1640,18 @@ void ReportHttpController::send_plot(AsyncWebServerRequest *request) {
         return;
     }
 
-    if (!pending_ || !pending_->mutex) {
+    if (!pending_) {
+        send_json_error(request, 503, "report_stream_slots_full");
+        return;
+    }
+
+    pending.command = std::move(command);
+    pending_->submit(request, std::move(pending), media_revision);
+}
+
+void ReportHttpController::PendingResponses::submit(
+        AsyncWebServerRequest *request, Entry pending, uint32_t media_revision) {
+    if (!mutex) {
         send_json_error(request, 503, "report_stream_slots_full");
         return;
     }
@@ -1611,7 +1663,7 @@ void ReportHttpController::send_plot(AsyncWebServerRequest *request) {
         return;
     }
 
-    if (xSemaphoreTake(pending_->mutex, pdMS_TO_TICKS(2)) != pdTRUE) {
+    if (xSemaphoreTake(mutex, pdMS_TO_TICKS(2)) != pdTRUE) {
         delete response;
         send_json_error(request, 503, "stream_busy");
         return;
@@ -1620,28 +1672,27 @@ void ReportHttpController::send_plot(AsyncWebServerRequest *request) {
     PendingResponses::Entry *slot = nullptr;
     if (StorageUsb::suspended() ||
         StorageUsb::status().revision != media_revision) {
-        xSemaphoreGive(pending_->mutex);
+        xSemaphoreGive(mutex);
         delete response;
         send_json_error(request, 503, "storage_usb");
         return;
     }
-    for (PendingResponses::Entry &entry : pending_->entries) {
+    for (auto &entry : entries) {
         if (!entry.used()) {
             slot = &entry;
             break;
         }
     }
     if (!slot) {
-        xSemaphoreGive(pending_->mutex);
+        xSemaphoreGive(mutex);
         delete response;
         send_json_error(request, 503, "report_stream_slots_full");
         return;
     }
 
-    pending.command = std::move(command);
     pending.deadline_ms = millis() + REPORT_HTTP_PENDING_TIMEOUT_MS;
     *slot = std::move(pending);
-    xSemaphoreGive(pending_->mutex);
+    xSemaphoreGive(mutex);
 
     request->send(response);
 }

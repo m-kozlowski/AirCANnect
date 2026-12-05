@@ -492,10 +492,12 @@ struct ReportDateRepairService::Runtime {
         // This avoids overwriting a source in a chain such as 20 -> 19 -> 18.
         for (const auto &item : candidates) {
             const auto *old = catalog->find(item.day);
-            if (!old || !old->unresolved_history) continue;
+            if (old && !old->unresolved_history) continue;
 
+            // A repaired orphan is a decision too: a later v9 import must
+            // not revive its wrong date. Never remove a distinct healthy row.
             if (monthly) removed_dates.push_back(item.day);
-            else updated = NightCatalogBuilder::without_night(*updated, item.day);
+            else if (old) updated = NightCatalogBuilder::without_night(*updated, item.day);
             if (!updated) return fail("date_repair_catalog_alloc");
         }
 
@@ -897,8 +899,10 @@ struct ReportDateRepairService::Runtime {
                 const char *names[] = {name.c_str()};
                 char error[AC_STORAGE_ERROR_MAX] = {};
                 if (!deletes->start_selected(base.c_str(), names, 1, &delete_id, error, sizeof(error))) {
-                    if (deletes->active()) return false;
-                    return fail(error), false;
+                    if (strcmp(error, "storage_busy") == 0 ||
+                        strcmp(error, "delete_busy") == 0 ||
+                        strcmp(error, "busy") == 0) return false;
+                    return fail(error);
                 }
                 return false;
             }

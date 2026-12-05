@@ -246,6 +246,7 @@ NightCatalogSummarySnapshot::build(const ReportSummaryRecord *records, size_t co
                 return {};
             }
         }
+        snapshot->rejected_records_ = parse.rejected;
         set_error(error, error_size, "");
         return snapshot;
     } catch (const std::bad_alloc &) {
@@ -324,6 +325,7 @@ NightCatalogSummarySnapshot::replace_night(const NightCatalogSummarySnapshot &cu
         std::shared_ptr<NightCatalogSummarySnapshot> next(new NightCatalogSummarySnapshot);
         next->pages_ = current.pages_;
         next->record_count_ = current.size();
+        next->rejected_records_ = current.rejected_records_;
 
         bool newer = false;
         current.visit_day(night->sleep_day, [&](const auto &row) {
@@ -351,52 +353,83 @@ NightCatalogSummarySnapshot::replace_night(const NightCatalogSummarySnapshot &cu
 }
 
 std::shared_ptr<const NightCatalogSummarySnapshot>
+NightCatalogSummarySnapshot::for_refresh_day(SleepDayId day, const NightCatalog *accepted,
+                                             bool fresh_fetch) const {
+    try {
+        std::shared_ptr<NightCatalogSummarySnapshot> next(new NightCatalogSummarySnapshot);
+        const auto page = pages_.find(page_number(day));
+        if (page != pages_.end()) {
+            for (const auto &row : *page->second) {
+                if (row.input.sleep_day != day) continue;
+
+                next->edit(day).push_back(row);
+                ++next->record_count_;
+            }
+        }
+
+        const auto *night = accepted ? accepted->find(day) : nullptr;
+        if (night) next->preserve_record(*accepted, *night, fresh_fetch);
+        return next;
+    } catch (const std::bad_alloc &) {
+        return {};
+    }
+}
+
+void NightCatalogSummarySnapshot::preserve_record(const NightCatalog &catalog,
+                                                  const NightCatalogRecord &night,
+                                                  bool expire_missing) {
+    if (!expirable_summary_history(night)) return;
+
+    const auto day = night.sleep_day;
+    if (!contains(day)) {
+        const bool expired = expire_missing || (night.source_flags & NIGHT_CATALOG_SOURCE_SUMMARY_EXPIRED);
+        append(catalog_input(catalog, night, expired));
+        return;
+    }
+
+    if (night.unresolved_history || (night.source_flags & NIGHT_CATALOG_SOURCE_SPOOL_FALLBACK)) return;
+
+    // Keep repeated observations in wire order and retain the saved axis.
+    const auto &page = *pages_.at(page_number(day));
+    for (size_t n = 0; n < page.size(); ++n) {
+        const auto &row = page[n].input;
+        if (row.sleep_day != day) continue;
+
+        const int64_t shift = night.day_start_ms - row.day_start_ms;
+        if (shift <= -86400000LL || shift >= 86400000LL) continue;
+        if (!shift && row.day_end_ms == night.day_end_ms &&
+            row.timezone_offset_minutes == night.timezone_offset_minutes &&
+            row.timezone_offset_valid == night.timezone_offset_valid) continue;
+
+        auto &target = edit(day)[n];
+        target.input.day_start_ms = night.day_start_ms;
+        target.input.day_end_ms = night.day_end_ms;
+        target.input.timezone_offset_minutes = night.timezone_offset_minutes;
+        target.input.timezone_offset_valid = night.timezone_offset_valid;
+        if (shift && target.intervals) {
+            auto adjusted = std::allocate_shared<Intervals>(LargeAllocator<Intervals>(), *target.intervals);
+            for (auto &session : *adjusted) {
+                session.start_ms += shift;
+                session.end_ms += shift;
+            }
+            target.input.sessions = adjusted->data();
+            target.intervals = std::move(adjusted);
+        }
+    }
+}
+
+std::shared_ptr<const NightCatalogSummarySnapshot>
 NightCatalogSummarySnapshot::preserve_expired_history(const NightCatalogSummarySnapshot &current,
                                                       const NightCatalog &previous_catalog) {
     try {
         std::shared_ptr<NightCatalogSummarySnapshot> next(new NightCatalogSummarySnapshot);
         next->pages_ = current.pages_;
         next->record_count_ = current.size();
+        next->rejected_records_ = current.rejected_records_;
 
         for (size_t i = 0; i < previous_catalog.size(); ++i) {
             const auto *previous = previous_catalog.record(i);
-            if (!previous || !expirable_summary_history(*previous)) continue;
-            const auto day = previous->sleep_day;
-
-            if (!current.contains(day)) {
-                next->append(catalog_input(previous_catalog, *previous, true));
-                continue;
-            }
-            if (previous->unresolved_history ||
-                (previous->source_flags & NIGHT_CATALOG_SOURCE_SPOOL_FALLBACK)) continue;
-
-            // Multiple Summary observations of one day keep their original order.
-            const auto &source = *current.pages_.at(page_number(day));
-            for (size_t n = 0; n < source.size(); ++n) {
-                const auto &row = source[n].input;
-                if (row.sleep_day != day) continue;
-                const int64_t shift = previous->day_start_ms - row.day_start_ms;
-                if (shift <= -86400000LL || shift >= 86400000LL) continue;
-                if (!shift && row.day_end_ms == previous->day_end_ms &&
-                    row.timezone_offset_minutes == previous->timezone_offset_minutes &&
-                    row.timezone_offset_valid == previous->timezone_offset_valid) continue;
-
-                auto &target = next->edit(day)[n];
-                target.input.day_start_ms = previous->day_start_ms;
-                target.input.day_end_ms = previous->day_end_ms;
-                target.input.timezone_offset_minutes = previous->timezone_offset_minutes;
-                target.input.timezone_offset_valid = previous->timezone_offset_valid;
-                if (shift && target.intervals) {
-                    auto adjusted = std::allocate_shared<Intervals>(
-                        LargeAllocator<Intervals>(), *target.intervals);
-                    for (auto &session : *adjusted) {
-                        session.start_ms += shift;
-                        session.end_ms += shift;
-                    }
-                    target.input.sessions = adjusted->data();
-                    target.intervals = std::move(adjusted);
-                }
-            }
+            if (previous) next->preserve_record(previous_catalog, *previous, true);
         }
         return next;
     } catch (const std::bad_alloc &) {

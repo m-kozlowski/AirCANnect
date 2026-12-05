@@ -14,6 +14,7 @@
 namespace aircannect {
 
 struct NightCatalogLayoutIssues;
+struct ReportCalendarDays;
 class NightCatalogStoreService;
 class SummaryArchive;
 
@@ -82,7 +83,9 @@ public:
         const NightCatalogRefreshTarget &target = {},
         std::shared_ptr<const NightCatalogLayoutIssues> layout_issues = {},
         const SummaryArchive *archive = nullptr,
-        bool discover_saved_summary = false);
+        bool discover_saved_summary = false,
+        std::shared_ptr<const ReportCalendarDays> indexed_days = {},
+        bool fresh_summary = false);
     bool poll();
     void cancel();
 
@@ -93,9 +96,15 @@ public:
     }
     std::shared_ptr<const NightCatalog> take_snapshot();
 
+    // A paged reconciliation requests its baseline only on the report worker.
+    // It yields upserts, never deletions or a complete snapshot.
+    SleepDayId requested_scope_day() const;
+    bool supply_month(std::shared_ptr<const NightCatalog> month);
+
     // Full refresh yields one night until its sources have been staged.
     std::shared_ptr<const NightCatalog> pending_night() const;
-    OperationAdmission stage_pending_night(NightCatalogStoreService &store) const;
+    OperationAdmission stage_pending_night(NightCatalogStoreService &store,
+                                            std::shared_ptr<const NightCatalog> empty_scope = {}) const;
     bool accept_night();
 
 private:

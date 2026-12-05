@@ -283,8 +283,9 @@ StoragePathCompletion StoragePathService::execute_move(
             return completion;
         }
     }
-    if (!Storage::rename(job.source, job.destination,
-                         job.operation == StoragePathOperation::UserMove)) {
+    const auto change = job.operation == StoragePathOperation::UserMove
+        ? StoragePathChange::UserMutation : StoragePathChange::InternalMove;
+    if (!Storage::rename(job.source, job.destination, change)) {
         completion.outcome = OperationOutcome::failed();
         copy_cstr(completion.error, sizeof(completion.error),
                   "move_failed");

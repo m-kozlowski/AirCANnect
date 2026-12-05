@@ -567,7 +567,7 @@ void StorageConsoleCommands::execute_storage(
             char error[AC_STORAGE_ERROR_MAX] = {};
             uint32_t id = 0;
             if (!storage_delete_.start_selected(
-                    parent, names, 1, &id, error, sizeof(error))) {
+                    parent, names, 1, &id, error, sizeof(error), 0, StoragePathChange::UserMutation)) {
                 out.print("[STORAGE] remove rejected: ");
                 out.println(error[0] ? error : "error");
                 return;

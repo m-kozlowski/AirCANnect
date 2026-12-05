@@ -139,10 +139,25 @@ void ReportEngine::begin(StorageReadPort &read_port,
 void ReportEngine::publish_catalog(
     std::shared_ptr<const NightCatalog> catalog) {
     catalog_ = std::move(catalog);
-    if (phase_ == ActivePhase::Idle || !catalog_) return;
+    queue_.update_sources(catalog_);
+    if (catalog_) check_active_source(catalog_);
+}
 
-    const NightCatalogRecord *night =
-        catalog_->find(active_request_.artifact.sleep_day);
+void ReportEngine::publish_date(SleepDayId day, std::shared_ptr<const NightCatalog> month) {
+    queue_.update_sources(month, day);
+    if (active_request_.artifact.sleep_day == day) check_active_source(std::move(month));
+}
+
+void ReportEngine::check_active_source(std::shared_ptr<const NightCatalog> sources) {
+    if (phase_ == ActivePhase::Idle) return;
+    active_request_.sources = std::move(sources);
+
+    const auto *night = active_request_.sources ?
+        active_request_.sources->find(active_request_.artifact.sleep_day) : nullptr;
+    if (!night) {
+        cancel_active_work();
+        return;
+    }
     if (phase_ == ActivePhase::WaitingForCatalog) {
         const auto *replacement = catalog_replacement_
             ? catalog_replacement_->find(active_request_.artifact.sleep_day)
@@ -213,7 +228,10 @@ ReportRequestEnqueueResult ReportEngine::request(
         (intent == ReportRequestIntent::LoadMetadata && force_rebuild)) {
         return {};
     }
-    if (catalog_ && !source_current(artifact)) return {};
+    if (catalog_) {
+        const auto *night = catalog_->find(artifact.sleep_day);
+        if (!night || night->source_revision != artifact.source_revision) return {};
+    }
 
     if (phase_ != ActivePhase::Idle &&
         active_request_.artifact.sleep_day == artifact.sleep_day) {
@@ -247,7 +265,7 @@ ReportRequestEnqueueResult ReportEngine::request(
     }
 
     const ReportRequestEnqueueResult queued = queue_.enqueue(
-        artifact, priority, generation, force_rebuild, intent);
+        artifact, priority, generation, force_rebuild, intent, catalog_);
     const bool accepted =
         queued.status != ReportRequestEnqueueStatus::Full &&
         queued.status != ReportRequestEnqueueStatus::Invalid;
@@ -261,7 +279,8 @@ ReportRequestEnqueueResult ReportEngine::request(
         active_request_.priority,
         active_request_.ticket.generation,
         active_request_.force_rebuild,
-        active_request_.intent);
+        active_request_.intent,
+        active_request_.sources);
     if (restored.status != ReportRequestEnqueueStatus::Full &&
         restored.status != ReportRequestEnqueueStatus::Invalid) {
         cancel_active_work();
@@ -456,11 +475,12 @@ std::shared_ptr<const NightCatalog> ReportEngine::take_loaded_sources(
 }
 
 bool ReportEngine::source_current(const ReportArtifactKey &artifact) const {
-    if (!catalog_ || !artifact.valid()) {
+    const auto &sources = active_request_.sources;
+    if (!sources || !artifact.valid()) {
         return false;
     }
 
-    const NightCatalogRecord *night = catalog_->find(artifact.sleep_day);
+    const NightCatalogRecord *night = sources->find(artifact.sleep_day);
     return night && night->source_revision == artifact.source_revision;
 }
 
@@ -468,8 +488,8 @@ bool ReportEngine::start_next(uint32_t now_ms) {
     ReportArtifactRequest request;
     const ReportRequestSelection selected = queue_.take_next(now_ms, request);
     if (selected != ReportRequestSelection::Ready) return false;
+    active_request_ = request;
     if (!source_current(request.artifact)) {
-        active_request_ = request;
         complete_active(OperationOutcome::failed(),
                         ReportPlanStatus::StaleRevision,
                         ReportExecutorError::None,
@@ -546,7 +566,7 @@ bool ReportEngine::start_known_request(
         return true;
     }
 
-    const auto *source = catalog_->find(active_request_.artifact.sleep_day);
+    const auto *source = active_request_.sources->find(active_request_.artifact.sleep_day);
     if (source && source->unresolved_history) {
         complete_active(OperationOutcome::failed(), ReportPlanStatus::Ready,
                         ReportExecutorError::None, "report_history_time_unresolved");
@@ -665,10 +685,10 @@ bool ReportEngine::finish_sources_load(uint32_t now_ms) {
     sources_requested_ = false;
     const NightCatalogStoreStatus status = sources_loader_.status();
     if (status.state != NightCatalogStoreState::Ready) {
-        const auto *source = catalog_->find(active_request_.artifact.sleep_day);
+        const auto *source = active_request_.sources->find(active_request_.artifact.sleep_day);
         if (source && !(source->source_flags & NIGHT_CATALOG_SOURCE_EDF)) {
             auto indexed = NightCatalogBuilder::select_night(
-                *catalog_, source->sleep_day);
+                *active_request_.sources, source->sleep_day);
             if (indexed) return start_build(now_ms, std::move(indexed));
         }
 
@@ -693,8 +713,8 @@ bool ReportEngine::finish_sources_load(uint32_t now_ms) {
         return true;
     }
 
-    const auto *current = catalog_
-        ? catalog_->find(active_request_.artifact.sleep_day) : nullptr;
+    const auto *current = active_request_.sources
+        ? active_request_.sources->find(active_request_.artifact.sleep_day) : nullptr;
 
     if (!current || current->source_revision != sources_expected_revision_ ||
         current->source_flags != sources_expected_flags_) {
@@ -733,7 +753,8 @@ bool ReportEngine::start_build(
     }
 
     if (!sources) {
-        const auto *night = catalog_->find(active_request_.artifact.sleep_day);
+        const auto &owner = active_request_.sources;
+        const auto *night = owner->find(active_request_.artifact.sleep_day);
         if (night->sources_external) {
             const OperationAdmission admitted = sources_loader_.request_load_night(
                 *night, active_request_.ticket.generation,
@@ -756,8 +777,8 @@ bool ReportEngine::start_build(
             return sources_requested_;
         }
 
-        sources = catalog_->size() == 1 ? catalog_
-            : NightCatalogBuilder::select_night(*catalog_, night->sleep_day);
+        sources = owner->size() == 1 ? owner
+            : NightCatalogBuilder::select_night(*owner, night->sleep_day);
 
         if (!sources) {
             if (retry_active(now_ms, PLAN_RETRY_DELAY_MS)) return true;
@@ -1392,6 +1413,7 @@ void ReportEngine::complete_active(OperationOutcome outcome,
                                    const char *error,
                                    ReportSourceId fallback_source) {
     last_completion_.request = active_request_;
+    last_completion_.request.sources.reset();
     last_completion_.outcome = outcome;
     last_completion_.plan_status = plan_status;
     last_completion_.executor_error = executor_error;

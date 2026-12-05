@@ -473,10 +473,10 @@ void queue_report_source_change(const JobSlot &job) {
 }
 
 // Fold both ends of a user move or the removed children of a delete into one notice.
-void storage_path_changed(const char *path, bool refresh_catalogs) {
+void storage_path_changed(const char *path, StoragePathChange change) {
     ReceiptMigration::path_changed(path);
     edf_overview.path_changed(path);
-    if (!refresh_catalogs) return;
+    if (change == StoragePathChange::InternalMove) return;
 
     const std::string_view name(path);
     const auto below = [&](std::string_view root) {
@@ -488,6 +488,7 @@ void storage_path_changed(const char *path, bool refresh_catalogs) {
     };
 
     RemovedStorageFiles removed_files;
+    removed_files.note_monthly_index_change(path, change);
     auto &owners = removed_files.owners;
     ReportOximetryChange ox;
     if (below("/DATALOG") || name == "/STR.edf" || below(EDF_SESSION_METADATA_ROOT) ||

@@ -122,6 +122,13 @@ void NightCatalogPageStorage::forget_media() {
     state_ = State::Idle;
 }
 
+void NightCatalogPageStorage::invalidate_index() {
+    // On the same card a missing committed head is not a first upgrade.
+    auto head = head_;
+    forget_media();
+    head_ = std::move(head);
+}
+
 void NightCatalogPageStorage::begin(StorageReadPort &reads, StorageAtomicWritePort &writes,
                                     NightCatalogCommitObserver *observer) {
     forget_media();

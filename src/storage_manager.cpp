@@ -539,7 +539,7 @@ bool release_read_handle(const char *path) {
     return read_release_callback && read_release_callback(path);
 }
 
-bool remove(const char *path) {
+bool remove(const char *path, StoragePathChange change) {
     if (!initialized || !path || !*path) return false;
     fs::FS *fs = active_fs();
     if (!fs) return false;
@@ -547,7 +547,7 @@ bool remove(const char *path) {
     release_read_handle(path);
     release_write_handle(path);
     if (fs->remove(path)) {
-        if (path_change_callback) path_change_callback(path, true);
+        if (path_change_callback) path_change_callback(path, change);
         return true;
     }
     const int error = errno;
@@ -555,7 +555,7 @@ bool remove(const char *path) {
     return !fs->exists(path);
 }
 
-bool rmdir(const char *path) {
+bool rmdir(const char *path, StoragePathChange change) {
     if (!initialized || !path || !*path) return false;
     fs::FS *fs = active_fs();
     if (!fs) return false;
@@ -563,7 +563,7 @@ bool rmdir(const char *path) {
     release_read_handle(path);
     release_write_handles();
     if (fs->rmdir(path)) {
-        if (path_change_callback) path_change_callback(path, true);
+        if (path_change_callback) path_change_callback(path, change);
         return true;
     }
     const int error = errno;
@@ -571,7 +571,7 @@ bool rmdir(const char *path) {
     return !fs->exists(path);
 }
 
-bool rename(const char *from, const char *to, bool refresh_catalogs) {
+bool rename(const char *from, const char *to, StoragePathChange change) {
     if (!initialized || !from || !*from || !to || !*to) return false;
     fs::FS *fs = active_fs();
 
@@ -602,8 +602,8 @@ bool rename(const char *from, const char *to, bool refresh_catalogs) {
     }
 
     if (path_change_callback) {
-        path_change_callback(from, refresh_catalogs);
-        path_change_callback(to, refresh_catalogs);
+        path_change_callback(from, change);
+        path_change_callback(to, change);
     }
     return true;
 }

@@ -4,6 +4,7 @@
 #include <vector>
 #include "large_allocator.h"
 #include "large_text_buffer.h"
+#include "report_calendar_days.h"
 #include "report_signal_store_catalog.h"
 #include "report_signal_store_metadata_loader.h"
 #include "storage_bounded_file_loader.h"
@@ -61,6 +62,12 @@ public:
                std::shared_ptr<const ReportSignalStoreCatalog> store,
                uint64_t revision,
                std::shared_ptr<const NightCatalogLayoutIssues> layout_issues = {});
+    bool start_months(ReportPeriodKey key,
+                      std::shared_ptr<const ReportCalendarDays> days,
+                      std::shared_ptr<const ReportSignalStoreCatalog> store,
+                      std::shared_ptr<const NightCatalogLayoutIssues> layout_issues = {});
+    SleepDayId needed_month() const;
+    void supply_month(std::shared_ptr<const NightCatalog> month);
     bool poll();
     void cancel();
     void clear_cache();
@@ -69,6 +76,8 @@ public:
     std::shared_ptr<const ReportPeriodResult> take_completed();
 
 private:
+    bool prepare(ReportPeriodKey key, std::shared_ptr<const ReportSignalStoreCatalog> store,
+                 std::shared_ptr<const NightCatalogLayoutIssues> issues);
     struct Runtime;
     struct Cache;
     std::shared_ptr<Runtime> runtime_;
@@ -85,5 +94,11 @@ uint64_t report_period_revision(ReportPeriodKey key,
                                const NightCatalog &catalog,
                                const ReportSignalStoreCatalog *store,
                                const NightCatalogLayoutIssues *layout_issues = nullptr);
+
+// RAM-only identities for the indexed range. The worker folds actual source
+// revisions and any as-yet undiscovered v9 metadata into the response ETag.
+uint64_t report_period_store_revision(const ReportPeriodKey &key, const ReportCalendarDays &days,
+                                      const ReportSignalStoreCatalog *store,
+                                      const NightCatalogLayoutIssues *issues);
 
 }  // namespace aircannect

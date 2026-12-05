@@ -110,6 +110,14 @@ struct ReportTaskControlSnapshot {
     bool catalog_refresh_retryable = false;
 };
 
+// Optional receipt for a caller polling one page. Other requests cannot
+// overwrite its terminal error between console polls.
+struct ReportMonthRead {
+    using Signal = std::atomic<const char *>;
+    std::shared_ptr<Signal> signal;
+    const char *error = nullptr;
+};
+
 struct ReportTaskFailure {
     char operation[32] = {};
     SleepDayId sleep_day;
@@ -163,6 +171,7 @@ struct ReportTaskDiagnosticSnapshot {
     uint32_t catalog_files_seen = 0;
     uint32_t catalog_files_indexed = 0;
     uint32_t catalog_sessions = 0;
+    bool history_counts_known = false;
     uint32_t time_conflict_nights = 0;
     uint32_t unresolved_history_nights = 0;
     uint32_t summary_rejected_records = 0;
@@ -314,8 +323,14 @@ public:
     bool operational_snapshot(ReportTaskOperationalSnapshot &out) const;
     bool diagnostic_snapshot(ReportTaskDiagnosticSnapshot &out) const;
     ReportEngineCompletion last_completion() const;
-    std::shared_ptr<const NightCatalog> catalog_snapshot() const;
+    std::shared_ptr<const ReportCalendarDays> indexed_days_snapshot(bool request_if_missing = false) const;
+    // Returns the requested calendar month, including hidden nights. When
+    // pending is false a null result means the month has no indexed dates.
+    std::shared_ptr<const NightCatalog> month_snapshot(SleepDayId day, bool &pending,
+                                                     ReportMonthRead *read = nullptr) const;
     std::shared_ptr<const ReportCatalogJson> catalog_json_snapshot() const;
+    std::shared_ptr<const ReportSummaryPage> summary_page(SleepDayId day, ReportSummaryView view,
+                                                         bool &awaiting_month) const;
     void request_oximetry_index();
     std::shared_ptr<const ReportOximetryCatalog> oximetry_originals() const;
     // Register before begin() when another SD consumer needs the same clock mapping.
@@ -348,8 +363,6 @@ private:
     static void task_entry(void *context);
     void run();
     bool step(uint32_t now_ms, size_t record_budget);
-    void publish_catalog(std::shared_ptr<const NightCatalog> catalog,
-                         uint32_t generation);
 
     // The task object is in internal RAM; the much larger Runtime lives in PSRAM.
     std::atomic<uint32_t> wake_inputs_{0};

@@ -107,21 +107,47 @@ bool night_window(time_t sample, ReportOximetryRecording &out) {
     return out.noon_s <= sample && sample < out.next_noon_s;
 }
 
-int32_t ring_offset(int64_t start_ms, const NightCatalog *nights) {
+}  // namespace
+
+bool ReportOximetryArchive::ring_offset(int64_t start_ms, const NightLookup &nights, int32_t &offset) {
+    if (nights.month && !nights.indexed) return false;
+
     const int64_t utc_day = start_ms / 86400000;
-    for (int delta = -2; nights && delta <= 1; ++delta) {
+    for (int delta = -2; delta <= 1; ++delta) {
         SleepDayId day;
         if (!SleepDayId::from_epoch_days(utc_day + delta, day)) continue;
-        const auto *record = nights->find(day);
-        if (record && record->timezone_offset_valid && record->day_start_ms <= start_ms &&
-            start_ms < record->day_end_ms) return record->timezone_offset_minutes;
-    }
-    int32_t offset = 0;
-    edf_configured_timezone_offset_minutes(start_ms, offset);
-    return offset;
-}
 
-}  // namespace
+        const auto *record = nights.full ? nights.full->find(day) : nullptr;
+        if (nights.month) {
+            if (!nights.indexed->contains(day)) continue;
+
+            for (const auto &lease : offset_months_) {
+                if (lease && (record = lease->find(day))) break;
+            }
+
+            if (!record) {
+                bool pending;
+                auto lease = nights.month(day, pending);
+                if (pending) return false;
+                if (!lease) continue;
+
+                offset_months_[1] = std::move(offset_months_[0]);
+                offset_months_[0] = std::move(lease);
+                record = offset_months_[0]->find(day);
+            }
+        }
+
+        if (record && record->timezone_offset_valid && record->day_start_ms <= start_ms &&
+            start_ms < record->day_end_ms) {
+            offset = record->timezone_offset_minutes;
+            return true;
+        }
+    }
+
+    offset = 0;
+    edf_configured_timezone_offset_minutes(start_ms, offset);
+    return true;
+}
 
 std::string ReportOximetryRecording::path() const {
     return std::string(OximetryArchiveRoot) + "/" + source + "/" +
@@ -251,6 +277,11 @@ void ReportOximetryArchive::release() {
     index_ = 0;
     part_ = FilePart::Prefix;
     clocks_ = false;
+    projected_ = false;
+    scan_offset_row_ = 0;
+    offset_months_ = {};
+    revised_offsets_.reset();
+    decltype(offset_rows_)().swap(offset_rows_);
 }
 
 void ReportOximetryArchive::reset() {
@@ -260,6 +291,8 @@ void ReportOximetryArchive::reset() {
     active_track_.reset();
     preparing_.reset();
     ring_sources_.reset();
+    revised_start_ms_ = INT64_MAX;
+    revised_end_ms_ = INT64_MIN;
     originals_.reset();
     prepare_pending_ = offsets_dirty_ = false;
     signal_retry_at_ = 0;
@@ -269,7 +302,11 @@ void ReportOximetryArchive::reset() {
     pending_ = {true, true};
 }
 
-bool ReportOximetryArchive::poll(uint32_t now_ms, const NightCatalog *nights) try {
+bool ReportOximetryArchive::poll(uint32_t now_ms, const NightCatalog *nights) {
+    return poll_nights(now_ms, {nights, {}, {}});
+}
+
+bool ReportOximetryArchive::poll_nights(uint32_t now_ms, const NightLookup &nights) try {
     return step(now_ms, nights);
 } catch (const std::bad_alloc &) {
     release();
@@ -282,21 +319,53 @@ void ReportOximetryArchive::night_offsets_changed(int64_t start_ms, int64_t end_
     offset_start_ms_ = offsets_dirty_ ? std::min(offset_start_ms_, start_ms) : start_ms;
     offset_end_ms_ = offsets_dirty_ ? std::max(offset_end_ms_, end_ms) : end_ms;
     offsets_dirty_ = true;
+
+    // A commit can replace a page without changing its presence bits. Restart
+    // private projections, but keep the accepted originals and published view.
+    scan_offset_row_ = 0;
+    offset_months_ = {};
+    revised_offsets_.reset();
+    offset_rows_.clear();
 }
 
-bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
-    if (offsets_dirty_ && ring_sources_) {
-        std::shared_ptr<ReportOximetryCatalog> revised;
+bool ReportOximetryArchive::revise_offsets(const NightLookup &nights) {
+    if (offset_rows_.empty() && ring_sources_) {
         ring_sources_->visit_window(offset_start_ms_, offset_end_ms_, [&](size_t i, const auto &r) {
-            if (r.csv_bytes || r.start_ms < offset_start_ms_) return;
-            const auto offset = ring_offset(r.start_ms, nights);
-            if (r.offset_minutes == offset) return;
-            if (!revised) revised = ring_sources_->fork();
-            revised->edit(i).offset_minutes = offset;
+            if (!r.csv_bytes && r.start_ms >= offset_start_ms_) offset_rows_.push_back(i);
         });
-        if (revised) ring_sources_ = std::move(revised);
     }
+
+    while (!offset_rows_.empty()) {
+        const auto i = offset_rows_.back();
+        const auto &r = (*ring_sources_)[i];
+        int32_t offset;
+        if (!ring_offset(r.start_ms, nights, offset)) return false;
+
+        if (r.offset_minutes != offset) {
+            if (!revised_offsets_) revised_offsets_ = ring_sources_->fork();
+            revised_offsets_->edit(i).offset_minutes = offset;
+        }
+        offset_rows_.pop_back();
+    }
+
+    if (revised_offsets_) {
+        ring_sources_ = std::move(revised_offsets_);
+        revised_start_ms_ = std::min(revised_start_ms_, offset_start_ms_);
+        revised_end_ms_ = std::max(revised_end_ms_, offset_end_ms_);
+    }
+
+    decltype(offset_rows_)().swap(offset_rows_);
+    offset_months_ = {};
     offsets_dirty_ = false;
+    return true;
+}
+
+bool ReportOximetryArchive::step(uint32_t now_ms, const NightLookup &nights) {
+    // Consume an outstanding archive completion before waiting for a CPAP
+    // page. The month reader may need the same storage slots.
+    if (offsets_dirty_ && !scan_ticket_.valid() && !read_ticket_.valid() && !prepared_.valid())
+        return revise_offsets(nights);
+
     if (!files_) {
         if (!scan_ticket_.valid()) {
             if (!scanning_.pending && pending_.pending) {
@@ -333,15 +402,19 @@ bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
 
     StorageScanEntryView entry;
     if (!files_->entry(index_, entry)) {
+        const bool new_clock = scanning_.clock_file[0];
+        const bool replace_clocks = ring_changed_ && !new_clock && !scanning_.directory_day[0];
+        const bool clock_only = new_clock && !scanning_.directory_day[0];
+        const auto previous = preparing_ ? preparing_ : published_;
+        const bool scoped = previous && scanning_.source[0];
+
         if (!clocks_ && ring_changed_) {
             building_->sort([](const auto &a, const auto &b) {
                 return a.key() < b.key();
             });
             clocks_ = true;
             index_ = 0;
-        } else {
-            const bool new_clock = scanning_.clock_file[0];
-            const bool replace_clocks = ring_changed_ && !new_clock && !scanning_.directory_day[0];
+        } else if (!projected_) {
             if (new_clock) {
                 if (staged_clocks_.empty()) {
                     // The published file disappeared before its read. Reconcile this source.
@@ -353,9 +426,6 @@ bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
                 if (old) old->append(*staged_clocks_.front());
                 else clock_tables_.push_back(staged_clocks_.front());
             }
-            const auto previous = preparing_ ? preparing_ : published_;
-            const bool scoped = previous && scanning_.source[0];
-            const bool clock_only = new_clock && !scanning_.directory_day[0];
             const auto *clock = clock_table(clock_tables_, scanning_.source);
             if (new_clock && scoped) {
                 const auto range = previous->stem_range(scanning_.source);
@@ -383,7 +453,6 @@ bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
                 if (!night_window(slice.start_ms / 1000, slice)) continue;
                 if (slice.noon_s != (*building_)[i].noon_s ||
                     slice.next_noon_s != (*building_)[i].next_noon_s) slice.planes.reset();
-                if (!slice.csv_bytes) slice.offset_minutes = ring_offset(slice.start_ms, nights);
                 building_->edit(i) = slice;
                 while (slice.next_noon_s * 1000 < slice.report_end_ms() && night_window(slice.next_noon_s, slice)) {
                     slice.planes.reset();
@@ -393,6 +462,17 @@ bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
             building_->sort([](const auto &a, const auto &b) {
                 return a.key() == b.key() ? a.noon_s < b.noon_s : a.key() < b.key();
             });
+            projected_ = true;
+        } else {
+            for (; scan_offset_row_ < building_->size(); ++scan_offset_row_) {
+                const auto &r = (*building_)[scan_offset_row_];
+                if (r.csv_bytes || !r.next_noon_s) continue;
+
+                int32_t offset;
+                if (!ring_offset(r.start_ms, nights, offset)) return false;
+                if (offset != r.offset_minutes) building_->edit(scan_offset_row_).offset_minutes = offset;
+            }
+
             // A new clock can move a recording. Reuse prepared tracks only
             // when the source bytes and their night window still match.
             if (previous) {
@@ -411,6 +491,20 @@ bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
             }
             if (scoped) {
                 auto revised = previous->fork();
+                // A CPAP commit revises the converter's view, not report tracks.
+                // Carry those offsets through a later partial ring publication.
+                if (ring_changed_ && ring_sources_) {
+                    ring_sources_->visit_window(revised_start_ms_, revised_end_ms_, [&](size_t, const auto &r) {
+                        if (r.csv_bytes || r.start_ms < revised_start_ms_) return;
+
+                        const auto it = revised->find_slice(r.source, r.id, r.noon_s);
+                        if (it != revised->end() && it->start_ms == r.start_ms &&
+                            it->offset_minutes != r.offset_minutes) {
+                            revised->edit(it - revised->begin()).offset_minutes = r.offset_minutes;
+                        }
+                    });
+                }
+
                 const auto erase = [&](std::string_view prefix) {
                     const auto range = revised->stem_range(scanning_.source, prefix);
                     revised->erase_rows(range.first - revised->begin(), range.second - revised->begin());
@@ -452,6 +546,8 @@ bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
                     clock_tables_.swap(staged_clocks_);
                 }
                 ring_sources_ = building_;
+                revised_start_ms_ = INT64_MAX;
+                revised_end_ms_ = INT64_MIN;
             }
             originals_ = building_;
             published_ = std::move(building_);

@@ -3,7 +3,6 @@
 #include <algorithm>
 
 #include "large_json_allocator.h"
-#include "report_catalog_changes.h"
 #include "report_night_summary.h"
 #include "report_oximetry_signals.h"
 
@@ -26,17 +25,6 @@ const ReportSignalStoreCatalogRecord *visible_store(const ReportCatalogJson &ind
     const auto *stored = index.store ? index.store->find(day) : nullptr;
     return stored && !(stored->flags & REPORT_SIGNAL_STORE_NIGHT_TIME_UNRESOLVED)
         ? stored : nullptr;
-}
-
-bool visible(const ReportCatalogJson &index, const NightCatalogRecord &night) {
-    if (night.unresolved_history) return false;
-    constexpr uint8_t summary = NIGHT_CATALOG_SOURCE_SUMMARY_FALLBACK | NIGHT_CATALOG_SOURCE_SUMMARY_EXPIRED;
-    if (!(night.source_flags & NIGHT_CATALOG_SOURCE_SUMMARY_FALLBACK) ||
-        night.session_count || night.metrics.valid_mask) return true;
-
-    const auto *stored = visible_store(index, night.sleep_day);
-    return ((night.source_flags | (stored ? stored->source_flags : 0)) & ~summary) ||
-        (stored && stored->source_revision != night.source_revision);
 }
 
 uint64_t recording_identity(const ReportOximetryCatalog *oximetry) {
@@ -66,12 +54,24 @@ uint64_t recording_identity(const ReportOximetryCatalog *oximetry) {
     return hash;
 }
 
-void write_night(JsonObject row, const ReportCatalogJson &index, const NightCatalogRecord &night,
-                 bool detail) {
+std::shared_ptr<ReportCatalogJson> new_directory(
+        std::shared_ptr<const ReportSignalStoreCatalog> store, uint32_t generation,
+        std::shared_ptr<const ReportOximetryCatalog> oximetry, const ReportCatalogJson *previous) {
+    auto next = std::allocate_shared<ReportCatalogJson>(LargeAllocator<ReportCatalogJson>());
+    next->store = std::move(store);
+    next->oximetry = std::move(oximetry);
+    next->generation = generation;
+    next->oximetry_identity = previous && next->oximetry == previous->oximetry
+        ? previous->oximetry_identity : recording_identity(next->oximetry.get());
+    return next;
+}
+
+void write_night(JsonObject row, const ReportCatalogJson &index, const NightCatalog &owner,
+                 const NightCatalogRecord &night, bool detail) {
     const auto *stored = visible_store(index, night.sleep_day);
     const bool ready = stored && stored->source_revision == night.source_revision;
     set_day(row["id"].to<JsonVariant>(), night.sleep_day);
-    row["duration_min"] = night_catalog_duration_minutes(*index.catalog, night);
+    row["duration_min"] = night_catalog_duration_minutes(owner, night);
     row["materialized"] = ready;
     row["active"] = bool(night.source_flags & NIGHT_CATALOG_SOURCE_ACTIVE_CAPTURE);
     row["report_generation"] = ready ? stored->generation : 0;
@@ -118,7 +118,7 @@ void write_night(JsonObject row, const ReportCatalogJson &index, const NightCata
     row["time_conflict"] = bool(night.source_flags & NIGHT_CATALOG_SOURCE_TIME_CONFLICT);
     auto sessions = row["sessions"].to<JsonArray>();
     size_t count = 0;
-    const auto *ranges = index.catalog->sessions(night, count);
+    const auto *ranges = owner.sessions(night, count);
     for (size_t i = 0; i < count; ++i) {
         auto session = sessions.add<JsonObject>();
         session["start"] = ranges[i].start_ms;
@@ -168,45 +168,55 @@ std::shared_ptr<const ReportCatalogJson> build_report_catalog_json(
     if (previous && previous->catalog == catalog && previous->store == store &&
         previous->oximetry == oximetry && previous->generation == generation) return previous;
 
-    auto next = std::allocate_shared<ReportCatalogJson>(LargeAllocator<ReportCatalogJson>());
+    auto next = new_directory(std::move(store), generation, std::move(oximetry), previous.get());
     next->catalog = std::move(catalog);
-    next->store = std::move(store);
-    next->oximetry = std::move(oximetry);
-    next->generation = generation;
 
-    if (previous) {
-        std::shared_ptr<ReportCalendarDays> revised;
-        const auto update = [&](SleepDayId day, const NightCatalogRecord *night) {
-            const bool present = night && visible(*next, *night);
-            if (previous->therapy_days->contains(day) == present) return;
-            if (!revised) revised = std::allocate_shared<ReportCalendarDays>(
-                LargeAllocator<ReportCalendarDays>(), *previous->therapy_days);
-            revised->set(day, present);
-        };
-
-        visit_report_catalog_changes(previous->catalog.get(), next->catalog.get(),
-            [&](const auto *a, const auto *b) { update((b ? b : a)->sleep_day, b); });
-        visit_report_catalog_changes(previous->store.get(), next->store.get(),
-            [&](const auto *a, const auto *b) {
-                const auto day = (b ? b : a)->sleep_day;
-                update(day, next->catalog->find(day));
-            });
-        next->therapy_days = revised ? revised : previous->therapy_days;
-    } else {
-        auto days = std::allocate_shared<ReportCalendarDays>(LargeAllocator<ReportCalendarDays>());
-        for (size_t i = next->catalog->size(); i > 0; --i) {
-            const auto &night = *next->catalog->record(i - 1);
-            if (visible(*next, night)) days->set(night.sleep_day, true);
-        }
-        next->therapy_days = std::move(days);
+    auto days = std::allocate_shared<ReportCalendarDays>(LargeAllocator<ReportCalendarDays>());
+    for (size_t i = next->catalog->size(); i > 0; --i) {
+        const auto &night = *next->catalog->record(i - 1);
+        if (report_calendar_night_visible(night, next->store.get())) days->set(night.sleep_day, true);
     }
-
-    next->oximetry_identity = previous && next->oximetry == previous->oximetry
-        ? previous->oximetry_identity : recording_identity(next->oximetry.get());
+    next->therapy_days = std::move(days);
     return next;
 } catch (const std::bad_alloc &) { return {}; }
 
-std::shared_ptr<const ReportSummaryPage> ReportCatalogJson::page(SleepDayId anchor, ReportSummaryView view) const try {
+std::shared_ptr<const ReportCatalogJson> build_paged_report_catalog_json(
+    std::shared_ptr<const ReportCalendarDays> visible, std::shared_ptr<const ReportSignalStoreCatalog> store,
+    uint32_t generation, std::shared_ptr<const ReportCatalogJson> previous,
+    std::shared_ptr<const ReportOximetryCatalog> oximetry) try {
+    if (!visible) return {};
+    if (previous && !previous->catalog && previous->therapy_days == visible && previous->store == store &&
+        previous->oximetry == oximetry && previous->generation == generation) return previous;
+
+    auto next = new_directory(std::move(store), generation, std::move(oximetry), previous.get());
+    next->therapy_days = std::move(visible);
+    return next;
+} catch (const std::bad_alloc &) { return {}; }
+
+std::shared_ptr<const ReportSummaryPage> ReportCatalogJson::page(SleepDayId anchor, ReportSummaryView view) const {
+    SleepDayId missing;
+    return page(anchor, view, catalog.get(), nullptr, missing);
+}
+
+std::shared_ptr<const ReportSummaryPage> ReportCatalogJson::page(SleepDayId anchor, ReportSummaryView view,
+        const NightCatalog *first_month, const NightCatalog *second_month, SleepDayId &missing,
+        const uint32_t *absent_metadata) const try {
+    missing = {};
+    using OwnedRow = std::pair<const NightCatalog *, const NightCatalogRecord *>;
+    auto find_visible_row = [&](SleepDayId day) -> OwnedRow {
+        const NightCatalog *months[] = {first_month, second_month};
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto *month = months[i];
+            const auto *row = month ? month->find(day) : nullptr;
+            if (!row) continue;
+            if (view != ReportSummaryView::Month && absent_metadata && (!store || !store->find(day)) &&
+                !(absent_metadata[i] & (uint32_t(1) << (day.epoch_days() & 31)))) break;
+            return {month, row};
+        }
+        missing = day;
+        return {};
+    };
+
     LargeJsonAllocator allocator;
     JsonDocument doc(&allocator);
     const ReportRecordingDays empty;
@@ -228,7 +238,10 @@ std::shared_ptr<const ReportSummaryPage> ReportCatalogJson::page(SleepDayId anch
         auto trend = doc["trend"].to<JsonArray>();
         for (int ago = 0; anchor.valid() && ago < 14; ++ago) {
             const auto day = day_at(anchor.epoch_days() - ago);
-            if (therapy_days->contains(day)) write_night(trend.add<JsonObject>(), *this, *catalog->find(day), false);
+            if (!therapy_days->contains(day)) continue;
+            const auto [owner, night] = find_visible_row(day);
+            if (!night) return {};
+            write_night(trend.add<JsonObject>(), *this, *owner, *night, false);
         }
     } else if (view == ReportSummaryView::Month) {
         auto rows = doc["calendar"].to<JsonArray>();
@@ -245,7 +258,11 @@ std::shared_ptr<const ReportSummaryPage> ReportCatalogJson::page(SleepDayId anch
             if (!therapy && !ox.days.contains(day)) continue;
             auto row = rows.add<JsonObject>();
             row["id"] = id;
-            if (therapy) row["duration_min"] = night_catalog_duration_minutes(*catalog, *catalog->find(day));
+            if (therapy) {
+                const auto [owner, night] = find_visible_row(day);
+                if (!night) return {};
+                row["duration_min"] = night_catalog_duration_minutes(*owner, *night);
+            }
         }
     } else {
         char revision[17]{};
@@ -261,10 +278,11 @@ std::shared_ptr<const ReportSummaryPage> ReportCatalogJson::page(SleepDayId anch
             set_day(doc["older"].to<JsonVariant>(), nearest(epoch - 1, false));
             set_day(doc["newer"].to<JsonVariant>(), nearest(epoch + 1, true));
 
-            const auto *night = therapy_days->contains(anchor) ? catalog->find(anchor) : nullptr;
+            const auto [owner, night] = therapy_days->contains(anchor) ? find_visible_row(anchor) : OwnedRow{};
+            if (missing.valid()) return {};
             int64_t start = 0, end = 0;
             if (night) {
-                write_night(nights.add<JsonObject>(), *this, *night, true);
+                write_night(nights.add<JsonObject>(), *this, *owner, *night, true);
                 start = night->day_start_ms;
                 end = night->day_end_ms;
             } else {

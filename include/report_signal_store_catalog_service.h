@@ -57,7 +57,8 @@ public:
     void begin(StorageReadPort &read_port);
     OperationAdmission start(std::shared_ptr<const NightCatalog> source,
                              uint32_t generation,
-                             std::shared_ptr<const ReportSignalStoreCatalog> known = {});
+                             std::shared_ptr<const ReportSignalStoreCatalog> known = {},
+                             bool complete_catalog = true);
     bool poll();
     void cancel();
     void reset();
