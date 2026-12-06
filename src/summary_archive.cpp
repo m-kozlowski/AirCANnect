@@ -386,8 +386,19 @@ struct SummaryArchive::Impl {
         return true;
     }
 
-    bool close_damaged_part(const char *reason) {
+    void record_gap(const char *reason) {
+#ifdef ARDUINO
+        if (!gap) Log::logf(CAT_REPORT, LOG_WARN,
+            "Summary archive damaged segment=%lu offset=%llu reason=%s\n",
+            static_cast<unsigned long>(segment), static_cast<unsigned long long>(cursor), reason);
+#else
+        (void)reason;
+#endif
         gap = true;
+    }
+
+    bool close_damaged_part(const char *reason) {
+        record_gap(reason);
         if (!updates.empty() && cursor && !saved_cursor) {
             cursor = confirmed_end;
             replay_sequence = confirmed_sequence;
@@ -405,7 +416,7 @@ struct SummaryArchive::Impl {
         if (checking_tip) return rebuild_index();
         if ((phase == Phase::Header || phase == Phase::Body) &&
             strcmp(reason, "summary_archive_journal_truncated") && cursor < end) {
-            gap = true;
+            record_gap(reason);
             copy_cstr(damage, sizeof(damage), reason);
             seek_at = cursor + 1;
             rewind_reader(cursor, replay_sequence);
@@ -701,7 +712,8 @@ struct SummaryArchive::Impl {
                 return continue_segment("summary_archive_journal_truncated");
             if (completion.outcome.disposition == OperationDisposition::Succeeded && completion.file_size < end) {
                 if (checking_tip) return rebuild_index();
-                short_journal = gap = true;
+                record_gap("summary_archive_journal_truncated");
+                short_journal = true;
                 end = completion.file_size;
                 const uint64_t pos = cursor + input.size() + (phase == Phase::Body ? raw_size : 0);
                 if (pos >= end || (phase == Phase::Header && end-cursor < HEADER))
@@ -1331,6 +1343,16 @@ SummaryArchive::VisitResult SummaryArchive::visit_committed_days(
                 }
                 const auto result = c.pages.select(c.year, c.month);
                 if (result == VisitResult::Invalid) {
+                    // The marker must reselect its assignment after the index is rebuilt.
+                    if (impl_->suspect) {
+                        impl_->suspect->editor.reset();
+                        impl_->suspect->step = Impl::Damage::Select;
+                    }
+#ifdef ARDUINO
+                    Log::logf(CAT_REPORT, LOG_WARN,
+                        "Summary archive invalid index segment=%lu month=%04u%02u; rebuilding\n",
+                        static_cast<unsigned long>(part->first), unsigned(c.year), c.month);
+#endif
                     impl_->repair_index = true;
                     impl_->repair_part = part->first;
                     impl_->loaded = false;
