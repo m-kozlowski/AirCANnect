@@ -223,19 +223,33 @@ void ReportRingClockTable::add_identity(const ReportRingClockTable &part) {
     }
 }
 
+bool ReportRingClockTable::subtract_identity(const ReportRingClockTable &part) {
+    for (const auto &old : part.peers_) {
+        const auto it = std::find_if(peers_.begin(), peers_.end(), [&](const Peer &known) {
+            return !strcmp(known.address, old.address);
+        });
+        if (it == peers_.end() || it->files < old.files) return false;
+        if (!(it->files -= old.files)) peers_.erase(it);
+    }
+    return true;
+}
+
 void ReportRingClockTable::identify(ReportOximetryRecording &r) const {
     strcpy(r.serial, serial(r.source, serial_known_));
     strcpy(r.peer, peers_.size() == 1 ? peers_.front().address : "");
 }
 
-void ReportRingClockTable::consider(ReportOximetryRecording &r) const {
+bool ReportRingClockTable::consider(ReportOximetryRecording &r, bool wins_equal_time) const {
     auto candidate = r;
     resolve(this, candidate);
     if (!candidate.observation_ms || (!candidate.listed && r.listed) ||
-        (candidate.listed == r.listed && r.observation_ms && r.observation_ms <= candidate.observation_ms)) return;
+        (candidate.listed == r.listed && r.observation_ms &&
+         (r.observation_ms < candidate.observation_ms ||
+          (r.observation_ms == candidate.observation_ms && !wins_equal_time)))) return false;
     r.observation_ms = candidate.observation_ms;
     r.start_ms = candidate.start_ms;
     r.listed = candidate.listed;
+    return true;
 }
 
 std::shared_ptr<const LargeByteBuffer> ReportRingClockTable::encode(uint64_t witness, uint32_t files) const {

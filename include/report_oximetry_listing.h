@@ -35,6 +35,11 @@ public:
     void start(const ReportOximetryChange &scope);
     // A closed original invalidates its physical directory, not its siblings.
     bool start_day(std::string_view source, SleepDayId date);
+    // The paged archive verifies clocks before walking recording months.
+    void recordings_only() { skip_clock_tree_ = true; }
+    void start_clock_year(std::string_view source, unsigned year, bool present);
+    static unsigned clock_year(std::string_view path);
+    SleepDayId selecting_month() const { return step_ == Step::SelectMonth ? next_day_ : SleepDayId{}; }
     const std::string &clock_group() const { return clock_group_; }
     unsigned clock_part() const { return clock_part_; }
     using Verified = std::function<bool(SleepDayId, uint64_t)>;
@@ -55,6 +60,8 @@ private:
     std::string path_, source_, exact_day_, exact_clock_;
     std::string clock_group_;
     unsigned clock_part_ = 0;
+    unsigned clock_year_ = 0;
+    bool skip_clock_tree_ = false;
     Verified verified_;
     ClockVerified verify_clocks_;
     ReportCalendarDays previous_;

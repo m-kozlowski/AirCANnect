@@ -35,8 +35,11 @@ public:
     };
     Bounds bounds() const;
     void add_identity(const ReportRingClockTable &part);
+    bool subtract_identity(const ReportRingClockTable &part);
+    bool serial_confirmed() const { return serial_known_; }
+    void set_serial_confirmed(bool confirmed) { serial_known_ = confirmed; }
     void identify(ReportOximetryRecording &r) const;
-    void consider(ReportOximetryRecording &r) const;
+    bool consider(ReportOximetryRecording &r, bool wins_equal_time = false) const;
     std::shared_ptr<const LargeByteBuffer> encode(uint64_t witness, uint32_t files) const;
     bool open(const LargeByteBuffer &bytes, uint64_t &witness, uint32_t &files);
     bool open_identity(const uint8_t *bytes, size_t length);

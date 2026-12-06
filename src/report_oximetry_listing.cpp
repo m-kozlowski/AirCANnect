@@ -68,6 +68,31 @@ void ReportOximetryListing::start(const ReportOximetryChange &scope) {
     }
 }
 
+unsigned ReportOximetryListing::clock_year(std::string_view path) {
+    std::string_view source, suffix;
+    if (!oximetry_archive_path(path, source, suffix) || suffix.size() < 10 ||
+        suffix.substr(0, 6) != "clock/" || (suffix.size() > 10 && suffix[10] != '/')) return 1;
+    unsigned year = 0;
+    for (const char digit : suffix.substr(6, 4)) {
+        if (digit < '0' || digit > '9') return 1;
+        year = year * 10 + digit - '0';
+    }
+    return std::max(1u, year);
+}
+
+void ReportOximetryListing::start_clock_year(std::string_view source, unsigned year, bool present) {
+    *this = {};
+    source_ = source;
+    clock_year_ = year;
+    path_ = std::string(OximetryArchiveRoot) + "/" + source_ + "/clock";
+    if (year != 1) {
+        char text[8];
+        snprintf(text, sizeof(text), "/%04u", year);
+        path_ += text;
+    }
+    step_ = present ? Step::ClockDirectory : Step::ClockEntries;
+}
+
 bool ReportOximetryListing::start_day(std::string_view source, SleepDayId date) {
     if (!oximetry_source_valid(source) || !date.valid()) return false;
     char name[9];
@@ -134,7 +159,7 @@ ReportOximetryListing::Result ReportOximetryListing::next(
     // older cards which are not partitioned by year/month.
     if (step_ == Step::ClockEntries) {
         if (clocks_.empty()) {
-            step_ = exact_clock_.empty() ? Step::SelectMonth : Step::End;
+            step_ = exact_clock_.empty() && !clock_year_ ? Step::SelectMonth : Step::End;
             return Result::ClocksVerified;
         }
         auto &frame = clocks_.back();
@@ -157,7 +182,8 @@ ReportOximetryListing::Result ReportOximetryListing::next(
         }
         if (frame.directory->entry(frame.cursor, e)) {
             ++frame.cursor;
-            if (exact_clock_.empty() && frame.path != e.path) {
+            if (exact_clock_.empty() && frame.path != e.path &&
+                (!clock_year_ || clock_year(e.path) == clock_year_)) {
                 path_ = e.path;
                 step_ = Step::ClockDirectory;
             }
@@ -217,7 +243,8 @@ ReportOximetryListing::Result ReportOximetryListing::next(
         for (auto day = previous_.nearest(INT32_MIN, true); day.valid();
              day = previous_.nearest(day.epoch_days() + 1, true)) dates_->days.set(day, true);
         next_day_ = dates_->days.nearest(INT32_MAX, false);
-        step_ = dates_->clock ? Step::ClockDirectory : Step::ClockEntries;
+        step_ = skip_clock_tree_ ? Step::SelectMonth :
+            dates_->clock ? Step::ClockDirectory : Step::ClockEntries;
         if (dates_->clock) path_ = std::string(OximetryArchiveRoot) + "/" + source_ + "/clock";
         break;
     case Step::ClockDirectory: {

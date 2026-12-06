@@ -5,6 +5,7 @@
 #include "little_endian.h"
 #include "report_ring_clock_table.h"
 #include "report_oximetry_signals.h"
+#include <bitset>
 
 namespace aircannect {
 namespace {
@@ -16,13 +17,20 @@ using View = Rows::ReadDays;
 bool valid(View days) { return days.first <= days.last; }
 constexpr View NoDays{1, 0, false};
 
+unsigned civil_year(int64_t epoch_day) {
+    int year;
+    unsigned month, day;
+    calendar_civil_from_days(epoch_day, year, month, day);
+    return year;
+}
+
 struct ClockGroup {
     explicit ClockGroup(std::string_view source) : identity(source) {}
     ReportRingClockTable identity;
     ReportRingClockTable::Bounds bounds;
     unsigned parts = 0;
     uint64_t witness = 0;
-    bool seen = false;
+    bool seen = false, dirty = false;
     // Validate the old part set before using a per-part difference. A
     // reset can leave new part bytes beside the previous basis.bin.
     unsigned prior_parts = 0;
@@ -30,12 +38,16 @@ struct ClockGroup {
     ReportRingClockTable::Bounds prior_bounds;
 };
 
-std::string basis_path(const std::string &group, unsigned part) {
+std::string basis_dir(const std::string &group) {
     const auto suffix = group.find("/clock", sizeof(OximetryArchiveRoot));
     auto projection = group.substr(sizeof(OximetryArchiveRoot), suffix - sizeof(OximetryArchiveRoot));
     projection += "/basis";
     projection += group.substr(suffix + 6);
-    return "/aircannect/report/ox-index-v1/" + projection + "/p" + std::to_string(part) + ".bin";
+    return "/aircannect/report/ox-index-v1/" + projection;
+}
+
+std::string basis_path(const std::string &group, unsigned part) {
+    return basis_dir(group) + "/p" + std::to_string(part) + ".bin";
 }
 
 uint64_t clock_witness(const StorageScanSnapshot &batch, size_t first, size_t past) {
@@ -49,28 +61,14 @@ uint64_t clock_witness(const StorageScanSnapshot &batch, size_t first, size_t pa
     return sum;
 }
 
-struct Source {
-    Source(std::string_view id, StorageReadPort &reads, StorageAtomicWritePort &writes)
-        : name(id), pages(reads, writes) {
-        for (const auto c : name) source_key = report_input_mix(source_key, c);
-    }
+struct ClockPage {
+    explicit ClockPage(std::string_view id) : name(id) {}
     std::string name;
-    Page pages;
-    ReportCalendarDays visible;
-    ReportCalendarDays physical;
-    ReportCalendarDays convert;
-    ReportOximetryMonth::Serials live;
-    std::map<int32_t, ReportOximetryMonthRef, std::less<>,
-        LargeAllocator<std::pair<const int32_t, ReportOximetryMonthRef>>> months;
-    bool reconcile = false;
-    size_t ring_months = 0;
-    uint64_t source_key = 1, revision = 0;
-    bool has_ring() const { return ring_months != 0; }
-    std::shared_ptr<ReportRingClockTable> clock;
     std::map<std::string, ClockGroup> groups;
     std::map<int32_t, uint64_t> corrections;
+    std::map<std::string, uint8_t> slots;
     ReportRingClockTable::Bounds replaced;
-    bool clock_changed = false, verified = false;
+    bool clock_changed = false;
     static int32_t month_of(SleepDayId day) {
         int year;
         unsigned month, dom;
@@ -81,88 +79,102 @@ struct Source {
         const auto it = corrections.find(month_of(day));
         return it == corrections.end() ? 1 : it->second;
     }
-    std::string clock_head() const { return "/aircannect/report/ox-index-v1/" + name + "/basis.bin"; }
-    std::shared_ptr<const LargeByteBuffer> encode_groups() const {
+    std::shared_ptr<const LargeByteBuffer> directory() const {
         using namespace LittleEndian;
-        size_t size = 9 + 12 * corrections.size();
-        std::vector<std::shared_ptr<const LargeByteBuffer>> identities;
-        for (const auto &[path, group] : groups) {
-            identities.push_back(group.identity.encode(0, 0));
-            const auto &bytes = identities.back();
-            if (!bytes) return {};
-            size += 50 + path.size() + bytes->size();
-        }
+        size_t size = 8 + 12 * corrections.size();
+        for (const auto &[path, slot] : slots) size += 3 + path.size();
         auto out = LargeByteBuffer::allocate_shared(size);
         if (!out) return {};
         auto p = out->data();
-        memcpy(p, "ACG3", 4);
-        p[4] = verified;
-        put_le32(p+5, corrections.size());
-        p += 9;
+        memcpy(p, "ACG4", 4);
+        put_le32(p+4, corrections.size());
+        p += 8;
         for (const auto &[month, version] : corrections) {
             put_le32(p, month);
             put_le64(p+4, version);
             p += 12;
         }
-        size_t i = 0;
-        for (const auto &[path, group] : groups) {
-            const auto &id = identities[i++];
+        for (const auto &[path, slot] : slots) {
             put_le16(p, path.size());
-            put_le32(p+2, id->size());
-            put_le32(p+6, group.parts);
-            put_le64(p+10, group.witness);
-            put_le64(p+18, group.bounds.first_id);
-            put_le64(p+26, group.bounds.last_id);
-            put_le64(p+34, group.bounds.latest);
-            put_le64(p+42, group.bounds.latest_wall);
-            p += 50;
-            memcpy(p, path.data(), path.size());
-            p += path.size();
-            memcpy(p, id->data(), id->size());
-            p += id->size();
+            p[2] = slot;
+            memcpy(p+3, path.data(), path.size());
+            p += 3 + path.size();
         }
         return out;
     }
 
-    bool open_groups(const LargeByteBuffer &bytes) {
+    bool open_directory(const LargeByteBuffer &bytes, unsigned year) {
         using namespace LittleEndian;
-        const auto *p = bytes.data(), *end = p + bytes.size();
-        if (end-p < 9 || memcmp(p, "ACG3", 4) || p[4] > 1) return false;
-        const bool complete = p[4];
-        const auto count = get_le32(p+5);
-        p += 9;
-        if (12ULL * count > size_t(end-p)) return false;
-        decltype(corrections) evidence;
-        for (uint32_t n = 0; n < count; ++n, p += 12) {
+        auto p = bytes.data();
+        const auto end = p + bytes.size();
+        if (end-p < 8 || memcmp(p, "ACG4", 4)) return false;
+        const auto count = get_le32(p+4);
+        p += 8;
+        if (count > 12 || size_t(end-p) < 12*count) return false;
+        for (unsigned i = 0; i < count; ++i, p += 12) {
             const auto first = int32_t(get_le32(p));
             SleepDayId date;
-            if (!SleepDayId::from_epoch_days(first, date) || month_of(date) != first ||
-                !get_le64(p+4) || !evidence.emplace(first, get_le64(p+4)).second) return false;
+            if (civil_year(first) != year || !SleepDayId::from_epoch_days(first, date) ||
+                month_of(date) != first || !get_le64(p+4) ||
+                !corrections.emplace(first,get_le64(p+4)).second) return false;
         }
-        decltype(groups) accepted;
         const auto root = std::string(OximetryArchiveRoot) + "/" + name + "/clock";
         while (p != end) {
-            if (end-p < 50) return false;
+            if (end-p < 3) return false;
             const auto length = get_le16(p);
-            const auto evidence = get_le32(p+2);
-            if (50ULL + length + evidence > size_t(end-p)) return false;
-            std::string path(reinterpret_cast<const char *>(p+50), length);
+            const auto slot = p[2];
+            p += 3;
+            if (end-p < length || !slot || slot > 2) return false;
+            std::string path(reinterpret_cast<const char *>(p), length);
             if (!storage_user_path_valid(path.c_str()) || path.find('\0') != path.npos ||
-                (path != root && path.compare(0, root.size()+1, root + "/"))) return false;
-            auto [pos, inserted] = accepted.try_emplace(path, name);
-            if (!inserted) return false;
-            auto &g = pos->second;
-            g.parts = get_le32(p+6);
-            g.witness = get_le64(p+10);
-            g.bounds = {get_le64(p+18), get_le64(p+26), int64_t(get_le64(p+34)), int64_t(get_le64(p+42))};
-            p += 50 + length;
-            if (!g.identity.open_identity(p, evidence)) return false;
-            p += evidence;
+                (path != root && path.compare(0, root.size()+1,root+"/")) ||
+                ReportOximetryListing::clock_year(path) != year || !slots.emplace(path,slot).second) return false;
+            p += length;
         }
-        groups.swap(accepted);
-        corrections.swap(evidence);
-        verified = complete;
         return true;
+    }
+
+    static std::shared_ptr<const LargeByteBuffer> encode_group(const ClockGroup &group) {
+        using namespace LittleEndian;
+        const auto id = group.identity.encode(0, 0);
+        if (!id) return {};
+        auto out = LargeByteBuffer::allocate_shared(48 + id->size());
+        if (!out) return {};
+        auto p = out->data();
+        memcpy(p, "ACGG", 4);
+        put_le32(p+4,group.parts);
+        put_le64(p+8,group.witness);
+        put_le64(p+16,group.bounds.first_id);
+        put_le64(p+24,group.bounds.last_id);
+        put_le64(p+32,group.bounds.latest);
+        put_le64(p+40,group.bounds.latest_wall);
+        memcpy(p+48,id->data(),id->size());
+        return out;
+    }
+
+    bool open_group(const std::string &path, const LargeByteBuffer &bytes) {
+        using namespace LittleEndian;
+        auto p = bytes.data();
+        if (bytes.size() < 48 || memcmp(p,"ACGG",4)) return false;
+        auto &g = groups.try_emplace(path,name).first->second;
+        g.parts = get_le32(p+4);
+        g.witness = get_le64(p+8);
+        g.bounds = {get_le64(p+16),get_le64(p+24),int64_t(get_le64(p+32)),int64_t(get_le64(p+40))};
+        return g.identity.open_identity(p+48,bytes.size()-48);
+    }
+
+    bool import_group(const std::string &path, const uint8_t *record) {
+        using namespace LittleEndian;
+        if (slots.count(path)) return false;
+        const auto [it, inserted] = groups.try_emplace(path, name);
+        if (!inserted) return false;
+        auto &g = it->second;
+        g.dirty = true;
+        g.parts = get_le32(record + 6);
+        g.witness = get_le64(record + 10);
+        g.bounds = {get_le64(record + 18), get_le64(record + 26),
+                    int64_t(get_le64(record + 34)), int64_t(get_le64(record + 42))};
+        return g.identity.open_identity(record + 50 + path.size(), get_le32(record + 2));
     }
 
     void watch_clocks(ReportOximetryListing &walk, bool exact) {
@@ -183,38 +195,100 @@ struct Source {
             }
             auto &g = groups.insert_or_assign(path, std::move(next)).first->second;
             g.seen = true;
+            g.dirty = true;
             g.witness = witness;
             clock_changed = true;
             return false;
         });
     }
-    void refresh_identity(OximetryDeviceIdentity &identity) {
-        clock = std::allocate_shared<ReportRingClockTable>(LargeAllocator<ReportRingClockTable>(), name);
-        clock_input = 1;
-        for (const auto &[path, group] : groups) {
-            clock->add_identity(group.identity);
-            clock_input += group.witness;
-        }
-        clock->contribute_identity(identity);
+    ReportRingClockTable identity() const {
+        ReportRingClockTable sum(name);
+        for (const auto &entry : groups) sum.add_identity(entry.second.identity);
+        return sum;
     }
+    uint64_t witness() const {
+        uint64_t sum = 0;
+        for (const auto &entry : groups) sum += entry.second.witness;
+        return sum;
+    }
+    unsigned confirmed() const {
+        return std::count_if(groups.begin(),groups.end(),[](const auto &e) {
+            return e.second.identity.serial_confirmed();
+        });
+    }
+};
+
+struct ClockSummary {
+    std::shared_ptr<ReportRingClockTable> clock;
+    uint32_t confirmed_groups = 0;
     uint64_t clock_input = 1;
+    uint8_t routing = 0;
+    bool verified = false;
+
+    std::shared_ptr<const LargeByteBuffer> encode_head() const {
+        const auto id = clock->encode(0, 0);
+        if (!id) return {};
+        auto out = LargeByteBuffer::allocate_shared(18 + id->size());
+        if (!out) return {};
+        auto p = out->data();
+        memcpy(p, "ACS1", 4);
+        p[4] = verified;
+        p[5] = routing;
+        LittleEndian::put_le32(p+6, confirmed_groups);
+        LittleEndian::put_le64(p+10, clock_input);
+        memcpy(p+18, id->data(), id->size());
+        return out;
+    }
+
+    bool open_head(const LargeByteBuffer &bytes) {
+        const auto p = bytes.data();
+        if (bytes.size() < 18 || memcmp(p, "ACS1", 4) || p[4] > 1 || p[5] > 2 ||
+            !clock->open_identity(p+18, bytes.size()-18)) return false;
+        verified = p[4];
+        routing = p[5];
+        confirmed_groups = LittleEndian::get_le32(p+6);
+        clock_input = LittleEndian::get_le64(p+10);
+        return clock->serial_confirmed() == (confirmed_groups != 0);
+    }
+};
+
+struct Source : ClockSummary {
+    Source(std::string_view id, StorageReadPort &reads, StorageAtomicWritePort &writes)
+        : name(id), pages(reads, writes) {
+        for (const auto c : name) source_key = report_input_mix(source_key, c);
+    }
+    std::string name;
+    Page pages;
+    ReportCalendarDays visible;
+    ReportCalendarDays physical;
+    ReportCalendarDays convert;
+    ReportOximetryMonth::Serials live;
+    std::map<int32_t, ReportOximetryMonthRef, std::less<>,
+        LargeAllocator<std::pair<const int32_t, ReportOximetryMonthRef>>> months;
+    bool reconcile = false;
+    size_t ring_months = 0;
+    uint64_t source_key = 1, revision = 0;
+    bool has_ring() const { return ring_months != 0; }
+    std::string basis_root() const { return "/aircannect/report/ox-index-v1/" + name + "/basis"; }
+    std::string clock_head() const { return basis_root() + "/source.bin"; }
+    std::string legacy_basis() const { return "/aircannect/report/ox-index-v1/" + name + "/basis.bin"; }
     uint32_t conversion_retry = 0;
-    void start_verification(ReportOximetryListing &walk, bool deep) {
+    void start_verification(ReportOximetryListing &walk, bool deep, const std::optional<ClockPage> &page) {
         walk.start(ReportOximetryChange::published(true, name));
-        watch_clocks(walk, false);
+        walk.recordings_only();
         for (const auto &[first, ref] : months) {
             SleepDayId date;
             if (ref.directories && SleepDayId::from_epoch_days(first, date))
                 walk.verify_previous_month(date);
         }
         if (deep) return;
-        walk.skip_verified([this](SleepDayId day, uint64_t witness) {
+        walk.skip_verified([this, &page](SleepDayId day, uint64_t witness) {
             int year;
             unsigned month, dom;
             calendar_civil_from_days(day.epoch_days(), year, month, dom);
             const auto first = int32_t(day.epoch_days() - dom + 1);
             const auto it = months.find(first);
-            return it != months.end() && it->second.shallow == report_input_mix(witness, evidence(day));
+            return page && it != months.end() && it->second.shallow == report_input_mix(witness, page->evidence(day));
         });
     }
 
@@ -270,6 +344,50 @@ struct Source {
 };
 
 enum class Read { Waiting, Progress, Done, Failed };
+
+// A legacy basis starts with month corrections followed by variable-size
+// directory records. Keep one window, or one larger record, during upgrade.
+struct LegacyClockInput {
+    static constexpr size_t Window = 4096;
+    std::shared_ptr<const LargeByteBuffer> bytes;
+    uint64_t size = 0, modified = 0, offset = 0, window = 0, groups_at = 0;
+
+    bool begin(StorageBoundedFileLoader &loader, bool &verified) {
+        size = loader.status().file_size;
+        modified = loader.status().modified;
+        bytes = loader.take_completed();
+        if (!bytes || bytes->size() < 9 || memcmp(bytes->data(), "ACG3", 4) ||
+            bytes->data()[4] > 1) return false;
+        verified = bytes->data()[4];
+        groups_at = 9 + 12ULL * LittleEndian::get_le32(bytes->data() + 5);
+        offset = 9;
+        window = 0;
+        return groups_at <= size;
+    }
+
+    Read require(size_t length, StorageBoundedFileLoader &loader, const Source &s, uint32_t generation) {
+        if (length > size - offset || length > AC_STORAGE_PREPARED_READ_MAX_BYTES) return Read::Failed;
+        if (bytes && offset - window + length <= bytes->size()) return Read::Done;
+        using Load = StorageBoundedFileLoadState;
+        if (loader.status().state == Load::Idle) {
+            bytes.reset();
+            return loader.start(s.legacy_basis().c_str(), std::max(Window, length), generation,
+                StorageReadLane::Maintenance, false, offset) == OperationAdmission::Accepted
+                ? Read::Progress : Read::Failed;
+        }
+        if (loader.status().active()) return loader.poll() ? Read::Progress : Read::Waiting;
+        if (loader.status().state != Load::Ready || loader.status().file_size != size ||
+            loader.status().modified != modified) return Read::Failed;
+
+        bytes = loader.take_completed();
+        loader.reset();
+        window = offset;
+        return bytes && bytes->size() >= length ? Read::Done : Read::Failed;
+    }
+
+    const uint8_t *record() const { return bytes->data() + (offset - window); }
+};
+
 Read gather(Reader &reader, const Source &source, SleepDayId date, Reader::Scope scope, Rows &rows) {
     const auto &days = scope == Reader::Scope::Directory ? source.physical : source.visible;
     if (!days.contains(date)) return Read::Done;
@@ -293,7 +411,10 @@ struct ReportOximetryArchive::Paged {
     Paged(StorageReadPort &reads, StorageAtomicWritePort &writes, StorageRangeWritePort &ranges)
         : writes(writes), ranges(ranges), directory(reads, writes), reader(reads, writes),
           export_reader(reads, writes), csv_reader(reads, writes), cleanup_reader(reads, writes),
-          offset_reader(reads, writes), offset_update(reads, writes) { basis.begin(reads); }
+          offset_reader(reads, writes), offset_update(reads, writes) {
+        basis.begin(reads);
+        clock_reader.begin(reads);
+    }
     StorageAtomicWritePort &writes;
     StorageRangeWritePort &ranges;
     Page directory;
@@ -332,7 +453,9 @@ struct ReportOximetryArchive::Paged {
     SleepDayId offset_date;
     bool offset_loaded = false;
 
-    enum Phase { Roots, Mount, Years, LoadBasis, Ready, Listing, SaveBasis, Install, Convert };
+    enum Phase { Roots, Mount, Years, LoadBasis, LegacyBasis, MigrateBasis, Mounted,
+                 Ready, Inventory, ClockYear, ExactClock, Listing, StageLeaves, SaveLeaf, SavePage, Correct,
+                 SaveRouting, SaveBasis, StartMonth, Install, Convert };
     Phase phase = Roots;
     size_t cursor = 0;
     unsigned year = 0;
@@ -353,6 +476,168 @@ struct ReportOximetryArchive::Paged {
     std::string resolve_group;
     unsigned resolve_part = 0;
     bool resolving = false;
+    using Winner = std::shared_ptr<const std::string>;
+    std::vector<Winner, LargeAllocator<Winner>> legacy_winners;
+    StorageBoundedFileLoader clock_reader;
+    std::optional<ClockPage> page;
+    unsigned page_year = 0, walk_year = 0, resolve_year = 0;
+    std::bitset<10000> physical_clock_years;
+    uint64_t listing_sum = 1;
+    bool checking_clock_listing = false;
+    LegacyClockInput legacy;
+    NightCatalogHead base_slots, clock_slots;
+    std::string routing_source;
+    std::optional<ClockSummary> draft;
+    std::optional<ReportRingClockTable> prior_votes;
+    uint64_t prior_sum = 0;
+    unsigned prior_confirmed = 0;
+    Phase after_write = Listing;
+    SleepDayId correction_cursor;
+
+    void evict_page() {
+        page.reset();
+        page_year = 0;
+        prior_votes.reset();
+    }
+
+    void release_routing() {
+        evict_page();
+        clock_slots = base_slots = {};
+        routing_source.clear();
+        draft.reset();
+    }
+
+    bool rebuild_invalid_basis(Source &s) {
+        // This is a derived index. Leave it and the original JSON intact
+        // until a successful inventory publishes their replacement.
+        basis.reset();
+        legacy = {};
+        release_routing();
+        static_cast<ClockSummary &>(s) = {};
+        s.clock = std::allocate_shared<ReportRingClockTable>(LargeAllocator<ReportRingClockTable>(), s.name);
+        s.reconcile = true;
+        phase = Mounted;
+        return true;
+    }
+
+    Read select_routing(Source &s, uint32_t generation) {
+        if (routing_source == s.name) return Read::Done;
+        release_routing();
+        if (s.routing) {
+            using Load = StorageBoundedFileLoadState;
+            if (clock_reader.status().state == Load::Idle) {
+                const auto path = s.basis_root() + "/years" + std::to_string(s.routing) + ".bin";
+                return clock_reader.start(path.c_str(), NightCatalogHead::WireBytes, generation,
+                    StorageReadLane::Maintenance) == OperationAdmission::Accepted ? Read::Progress : Read::Failed;
+            }
+            if (clock_reader.status().active()) return clock_reader.poll() ? Read::Progress : Read::Waiting;
+            if (clock_reader.status().state != Load::Ready) return Read::Failed;
+            const auto bytes = clock_reader.take_completed();
+            clock_reader.reset();
+            if (!clock_slots.open(bytes)) return Read::Failed;
+        }
+        base_slots = clock_slots;
+        routing_source = s.name;
+        return Read::Done;
+    }
+
+    Read select_clock_page(Source &s, unsigned y, uint32_t generation) {
+        const auto routed = select_routing(s, generation);
+        if (routed != Read::Done) return routed;
+        if (page && page_year == y && page->name == s.name) return Read::Done;
+        evict_page();
+        const auto slot = clock_slots.slot(y);
+        if (slot) {
+            using Load = StorageBoundedFileLoadState;
+            const auto state = clock_reader.status().state;
+            if (state == Load::Idle) {
+                char path[AC_STORAGE_PATH_MAX];
+                if (!NightCatalogHead::year_path(y, slot, path, sizeof(path), s.basis_root().c_str())) return Read::Failed;
+                const auto a = clock_reader.start(path, AC_STORAGE_PREPARED_READ_MAX_BYTES,
+                                                  generation, StorageReadLane::Maintenance);
+                return a == OperationAdmission::Accepted ? Read::Progress : Read::Failed;
+            }
+            if (clock_reader.status().active()) return clock_reader.poll() ? Read::Progress : Read::Waiting;
+            if (state != Load::Ready) return Read::Failed;
+            auto bytes = clock_reader.take_completed();
+            clock_reader.reset();
+            if (!bytes || !page.emplace(s.name).open_directory(*bytes, y)) return Read::Failed;
+        } else page.emplace(s.name);
+        page_year = y;
+        return Read::Done;
+    }
+
+    Read select_group(const std::string &path, uint32_t generation) {
+        const auto it = page->slots.find(path);
+        if (it == page->slots.end() || page->groups.count(path)) return Read::Done;
+        using Load = StorageBoundedFileLoadState;
+        if (clock_reader.status().state == Load::Idle) {
+            const auto leaf = basis_dir(path) + "/g" + std::to_string(it->second) + ".bin";
+            return clock_reader.start(leaf.c_str(), AC_STORAGE_PREPARED_READ_MAX_BYTES,
+                generation, StorageReadLane::Maintenance) == OperationAdmission::Accepted ? Read::Progress : Read::Failed;
+        }
+        if (clock_reader.status().active()) return clock_reader.poll() ? Read::Progress : Read::Waiting;
+        if (clock_reader.status().state != Load::Ready) return Read::Failed;
+        const auto bytes = clock_reader.take_completed();
+        clock_reader.reset();
+        return bytes && page->open_group(path,*bytes) ? Read::Done : Read::Failed;
+    }
+
+    void start_clock_pass() {
+        physical_clock_years.reset();
+        listing_sum = 1;
+        checking_clock_listing = true;
+        walk_year = 0;
+        phase = Inventory;
+    }
+
+    void compare_votes() {
+        prior_votes = page->identity();
+        prior_sum = page->witness();
+        prior_confirmed = page->confirmed();
+    }
+
+    bool replace_votes(Source &s) {
+        const auto next = page->identity();
+        if (!draft) draft = s;
+        auto merged = std::allocate_shared<ReportRingClockTable>(LargeAllocator<ReportRingClockTable>(), *draft->clock);
+        if (!merged->subtract_identity(*prior_votes)) return false;
+        merged->add_identity(next);
+        if (prior_confirmed > draft->confirmed_groups) return false;
+        draft->confirmed_groups += page->confirmed() - prior_confirmed;
+        merged->set_serial_confirmed(draft->confirmed_groups != 0);
+        draft->clock = std::move(merged);
+        draft->clock_input += page->witness() - prior_sum;
+        return true;
+    }
+
+    void stage_page(Phase next) {
+        after_write = next;
+        phase = StageLeaves;
+    }
+
+    bool stage_leaves(Source &s, uint32_t generation) {
+        for (auto &[key, group] : page->groups) {
+            if (!group.dirty) continue;
+            auto &slot = page->slots[key];
+            slot = slot == 1 ? 2 : 1;
+            clock_write.path = basis_dir(key) + "/g" + std::to_string(slot) + ".bin";
+            clock_write.bytes = ClockPage::encode_group(group);
+            if (!clock_write.bytes) return false;
+            clock_write.generation = generation;
+            group.dirty = false;
+            phase = SaveLeaf;
+            return true;
+        }
+        char path[AC_STORAGE_PATH_MAX];
+        if (!clock_slots.prepare_year(base_slots, page_year, path, sizeof(path), s.basis_root().c_str())) return false;
+        clock_write.bytes = page->directory();
+        if (!clock_write.bytes) return false;
+        clock_write.path = path;
+        clock_write.generation = generation;
+        phase = SavePage;
+        return true;
+    }
     std::shared_ptr<Rows> reading;
     size_t read_source = 0;
     int64_t read_day = 0;
@@ -429,12 +714,16 @@ struct ReportOximetryArchive::Paged {
         return visible && std::all_of(sources.begin(), sources.end(), [](const auto &s) { return s->verified; });
     }
 
-    bool save_basis(Source &s, uint32_t generation) {
-        clock_write.bytes = s.encode_groups();
+    bool save_basis(Source &s, uint32_t generation, Phase next = Listing) {
+        if (!draft) draft = s;
+        const bool changed = clock_slots.bytes() != base_slots.bytes();
+        if (changed) draft->routing = s.routing == 1 ? 2 : 1;
+        clock_write.bytes = changed ? clock_slots.bytes() : draft->encode_head();
         if (!clock_write.bytes) return false;
-        clock_write.path = s.clock_head();
+        clock_write.path = changed ? s.basis_root() + "/years" + std::to_string(draft->routing) + ".bin" : s.clock_head();
         clock_write.generation = generation;
-        phase = SaveBasis;
+        after_write = next;
+        phase = changed ? SaveRouting : SaveBasis;
         return true;
     }
 
@@ -611,6 +900,12 @@ void ReportOximetryArchive::forget_pages() {
     m.walk = {};
     m.paused.reset();
     m.basis.reset();
+    m.clock_reader.reset();
+    m.release_routing();
+    m.legacy = {};
+    m.legacy_winners = decltype(m.legacy_winners){};
+    m.base_slots = {};
+    m.physical_clock_years.reset();
     if (m.clock_ticket.valid()) m.writes.abandon(m.clock_ticket);
     m.clock_ticket = {};
     m.clock_write = {};
@@ -741,23 +1036,43 @@ bool ReportOximetryArchive::resolve_month_clock(bool &worked) {
         m.resolving = true;
         m.resolve_group.clear();
         m.resolve_part = 0;
+        m.resolve_year = 1;
     }
 
     auto &s = *m.sources[m.cursor];
-    auto group = s.groups.lower_bound(m.resolve_group);
-    if (group == s.groups.end()) {
+    const auto routed = m.select_routing(s,generation_);
+    if (routed == Read::Failed) { release(); worked = true; return false; }
+    if (routed != Read::Done) { worked = routed == Read::Progress; return false; }
+    while (m.resolve_year <= 9999 && !m.clock_slots.slot(m.resolve_year)) ++m.resolve_year;
+    if (m.resolve_year > 9999) {
         m.resolving = false;
+        m.legacy_winners = decltype(m.legacy_winners){};
+        m.evict_page();
         return true;
     }
+    const auto selected = m.select_clock_page(s, m.resolve_year, generation_);
+    if (selected == Read::Failed) { release(); worked = true; return false; }
+    if (selected != Read::Done) { worked = selected == Read::Progress; return false; }
+    auto key = m.page->slots.lower_bound(m.resolve_group);
+    if (key == m.page->slots.end()) {
+        ++m.resolve_year;
+        m.resolve_group.clear();
+        worked = true;
+        return false;
+    }
+    const auto loaded = m.select_group(key->first, generation_);
+    if (loaded == Read::Failed) { release(); worked = true; return false; }
+    if (loaded != Read::Done) { worked = loaded == Read::Progress; return false; }
+    const auto group = m.page->groups.find(key->first);
     if (m.resolve_part >= group->second.parts ||
         std::none_of(building_->begin(), building_->end(), [&](const auto &row) {
             return group->second.bounds.might_resolve(row);
         })) {
-        if (++group == s.groups.end()) {
-            m.resolving = false;
-            return true;
-        }
-        m.resolve_group = group->first;
+        m.page->groups.clear();
+        if (++key == m.page->slots.end()) {
+            ++m.resolve_year;
+            m.resolve_group.clear();
+        } else m.resolve_group = key->first;
         m.resolve_part = 0;
         worked = true;
         return false;
@@ -780,8 +1095,20 @@ bool ReportOximetryArchive::resolve_month_clock(bool &worked) {
         uint64_t witness;
         uint32_t files;
         if (bytes && part.open(*bytes, witness, files)) {
-            for (size_t i = 0; i < building_->size(); ++i)
-                if (!(*building_)[i].csv_bytes) part.consider(building_->edit(i));
+            // Legacy directories share year slot 1 and need not sort before
+            // YYYY/MM. Preserve the old directory order for equal timestamps.
+            Paged::Winner legacy_key;
+            for (size_t i = 0; i < building_->size(); ++i) {
+                if ((*building_)[i].csv_bytes) continue;
+                const bool wins_tie = !m.legacy_winners.empty() && m.legacy_winners[i] &&
+                                      group->first < *m.legacy_winners[i];
+                if (!part.consider(building_->edit(i), wins_tie)) continue;
+                if (m.resolve_year == 1) {
+                    if (m.legacy_winners.empty()) m.legacy_winners.resize(building_->size());
+                    if (!legacy_key) legacy_key = std::make_shared<const std::string>(group->first);
+                    m.legacy_winners[i] = legacy_key;
+                } else if (!m.legacy_winners.empty()) m.legacy_winners[i].reset();
+            }
             ++m.resolve_part;
             worked = true;
             return false;
@@ -880,6 +1207,7 @@ bool ReportOximetryArchive::poll_media(uint32_t now, const NightLookup &nights) 
         }
         m.directory.release();
         s.count_serials(*m.identity);
+        s.clock = std::allocate_shared<ReportRingClockTable>(LargeAllocator<ReportRingClockTable>(), s.name);
         if (m.basis.start(s.clock_head().c_str(), AC_STORAGE_PREPARED_READ_MAX_BYTES,
                 generation_, StorageReadLane::Maintenance) != OperationAdmission::Accepted) return retry();
         m.phase = Paged::LoadBasis;
@@ -891,10 +1219,99 @@ bool ReportOximetryArchive::poll_media(uint32_t now, const NightLookup &nights) 
         if (m.basis.status().active()) return m.basis.poll();
         if (m.basis.status().state == StorageBoundedFileLoadState::Ready) {
             auto bytes = m.basis.take_completed();
-            if (!bytes || !s.open_groups(*bytes)) s.reconcile = true;
-        } else if (m.basis.status().state != StorageBoundedFileLoadState::Missing) return retry();
+            if (!bytes) return retry();
+            if (!s.open_head(*bytes)) return m.rebuild_invalid_basis(s);
+        } else if (m.basis.status().state == StorageBoundedFileLoadState::Missing) {
+            m.basis.reset();
+            if (m.basis.start(s.legacy_basis().c_str(), LegacyClockInput::Window,
+                              generation_, StorageReadLane::Maintenance) != OperationAdmission::Accepted) return retry();
+            m.phase = Paged::LegacyBasis;
+            return true;
+        } else return retry();
         m.basis.reset();
-        s.refresh_identity(*m.identity);
+        m.phase = Paged::Mounted;
+    }
+
+    if (m.phase == Paged::LegacyBasis) {
+        auto &s = *m.sources[m.cursor];
+        if (m.basis.status().active()) return m.basis.poll();
+        if (m.basis.status().state == StorageBoundedFileLoadState::Ready) {
+            if (!m.legacy.begin(m.basis, s.verified)) return m.rebuild_invalid_basis(s);
+            m.release_routing();
+            m.routing_source = s.name;
+            m.phase = Paged::MigrateBasis;
+        } else if (m.basis.status().state == StorageBoundedFileLoadState::Missing) {
+            s.reconcile = true;
+            m.phase = Paged::Mounted;
+        } else return retry();
+        m.basis.reset();
+        return true;
+    }
+
+    if (m.phase == Paged::MigrateBasis) {
+        auto &s = *m.sources[m.cursor];
+        auto &old = m.legacy;
+        const bool ended = old.offset == old.size;
+        const bool correction = old.offset < old.groups_at;
+        size_t length = correction ? 12 : 50;
+        unsigned year = 0;
+        std::string path;
+        if (!ended) {
+            if (length > old.size - old.offset) return m.rebuild_invalid_basis(s);
+            auto read = old.require(length, m.basis, s, generation_);
+            if (read == Read::Failed) return retry();
+            if (read != Read::Done) return read == Read::Progress;
+            if (correction) {
+                year = civil_year(int32_t(LittleEndian::get_le32(old.record())));
+                if (!year || year > 9999) return m.rebuild_invalid_basis(s);
+            } else {
+                const auto n = LittleEndian::get_le16(old.record());
+                const uint64_t total = 50ULL + n + LittleEndian::get_le32(old.record() + 2);
+                if (total > AC_STORAGE_PREPARED_READ_MAX_BYTES || total > old.size - old.offset)
+                    return m.rebuild_invalid_basis(s);
+                length = size_t(total);
+                read = old.require(length, m.basis, s, generation_);
+                if (read == Read::Failed) return retry();
+                if (read != Read::Done) return read == Read::Progress;
+                path.assign(reinterpret_cast<const char *>(old.record() + 50), n);
+                const auto root = std::string(OximetryArchiveRoot) + "/" + s.name + "/clock";
+                if (!storage_user_path_valid(path.c_str()) || path.find('\0') != path.npos ||
+                    (path != root && path.compare(0, root.size()+1, root + "/")))
+                    return m.rebuild_invalid_basis(s);
+                year = ReportOximetryListing::clock_year(path);
+            }
+        }
+        if (m.page && m.page_year != year) {
+            if (!m.replace_votes(s)) return retry();
+            m.stage_page(Paged::MigrateBasis);
+            return true;
+        }
+        if (ended) {
+            m.legacy = {};
+            return m.save_basis(s, generation_, Paged::Mounted) || retry();
+        }
+        if (!m.page) {
+            const auto selected = m.select_clock_page(s, year, generation_);
+            if (selected == Read::Failed) return retry();
+            if (selected != Read::Done) return selected == Read::Progress;
+            m.compare_votes();
+        }
+        if (correction) {
+            SleepDayId day;
+            const auto first = int32_t(LittleEndian::get_le32(old.record()));
+            const auto version = LittleEndian::get_le64(old.record() + 4);
+            if (!SleepDayId::from_epoch_days(first, day) || ClockPage::month_of(day) != first ||
+                !version || !m.page->corrections.emplace(first, version).second)
+                return m.rebuild_invalid_basis(s);
+        } else if (!m.page->import_group(path, old.record())) return m.rebuild_invalid_basis(s);
+        old.offset += length;
+        return true;
+    }
+
+    if (m.phase == Paged::Mounted) {
+        auto &s = *m.sources[m.cursor];
+        s.clock->contribute_identity(*m.identity);
+        m.release_routing();
         if (m.deep) s.verified = false;
         ++m.cursor;
         m.phase = Paged::Mount;
@@ -1074,8 +1491,7 @@ bool ReportOximetryArchive::poll_media(uint32_t now, const NightLookup &nights) 
                 if (!s.reconcile) continue;
                 m.cursor = i;
                 m.work = ReportOximetryChange::published(true, s.name);
-                s.start_verification(m.walk, m.deep);
-                m.phase = Paged::Listing;
+                m.start_clock_pass();
                 s.reconcile = false;
                 return true;
             }
@@ -1117,22 +1533,108 @@ bool ReportOximetryArchive::poll_media(uint32_t now, const NightLookup &nights) 
         m.cursor = it - m.sources.begin();
         SleepDayId day;
         if (m.work.clock_file[0]) {
-            auto clock = m.work;
-            clock.directory_day[0] = 0;
-            m.walk.start(clock);
-            (*it)->watch_clocks(m.walk, true);
             m.clock_append = true;
+            m.phase = Paged::ExactClock;
+            return true;
         } else if (SleepDayId::from_yyyymmdd(m.work.directory_day, day)) {
             if (!m.walk.start_day(m.work.source, day)) return retry();
         } else {
-            (*it)->start_verification(m.walk, m.deep);
+            m.start_clock_pass();
+            return true;
         }
         m.phase = Paged::Listing;
         return true;
     }
 
     auto &s = *m.sources[m.cursor];
-    if (m.phase == Paged::SaveBasis) {
+    if (m.phase == Paged::Inventory) {
+        // The root listing selects years, not observations. Include published
+        // years which disappeared, but only after a successful listing.
+        if (!scan_ticket_.valid()) {
+            const auto path = std::string(OximetryArchiveRoot) + "/" + s.name + "/clock";
+            StorageScanRoot root{path.c_str(), false};
+            const auto a = scan_->request_scan({&root, 1, true, generation_});
+            if (a.accepted()) scan_ticket_ = a.ticket;
+            else if (a.admission != OperationAdmission::Busy) return retry();
+            return a.accepted();
+        }
+        StorageScanCompletion done;
+        if (!scan_->take_completion(scan_ticket_, done)) return false;
+        scan_ticket_ = {};
+        if (!done.snapshot || done.outcome.disposition != OperationDisposition::Succeeded) return retry();
+        StorageScanEntryView e;
+        for (size_t i = 0; done.snapshot->entry(i, e); ++i)
+            m.physical_clock_years.set(e.directory ? ReportOximetryListing::clock_year(e.path) : 1);
+        m.phase = Paged::ClockYear;
+        return true;
+    }
+
+    if (m.phase == Paged::ClockYear || m.phase == Paged::ExactClock) {
+        const bool exact = m.phase == Paged::ExactClock;
+        // A mount checks names, sizes and FAT times. Only a difference
+        // needs the saved group bodies for comparison and identity votes.
+        if (!exact && m.checking_clock_listing) {
+            unsigned y = m.walk_year + 1;
+            while (y <= 9999 && !m.physical_clock_years[y]) ++y;
+            if (y <= 9999) {
+                m.walk_year = y;
+                m.walk.start_clock_year(s.name, y, true);
+                m.walk.verify_clocks([&m](const auto &, uint64_t witness) {
+                    m.listing_sum += witness;
+                    return true;
+                });
+                m.phase = Paged::Listing;
+                return true;
+            }
+            m.checking_clock_listing = false;
+            m.walk_year = 0;
+            if (m.listing_sum == s.clock_input) {
+                s.start_verification(m.walk, m.deep, m.page);
+                m.phase = Paged::Listing;
+                return true;
+            }
+        }
+        const auto routed = m.select_routing(s, generation_);
+        if (routed == Read::Failed) return retry();
+        if (routed != Read::Done) return routed == Read::Progress;
+        unsigned y = exact ? ReportOximetryListing::clock_year(std::string(OximetryArchiveRoot) + "/" +
+            s.name + "/" + m.work.clock_file) : m.walk_year + 1;
+        if (!exact) while (y <= 9999 && !m.physical_clock_years[y] && !m.clock_slots.slot(y)) ++y;
+        if (y > 9999) {
+            s.start_verification(m.walk, m.deep, m.page);
+            m.phase = Paged::Listing;
+            return true;
+        }
+        const auto selected = m.select_clock_page(s, y, generation_);
+        if (selected == Read::Failed) return retry();
+        if (selected != Read::Done) return selected == Read::Progress;
+        if (exact) {
+            std::string path = std::string(OximetryArchiveRoot) + "/" + s.name + "/" + m.work.clock_file;
+            path.resize(path.rfind('/'));
+            const auto part = m.select_group(path, generation_);
+            if (part == Read::Failed) return retry();
+            if (part != Read::Done) return part == Read::Progress;
+        } else for (const auto &key : m.page->slots) {
+            const auto part = m.select_group(key.first, generation_);
+            if (part == Read::Failed) return retry();
+            if (part != Read::Done) return part == Read::Progress;
+        }
+        m.walk_year = y;
+        m.base_slots = m.clock_slots;
+        m.compare_votes();
+        if (exact) {
+            auto clock = m.work;
+            clock.directory_day[0] = 0;
+            m.walk.start(clock);
+        } else m.walk.start_clock_year(s.name, y, m.physical_clock_years[y]);
+        m.page->watch_clocks(m.walk, exact);
+        m.phase = Paged::Listing;
+        return true;
+    }
+
+    if (m.phase == Paged::StageLeaves) return m.stage_leaves(s, generation_) || retry();
+    if (m.phase == Paged::SaveBasis || m.phase == Paged::SavePage || m.phase == Paged::SaveLeaf ||
+        m.phase == Paged::SaveRouting) {
         if (!m.clock_ticket.valid()) {
             const auto sent = m.writes.request_write(m.clock_write);
             if (sent.accepted()) m.clock_ticket = sent.ticket;
@@ -1145,8 +1647,28 @@ bool ReportOximetryArchive::poll_media(uint32_t now, const NightLookup &nights) 
         if (done.outcome.disposition != OperationDisposition::Succeeded ||
             done.bytes_written != m.clock_write.bytes->size()) return retry();
         m.clock_write = {};
-        s.clock_changed = false;
-        m.phase = Paged::Listing;
+        if (m.phase == Paged::SaveRouting) {
+            m.clock_write.bytes = m.draft->encode_head();
+            if (!m.clock_write.bytes) return retry();
+            m.clock_write.path = s.clock_head();
+            m.clock_write.generation = generation_;
+            m.phase = Paged::SaveBasis;
+            return true;
+        }
+        if (m.phase == Paged::SaveLeaf) {
+            m.phase = Paged::StageLeaves;
+            return true;
+        }
+        if (m.phase == Paged::SaveBasis) {
+            static_cast<ClockSummary &>(s) = std::move(*m.draft);
+            m.draft.reset();
+            m.base_slots = m.clock_slots;
+            s.clock->contribute_identity(*m.identity);
+            m.refresh_view_identity(s, (preparing_ ? preparing_ : published_).get());
+            m.reset_export();
+        }
+        m.evict_page();
+        m.phase = m.after_write;
         return true;
     }
     if (m.phase == Paged::Convert) {
@@ -1182,6 +1704,38 @@ bool ReportOximetryArchive::poll_media(uint32_t now, const NightLookup &nights) 
         else return s.pages.poll();
         return true;
     }
+    if (m.phase == Paged::Correct) {
+        const auto day = m.clock_days.nearest(m.correction_cursor.valid() ?
+            m.correction_cursor.epoch_days()+1 : INT32_MIN, true);
+        if (!day.valid()) {
+            if (!m.clock_append) m.clock_days = {};
+            if (!m.save_basis(s, generation_, m.clock_append ? Paged::Listing : Paged::ClockYear)) return retry();
+            return true;
+        }
+        const auto y = civil_year(day.epoch_days());
+        const auto selected = m.select_clock_page(s, y, generation_);
+        if (selected == Read::Failed) return retry();
+        if (selected != Read::Done) return selected == Read::Progress;
+        auto d = day;
+        do {
+            m.page->corrections[ClockPage::month_of(d)] = m.draft->clock_input ? m.draft->clock_input : 1;
+            m.correction_cursor = d;
+            d = m.clock_days.nearest(d.epoch_days()+1, true);
+        } while (d.valid() && civil_year(d.epoch_days()) == y);
+        m.stage_page(Paged::Correct);
+        return true;
+    }
+
+    if (m.phase == Paged::StartMonth) {
+        const auto &month = m.walk.completed_month();
+        const auto selected = m.select_clock_page(s, civil_year(month.date().epoch_days()), generation_);
+        if (selected == Read::Failed) return retry();
+        if (selected != Read::Done) return selected == Read::Progress;
+        if (!start_month(s.pages, m.writes, m.ranges, month, m.page->evidence(month.date()), s.clock, m.identity))
+            return retry();
+        m.phase = Paged::Install;
+        return true;
+    }
     if (m.phase == Paged::Install) {
         if (month_) return poll_month(now, nights);
         if (month_result_ != MonthResult::Committed) return retry();
@@ -1204,7 +1758,7 @@ bool ReportOximetryArchive::poll_media(uint32_t now, const NightLookup &nights) 
             uint64_t witness;
             uint32_t count;
             const bool decoded = bytes && m.part->open(*bytes, witness, count);
-            auto &group = s.groups.at(m.walk.clock_group());
+            auto &group = m.page->groups.at(m.walk.clock_group());
             if (decoded && m.walk.clock_part() < group.prior_parts) {
                 m.prior_part = m.part;
                 group.cached_witness += witness;
@@ -1230,7 +1784,7 @@ bool ReportOximetryArchive::poll_media(uint32_t now, const NightLookup &nights) 
     }
     if (m.part) {
         const auto &path = m.walk.clock_group();
-        auto &g = s.groups.try_emplace(path, s.name).first->second;
+        auto &g = m.page->groups.at(path);
         if (!m.part_observed) {
             ReportCalendarDays listed;
             int64_t first = INT64_MAX;
@@ -1289,32 +1843,41 @@ bool ReportOximetryArchive::poll_media(uint32_t now, const NightLookup &nights) 
         m.part.reset();
     }
     files_.reset();
+    if (const auto day = m.walk.selecting_month(); day.valid()) {
+        const auto selected = m.select_clock_page(s, civil_year(day.epoch_days()), generation_);
+        if (selected == Read::Failed) return retry();
+        if (selected != Read::Done) return selected == Read::Progress;
+    }
     using Result = ReportOximetryListing::Result;
     switch (m.walk.next(*scan_, std::max(uint32_t(1), generation_), scan_ticket_, files_, index_, past_)) {
     case Result::Busy: return false;
     case Result::Progress: return true;
     case Result::Failed: return retry();
-    case Result::ClocksVerified:
-        for (auto &[path, group] : s.groups) if (group.prior_parts) {
+    case Result::ClocksVerified: {
+        if (m.checking_clock_listing && !m.clock_append) {
+            m.phase = Paged::ClockYear;
+            return true;
+        }
+        auto &page = *m.page;
+        for (auto &[path, group] : page.groups) if (group.prior_parts) {
             if (group.prior_parts > group.parts || group.prior_witness != group.cached_witness) {
-                s.replaced.include(group.prior_bounds);
-                s.replaced.include(group.bounds);
+                page.replaced.include(group.prior_bounds);
+                page.replaced.include(group.bounds);
             }
             group.prior_parts = 0;
         }
         if (!m.clock_append) {
-            for (auto it = s.groups.begin(); it != s.groups.end();) {
+            for (auto it = page.groups.begin(); it != page.groups.end();) {
                 if (it->second.seen) { ++it; continue; }
-                s.replaced.include(it->second.bounds);
-                it = s.groups.erase(it);
-                s.clock_changed = true;
+                page.replaced.include(it->second.bounds);
+                page.slots.erase(it->first);
+                it = page.groups.erase(it);
+                page.clock_changed = true;
             }
         }
-        s.refresh_identity(*m.identity);
-        if (s.clock_changed) {
-            m.refresh_view_identity(s, (preparing_ ? preparing_ : published_).get());
-            m.reset_export();
-            if (s.replaced.latest) {
+        if (page.clock_changed) {
+            if (!m.replace_votes(s)) return retry();
+            if (page.replaced.latest) {
                 for (const auto &[first, ref] : s.months) {
                     for (auto bits = ref.ring_days; bits; bits &= bits-1) {
                         const auto i = __builtin_ctz(bits);
@@ -1323,18 +1886,16 @@ bool ReportOximetryArchive::poll_media(uint32_t now, const NightLookup &nights) 
                         char name[9]{};
                         date.format_yyyymmdd(name, sizeof(name));
                         const uint64_t id = strtoul(name, nullptr, 10) * UINT64_C(1000000);
-                        if ((s.replaced.first_id <= id+235959 && s.replaced.last_id >= id) ||
+                        if ((page.replaced.first_id <= id+235959 && page.replaced.last_id >= id) ||
                             (ref.unlisted_days & (uint32_t(1) << i))) m.clock_days.set(date, true);
                     }
                 }
             }
-            for (auto d = m.clock_days.nearest(INT32_MIN, true); d.valid();
-                 d = m.clock_days.nearest(d.epoch_days()+1, true))
-                s.corrections[s.month_of(d)] = s.clock_input ? s.clock_input : 1;
-            if (!m.clock_append) m.clock_days = {}; // The source walk visits these months next.
-            if (!m.save_basis(s, generation_)) return retry();
-        }
+            m.correction_cursor = {};
+            m.stage_page(Paged::Correct);
+        } else if (!m.clock_append) m.phase = Paged::ClockYear;
         return true;
+    }
     case Result::End: {
         if (!s.verified && !*m.work.directory_day && !*m.work.clock_file) {
             s.verified = true;
@@ -1354,14 +1915,13 @@ bool ReportOximetryArchive::poll_media(uint32_t now, const NightLookup &nights) 
             return true;
         }
         m.collect_days();
+        m.release_routing();
         m.phase = Paged::Ready;
         return true;
     }
     case Result::Batch:
         if (m.walk.completed_month().files()) {
-            if (!start_month(s.pages, m.writes, m.ranges, m.walk.completed_month(),
-                             s.evidence(m.walk.completed_month().date()), s.clock, m.identity)) return retry();
-            m.phase = Paged::Install;
+            m.phase = Paged::StartMonth;
         } else {
             if (index_ != past_) {
                 m.part_start = index_;
