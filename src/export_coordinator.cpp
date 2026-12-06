@@ -90,7 +90,19 @@ void ExportCoordinator::record_request(
     if (full_sync) state.backfill_queued_generation = status.config_generation;
 }
 
-bool ExportCoordinator::request(const ExportRequest &work) {
+const char *ExportCoordinator::reconcile_block_reason() {
+    return storage_export_current_epoch_seconds_or_zero() ? nullptr : "device clock is not synchronized";
+}
+
+bool ExportCoordinator::request(const ExportRequest &work, const char **error) {
+    if (error) *error = nullptr;
+    if (work.operation == ExportOperation::Reconcile) {
+        if (const char *reason = reconcile_block_reason()) {
+            if (error) *error = reason;
+            return false;
+        }
+    }
+
     if (!task_) return false;
 
     const auto current = control_snapshot();
@@ -374,6 +386,13 @@ void ExportCoordinator::poll_idle_backfill(
         }
         oximetry_inbox_ = {};
     }
+
+    const uint64_t now_epoch = storage_export_current_epoch_seconds_or_zero();
+    if (!now_epoch) {
+        idle_backfill_due_ms_ = 0;
+        return;
+    }
+
     for (const auto id : status.order) {
         if (!status.endpoint(id).configured) schedule(id).backfill_queued_generation = 0;
         if (!check_settled(id, status)) {
@@ -394,7 +413,7 @@ void ExportCoordinator::poll_idle_backfill(
             schedule(id).backfill_queued_generation != current.config_generation;
         const bool reconcile = current.oximetry_generation &&
             (oximetry_generation_ != current.oximetry_generation ||
-             (current.oximetry_deadline && storage_export_current_epoch_seconds_or_zero() >= current.oximetry_deadline));
+             (current.oximetry_deadline && now_epoch >= current.oximetry_deadline));
         const bool supplement = !ready && current.oximetry_generation &&
             current.ready() && current.backfill_ready() && (reconcile || pending_oximetry_.pending);
         if ((!ready && !supplement) || busy) continue;

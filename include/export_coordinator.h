@@ -38,7 +38,8 @@ public:
     ExportSleepHqStatusSnapshot sleephq_snapshot() const;
 
     // external requests
-    bool request(const ExportRequest &request);
+    static const char *reconcile_block_reason();
+    bool request(const ExportRequest &request, const char **error = nullptr);
     bool request_sync();
     void storage_returned();
     void rearm_idle_backfill(ExportEndpoint endpoint);

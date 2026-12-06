@@ -30,6 +30,8 @@ void append_smb_sync_json(LargeTextBuffer &json,
     json_add_bool(json, "pending", status.pending);
     json_add_bool(json, "last_run_verify", status.last_run_verify);
     json_add_bool(json, "last_run_reconcile", status.last_run_reconcile);
+    if (const char *reason = ExportCoordinator::reconcile_block_reason())
+        json_add_string(json, "verify_unavailable", reason);
     json_add_string(json, "pending_reason", status.pending_reason);
     json_add_string(json, "error", status.last_error);
     json_add_string(json, "current_path", status.current_path);
@@ -235,10 +237,12 @@ void ExportHttpController::send_smb_sync_verify(
         return;
     }
 
+    const char *error = nullptr;
     if (!coordinator_->request(
-            {ExportEndpoint::Smb, ExportOperation::Reconcile, ExportReason::Manual})) {
-        request->send(409, "application/json",
-                      "{\"ok\":false,\"error\":\"sync_not_ready\"}");
+            {ExportEndpoint::Smb, ExportOperation::Reconcile, ExportReason::Manual}, &error)) {
+        auto response = http_json_error_response(409, error ? error : "sync_not_ready");
+        if (response) request->send(response.release());
+        else request->send(503);
         return;
     }
 
