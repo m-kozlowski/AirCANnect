@@ -74,7 +74,7 @@ public:
 
     void begin(StorageReadPort &read, StorageRangeWritePort &range,
                StorageAtomicWritePort &atomic, StorageScanPort &scan);
-    bool start(SummaryObservation observation);
+    bool start(const SummaryObservation &observation);
     bool poll();
     void forget_media();
     const SummaryArchiveStatus &status() const;

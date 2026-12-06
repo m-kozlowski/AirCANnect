@@ -128,6 +128,7 @@ struct ReportTaskFailure {
 struct ReportTaskDiagnosticSnapshot {
     SummaryArchiveStatus summary_archive;
     uint32_t summary_archive_drops = 0;
+    uint32_t summary_archive_retries = 0;
     ReportDateRepairStatus date_repair;
     ReportTaskWaitReason date_repair_wait_reason = ReportTaskWaitReason::None;
     uint32_t date_repair_request_generation = 0;

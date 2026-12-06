@@ -1681,7 +1681,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
             catalog_load_pending || store_catalog_load_pending || layout_retry_at_ms ||
             catalog_store.cleanup_pending() || capture_sources_pending || capture_build.valid() ||
             status_pending || presentation_pending ||
-            !generation_cleanup.settled() || summary_archive.status().active || originals_dirty.load() ||
+            !generation_cleanup.settled() || !archiving_summary.device_serial.empty() || originals_dirty.load() ||
             oximetry_archive.scan_pending() || oximetry_archive.tracks_pending() ||
             (spool_availability_needed && activity.supports_as11_spools && activity.as11_rpc_available))
             return false;
@@ -3323,6 +3323,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         ReportTaskDiagnosticSnapshot out;
         out.summary_archive = summary_archive.status();
         out.summary_archive_drops = summary_archive_drops.load();
+        out.summary_archive_retries = summary_archive_retries;
         out.date_repair = date_repair.status();
         out.date_repair_wait_reason = date_repair.active()
             ? date_repair_wait_reason() : ReportTaskWaitReason::None;
@@ -3486,6 +3487,13 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         unlock();
     }
 
+    void forget_summary_media() {
+        if (!archiving_summary.device_serial.empty()) ++summary_archive_drops;
+        archiving_summary = {};
+        summary_retry_attempt = 0;
+        summary_archive.forget_media();
+    }
+
     bool poll_storage_pause(uint32_t now_ms) {
         if (!storage_pause_started) {
             if (!lock(0)) return true;
@@ -3548,8 +3556,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
             mount_work_reviewed = false;
             capture_sources.forget_media();
             summary_acquisition.cancel();
-            if (summary_archive.status().active) ++summary_archive_drops;
-            summary_archive.forget_media();
+            forget_summary_media();
             spool_availability_probe.cancel();
             store_catalog_loader.cancel();
             store_catalog_loader.reset();
@@ -3803,6 +3810,10 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
     SummaryArchive summary_archive;
     SummaryObservation pending_summary[2];
     size_t pending_summary_count = 0;
+    SummaryObservation archiving_summary;
+    uint32_t summary_archive_retries = 0;
+    uint32_t summary_retry_at = 0;
+    uint8_t summary_retry_attempt = 0;
     std::atomic<uint32_t> summary_archive_drops{0};
     bool summary_media_available = false;
     bool saved_summary_checked = false;
@@ -4142,6 +4153,7 @@ void ReportTask::publish_capture_session(const EdfSessionMetadata &metadata) {
 bool ReportTask::publish_summary_observation(SummaryObservation observation) {
     if (!runtime_ || !runtime_->initialized) return false;
     if ((!observation.payload && !observation.empty_payload) || observation.device_serial.empty() ||
+        (observation.payload && observation.payload->size() > AC_REPORT_MAX_PAYLOAD_BYTES) ||
         runtime_->storage_suspend_requested.load() || !runtime_->lock(0)) {
         ++runtime_->summary_archive_drops;
         runtime_->wake(Runtime::Status);
@@ -4633,8 +4645,7 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
         runtime.oximetry_clock_catalog_ready = false;
         runtime.oximetry_archive.reset();
         runtime.originals_dirty.store(true);
-        if (runtime.summary_archive.status().active) ++runtime.summary_archive_drops;
-        runtime.summary_archive.forget_media();
+        runtime.forget_summary_media();
     }
     runtime.summary_media_available = summary_media_available;
 
@@ -4643,8 +4654,8 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
     if (summary_media_available &&
         !runtime.activity.therapy_active && !runtime.activity.realtime_stream_active &&
         !runtime.activity.ota_install_active) {
-        if (!runtime.summary_archive.status().active && runtime.lock(0)) {
-            SummaryObservation observation;
+        auto &observation = runtime.archiving_summary;
+        if (observation.device_serial.empty() && runtime.lock(0)) {
             if (runtime.pending_summary_count) {
                 observation = std::move(runtime.pending_summary[0]);
                 runtime.pending_summary[0] = std::move(runtime.pending_summary[1]);
@@ -4652,15 +4663,23 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                 --runtime.pending_summary_count;
             }
             runtime.unlock();
-            if (!observation.device_serial.empty() &&
-                !runtime.summary_archive.start(std::move(observation)))
-                ++runtime.summary_archive_drops;
         }
+
+        bool failed = false;
+        if (!runtime.summary_archive.status().active && !observation.device_serial.empty() &&
+            (!runtime.summary_retry_attempt || deadline_due(now_ms, runtime.summary_retry_at)))
+            failed = !runtime.summary_archive.start(observation);
+
         const bool archive_active = runtime.summary_archive.status().active;
         worked = runtime.summary_archive.poll() || worked;
-#ifdef ARDUINO
         const auto &archive = runtime.summary_archive.status();
         if (archive_active && !archive.active) {
+            failed = archive.error[0] != '\0';
+            if (!failed) {
+                observation = {};
+                runtime.summary_retry_attempt = 0;
+            }
+#ifdef ARDUINO
             char from[32] = "--";
             format_utc_iso8601_ms(archive.from_ms, from, sizeof(from));
 
@@ -4675,10 +4694,14 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                       static_cast<unsigned>(archive.changed),
                       archive.recovery_reason[0] ? archive.recovery_reason : "--",
                       archive.error[0] ? archive.error : "--");
-        }
-#else
-        (void)archive_active;
 #endif
+        }
+        if (failed) {
+            ++runtime.summary_archive_retries;
+            runtime.summary_retry_at = now_ms + retry_delay(runtime.summary_retry_attempt);
+            advance_retry(runtime.summary_retry_attempt);
+            worked = true;
+        }
     }
 
     // A committed repair journal owns report files across reboot. No catalog
@@ -5438,6 +5461,8 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                 break;
             }
             runtime.unlock();
+            if (!queued_session_summary && runtime.archiving_summary.reason == SummaryFetchReason::PostTherapy)
+                queued_session_summary = runtime.archiving_summary.payload;
         }
 
         // Keep the Summary request identity when renewing a queued publication.

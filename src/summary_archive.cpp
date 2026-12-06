@@ -255,7 +255,7 @@ struct SummaryArchive::Impl {
         return true;
     }
 
-    bool start(SummaryObservation value) {
+    bool start(const SummaryObservation &value) {
         if (!read || status.active || (!value.payload && !value.empty_payload) ||
             value.device_serial.empty()) return false;
         if (value.payload && value.payload->size() > AC_REPORT_MAX_PAYLOAD_BYTES) return false;
@@ -269,7 +269,7 @@ struct SummaryArchive::Impl {
             sequence = end = cursor = replay_sequence = 0;
         }
 
-        observation = std::move(value);
+        observation = value;
         const size_t records = loaded ? status.records : 0;
         status = {};
         status.active = true;
@@ -647,8 +647,11 @@ struct SummaryArchive::Impl {
 
         end += output->size();
         ++sequence;
-        for (auto day = next.lower_bound(0); day != next.end(); ++day)
-            known_days[day->first] = day->second;
+        // The head is already durable. Transfer prepared nodes without allocating.
+        status.records = next.size();
+        next.erase(next.begin(), next.lower_bound(0));
+        known_days.merge(next);
+        for (const auto &day : next) known_days.find(day.first)->second = day.second;
 
         blobs.merge(added);
         added.clear();
@@ -657,7 +660,6 @@ struct SummaryArchive::Impl {
         status.active = false;
         status.sequence = sequence;
         status.committed_bytes = end;
-        status.records = next.size();
         next.clear();
         phase = Phase::Idle;
         return true;
@@ -686,11 +688,11 @@ void SummaryArchive::begin(StorageReadPort &read, StorageRangeWritePort &range,
     impl_->head_loader.begin(read);
 }
 
-bool SummaryArchive::start(SummaryObservation observation) {
+bool SummaryArchive::start(const SummaryObservation &observation) {
     if (!impl_) return false;
 
     try {
-        return impl_->start(std::move(observation));
+        return impl_->start(observation);
     } catch (const std::bad_alloc &) {
         impl_->fail("summary_archive_memory");
         return false;
