@@ -8,8 +8,12 @@ namespace aircannect {
 
 class LargeJsonAllocator final : public ArduinoJson::Allocator {
 public:
+    bool allocation_failed() const { return failed_; }
+
     void *allocate(size_t size) override {
-        return Memory::alloc_large(size, false);
+        auto *p = Memory::alloc_large(size, false);
+        if (size && !p) failed_ = true;
+        return p;
     }
 
     void deallocate(void *pointer) override {
@@ -17,8 +21,13 @@ public:
     }
 
     void *reallocate(void *pointer, size_t size) override {
-        return Memory::realloc_large(pointer, size, false);
+        auto *p = Memory::realloc_large(pointer, size, false);
+        if (size && !p) failed_ = true;
+        return p;
     }
+
+private:
+    bool failed_ = false;
 };
 
 }  // namespace aircannect

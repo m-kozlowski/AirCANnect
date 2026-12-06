@@ -1681,7 +1681,8 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
             catalog_load_pending || store_catalog_load_pending || layout_retry_at_ms ||
             catalog_store.cleanup_pending() || capture_sources_pending || capture_build.valid() ||
             status_pending || presentation_pending ||
-            !generation_cleanup.settled() || !archiving_summary.device_serial.empty() || originals_dirty.load() ||
+            !generation_cleanup.settled() || !archiving_summary.device_serial.empty() ||
+            summary_archive.status().active || summary_retry_attempt || originals_dirty.load() ||
             oximetry_archive.scan_pending() || oximetry_archive.tracks_pending() ||
             (spool_availability_needed && activity.supports_as11_spools && activity.as11_rpc_available))
             return false;
@@ -3324,6 +3325,8 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         out.summary_archive = summary_archive.status();
         out.summary_archive_drops = summary_archive_drops.load();
         out.summary_archive_retries = summary_archive_retries;
+        out.summary_permanent_drops = summary_permanent_drops;
+        copy_cstr(out.summary_last_rejection, sizeof(out.summary_last_rejection), summary_last_rejection);
         out.date_repair = date_repair.status();
         out.date_repair_wait_reason = date_repair.active()
             ? date_repair_wait_reason() : ReportTaskWaitReason::None;
@@ -3485,6 +3488,13 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         published_completion = night;
         status_pending = false;
         unlock();
+    }
+
+    void reject_summary(const char *reason) {
+        copy_cstr(summary_last_rejection, sizeof(summary_last_rejection), reason);
+        ++summary_permanent_drops;
+        ++summary_archive_drops;
+        archiving_summary = {};
     }
 
     void forget_summary_media() {
@@ -3811,6 +3821,9 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
     SummaryObservation pending_summary[2];
     size_t pending_summary_count = 0;
     SummaryObservation archiving_summary;
+    uint32_t summary_permanent_drops = 0;
+    char summary_last_rejection[AC_STORAGE_ERROR_MAX] = {};
+
     uint32_t summary_archive_retries = 0;
     uint32_t summary_retry_at = 0;
     uint8_t summary_retry_attempt = 0;
@@ -4150,26 +4163,31 @@ void ReportTask::publish_capture_session(const EdfSessionMetadata &metadata) {
     if (runtime_) runtime_->publish_capture_session(metadata);
 }
 
-bool ReportTask::publish_summary_observation(SummaryObservation observation) {
-    if (!runtime_ || !runtime_->initialized) return false;
-    if ((!observation.payload && !observation.empty_payload) || observation.device_serial.empty() ||
-        (observation.payload && observation.payload->size() > AC_REPORT_MAX_PAYLOAD_BYTES) ||
-        runtime_->storage_suspend_requested.load() || !runtime_->lock(0)) {
+const char *ReportTask::publish_summary_observation(SummaryObservation observation) {
+    if (!runtime_ || !runtime_->initialized) return "report_not_ready";
+    const char *reason = nullptr;
+    if (observation.device_serial.empty()) reason = "missing_serial";
+    else if (!observation.payload && !observation.empty_payload) reason = "missing_payload";
+    else if (observation.payload && observation.payload->size() > AC_REPORT_MAX_PAYLOAD_BYTES) reason = "payload_limit";
+    else if (runtime_->storage_suspend_requested.load()) reason = "storage_suspended";
+    else if (!runtime_->lock(0)) reason = "report_busy";
+
+    if (reason) {
         ++runtime_->summary_archive_drops;
         runtime_->wake(Runtime::Status);
-        return false;
+        return reason;
     }
 
     if (runtime_->pending_summary_count == 2) {
         runtime_->unlock();
         ++runtime_->summary_archive_drops;
         runtime_->wake(Runtime::Status);
-        return false;
+        return "queue_full";
     }
     runtime_->pending_summary[runtime_->pending_summary_count++] = std::move(observation);
     runtime_->unlock();
     runtime_->wake(Runtime::Summary);
-    return true;
+    return nullptr;
 }
 
 bool ReportTask::fallback_cleanup_allowed() const {
@@ -4665,21 +4683,34 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
             runtime.unlock();
         }
 
-        bool failed = false;
-        if (!runtime.summary_archive.status().active && !observation.device_serial.empty() &&
-            (!runtime.summary_retry_attempt || deadline_due(now_ms, runtime.summary_retry_at)))
-            failed = !(runtime.summary_retry_attempt ? runtime.summary_archive.retry(observation)
-                                                      : runtime.summary_archive.start(observation));
-
-        const bool archive_active = runtime.summary_archive.status().active;
-        worked = runtime.summary_archive.poll() || worked;
-        const auto &archive = runtime.summary_archive.status();
-        if (archive_active && !archive.active) {
-            failed = archive.error[0] != '\0';
-            if (!failed) {
-                observation = {};
-                runtime.summary_retry_attempt = 0;
+        if (!observation.device_serial.empty()) {
+            if (const char *blocked = runtime.summary_archive.blocked_reason(observation.device_serial)) {
+                runtime.reject_summary(blocked);
+                worked = true;
             }
+        }
+
+        bool failed = false;
+        const auto &archive = runtime.summary_archive.status();
+        if (!archive.active && (!runtime.summary_retry_attempt || deadline_due(now_ms, runtime.summary_retry_at))) {
+            if (!observation.device_serial.empty())
+                failed = !runtime.summary_archive.start(observation);
+            else if (runtime.summary_retry_attempt && archive.committed)
+                failed = !runtime.summary_archive.resume_index();
+        }
+
+        const bool archive_active = archive.active;
+        const bool was_committed = archive.committed;
+        worked = runtime.summary_archive.poll() || worked;
+        if (!was_committed && archive.committed) {
+            observation = {};
+            runtime.summary_retry_attempt = 0;
+        }
+        if (archive_active && !archive.active) {
+            failed = archive.error[0] && archive.failure == SummaryArchiveFailure::Retryable;
+            if (!failed) runtime.summary_retry_attempt = 0;
+            if (archive.error[0] && !failed && !archive.committed)
+                runtime.reject_summary(archive.error);
 #ifdef ARDUINO
             char from[32] = "--";
             format_utc_iso8601_ms(archive.from_ms, from, sizeof(from));

@@ -50,8 +50,14 @@ struct SummaryObservation {
     bool empty_payload = false;
 };
 
+enum class SummaryArchiveFailure : uint8_t { Retryable, Observation, Archive };
+
 struct SummaryArchiveStatus {
     bool active = false;
+    bool committed = false;
+    SummaryArchiveFailure failure = SummaryArchiveFailure::Retryable;
+    size_t blocked_archives = 0;
+    const char *last_block_reason = nullptr;
     SummaryFetchReason reason = SummaryFetchReason::Unspecified;
     int64_t from_ms = 0;
     uint32_t segment = 0;
@@ -77,7 +83,8 @@ public:
     void begin(StorageReadPort &read, StorageRangeWritePort &range,
                StorageAtomicWritePort &atomic, StorageScanPort &scan);
     bool start(const SummaryObservation &observation);
-    bool retry(const SummaryObservation &observation);
+    bool resume_index();
+    const char *blocked_reason(const std::string &serial) const;
     bool poll();
     void forget_media();
     const SummaryArchiveStatus &status() const;

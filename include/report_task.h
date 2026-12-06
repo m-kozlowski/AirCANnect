@@ -129,6 +129,8 @@ struct ReportTaskDiagnosticSnapshot {
     SummaryArchiveStatus summary_archive;
     uint32_t summary_archive_drops = 0;
     uint32_t summary_archive_retries = 0;
+    uint32_t summary_permanent_drops = 0;
+    char summary_last_rejection[AC_STORAGE_ERROR_MAX] = {};
     ReportDateRepairStatus date_repair;
     ReportTaskWaitReason date_repair_wait_reason = ReportTaskWaitReason::None;
     uint32_t date_repair_request_generation = 0;
@@ -318,7 +320,8 @@ public:
         const ReportSourceChange &change);
     void publish_activity(const ActivitySnapshot &activity);
     void publish_capture_session(const EdfSessionMetadata &metadata);
-    bool publish_summary_observation(SummaryObservation observation);
+    // Null on admission, otherwise a stable diagnostic reason.
+    const char *publish_summary_observation(SummaryObservation observation);
 
     ReportTaskControlSnapshot control_snapshot() const;
     bool fallback_cleanup_allowed() const;

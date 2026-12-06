@@ -87,13 +87,13 @@ bool decode_digest(JsonVariantConst value, Digest &out) {
 }
 
 const char *metadata_error(const JsonDocument &doc, const std::string &serial, uint64_t base) {
-    if (doc["device"] != serial.c_str() || !doc["base"].is<uint64_t>() ||
-        doc["base"].as<uint64_t>() != base || !doc["new"].is<JsonArrayConst>() ||
-        !doc["put"].is<JsonArrayConst>()) return "summary_archive_metadata_invalid";
-
     const unsigned format = doc["format"] | 1U;
     if ((!doc["format"].isNull() && !doc["format"].is<unsigned>()) || (format != 1 && format != 2))
         return "summary_archive_format_unsupported";
+
+    if (doc["device"] != serial.c_str() || !doc["base"].is<uint64_t>() ||
+        doc["base"].as<uint64_t>() != base || !doc["new"].is<JsonArrayConst>() ||
+        !doc["put"].is<JsonArrayConst>()) return "summary_archive_metadata_invalid";
     return (format == 1 ? doc["remove"] : doc["days"]).is<JsonArrayConst>()
         ? nullptr : "summary_archive_metadata_invalid";
 }
@@ -104,13 +104,11 @@ bool blob_entry(JsonArrayConst item, size_t raw_size, Digest &key) {
         item[2].is<uint32_t>() && offset <= raw_size && item[2].as<uint32_t>() <= raw_size-offset;
 }
 
-Digest mapping_digest(const DayMap &mapping) {
+bool mapping_digest(const DayMap &mapping, Digest &out) {
     ReportSpoolBuffer bytes;
     constexpr size_t ROW_SIZE = 36;
-    if (mapping.size() > bytes.max_size() / ROW_SIZE ||
-        !bytes.reserve_capacity(mapping.size() * ROW_SIZE)) {
-        throw std::bad_alloc();
-    }
+    if (mapping.size() > bytes.max_size() / ROW_SIZE) return false;
+    if (!bytes.reserve_capacity(mapping.size() * ROW_SIZE)) throw std::bad_alloc();
 
     for (const auto &entry : mapping) {
         uint8_t row[ROW_SIZE];
@@ -118,7 +116,8 @@ Digest mapping_digest(const DayMap &mapping) {
         memcpy(row + 4, entry.second.data(), entry.second.size());
         if (!bytes.append(row, sizeof(row))) throw std::bad_alloc();
     }
-    return digest(bytes.data(), bytes.size());
+    out = digest(bytes.data(), bytes.size());
+    return true;
 }
 
 void encode_clock(JsonObject target, const SummaryClockObservation &clock) {
@@ -155,7 +154,7 @@ struct SummaryArchive::Impl {
     using IndexResult = SummaryIndexPages::Result;
     uint32_t index_revision = 0;
     uint64_t saved_cursor = 0, saved_sequence = 0;
-    bool checking_tip = false, journal_saved = false;
+    bool checking_tip = false;
     BlobMap searching;
     ArchiveMap<int32_t, SummaryIndexedRecord> updates;
     int32_t next_page_day = 0;
@@ -174,6 +173,7 @@ struct SummaryArchive::Impl {
     size_t requested_bytes = 0;
     Phase phase = Phase::Idle;
     SummaryArchiveStatus status;
+    ArchiveMap<std::string, const char *> blocked;
 
     // At most one targeted verification publishes a negative result at a time.
     // Re-select the row after any in-flight observation has finished.
@@ -312,7 +312,11 @@ struct SummaryArchive::Impl {
         if (read && (phase == Phase::Header || phase == Phase::Body)) read->release_handle();
     }
 
-    bool fail(const char *error) {
+    bool fail(const char *error, SummaryArchiveFailure scope = SummaryArchiveFailure::Retryable) {
+        if (scope == SummaryArchiveFailure::Archive)
+            status.last_block_reason = blocked.emplace(serial, error).first->second;
+        status.failure = scope;
+        status.blocked_archives = blocked.size();
         copy_cstr(status.error, sizeof(status.error), error);
         cancel();
         status.active = false;
@@ -339,7 +343,7 @@ struct SummaryArchive::Impl {
         searching.clear();
         saved_cursor = saved_sequence = 0;
         next_page_day = 0;
-        staging = checking_tip = journal_saved = false;
+        staging = checking_tip = false;
         next.clear();
         decltype(slices){}.swap(slices);
         blobs.clear();
@@ -352,9 +356,7 @@ struct SummaryArchive::Impl {
 
     void enter_part(uint32_t number) {
         auto current = std::move(observation);
-        const bool durable = journal_saved;
         forget();
-        journal_saved = durable;
         observation = std::move(current);
         gap = finish_part = short_journal = false;
         damage[0] = 0;
@@ -368,6 +370,13 @@ struct SummaryArchive::Impl {
         phase = Phase::Head;
     }
 
+    bool await_new_observation(const char *reason) {
+        // Index recovery cannot create a journal or a continuation without source bytes.
+        forget();
+        copy_cstr(status.recovery_reason, sizeof(status.recovery_reason), reason);
+        return true;
+    }
+
     bool next_part(const char *reason) {
         auto &part = parts[segment];
         part = pages.checkpoint();
@@ -377,8 +386,9 @@ struct SummaryArchive::Impl {
             enter_part(following->first);
             return true;
         }
+        if (status.committed && reason) return await_new_observation(reason);
         if (!reason || observation.device_serial.empty()) return fail("summary_archive_no_observation");
-        if (segment == UINT32_MAX) return fail("summary_archive_segment_limit");
+        if (segment == UINT32_MAX) return fail("summary_archive_segment_limit", SummaryArchiveFailure::Archive);
         copy_cstr(recovery_reason, sizeof(recovery_reason), reason);
         parts.try_emplace(segment + 1);
         enter_part(segment + 1);
@@ -507,9 +517,10 @@ struct SummaryArchive::Impl {
         return true;
     }
 
-    bool start(const SummaryObservation &value) {
-        if (!read || status.active || (!value.payload && !value.empty_payload) ||
+    bool start(const SummaryObservation &value, bool index_only = false) {
+        if (!read || status.active || (!index_only && !value.payload && !value.empty_payload) ||
             value.device_serial.empty()) return false;
+        if (blocked.count(value.device_serial)) return false;
         if (value.payload && value.payload->size() > AC_REPORT_MAX_PAYLOAD_BYTES) return false;
 
         if (!loaded || serial != value.device_serial) {
@@ -529,7 +540,11 @@ struct SummaryArchive::Impl {
         observation = value;
         const size_t records = loaded ? status.records : 0;
         const auto damaged = status.damaged_records;
+        const auto last_block = status.last_block_reason;
         status = {};
+        status.last_block_reason = last_block;
+        status.committed = index_only;
+        status.blocked_archives = blocked.size();
         status.damaged_records = damaged;
         status.active = true;
         status.reason = observation.reason;
@@ -611,10 +626,8 @@ struct SummaryArchive::Impl {
 
     bool rebuild_index() {
         auto current = std::move(observation);
-        const bool durable = journal_saved;
         forget();
         status.active = true;
-        journal_saved = durable;
         observation = std::move(current);
         pages.bind(path + ".index", {}, generation);
         cursor = replay_sequence = 0;
@@ -643,12 +656,11 @@ struct SummaryArchive::Impl {
             return;
         }
         loaded = true;
-        if (journal_saved) {
+        if (status.committed) {
             if (suspect) {
                 suspect->write_failed = false;
                 suspect->step = Damage::Select;
             }
-            journal_saved = false;
             status.active = false;
             observation = {};
             phase = Phase::Idle;
@@ -681,6 +693,7 @@ struct SummaryArchive::Impl {
             return close_damaged_part("summary_archive_missing_head");
 
         head_loader.reset();
+        if (status.committed) return await_new_observation("summary_archive_missing_head");
         phase = Phase::Initialize;
         return true;
     }
@@ -770,7 +783,8 @@ struct SummaryArchive::Impl {
         if (decoded == DeserializationError::NoMemory) return fail("summary_archive_memory");
         if (decoded) return continue_segment("summary_archive_metadata_invalid");
         if (const auto *error = metadata_error(doc, serial, replay_sequence))
-            return !strcmp(error, "summary_archive_format_unsupported") ? fail(error) : continue_segment(error);
+            return !strcmp(error, "summary_archive_format_unsupported")
+                ? fail(error, SummaryArchiveFailure::Archive) : continue_segment(error);
 
         for (JsonArrayConst item : doc["new"].as<JsonArrayConst>()) {
             Digest key;
@@ -1014,12 +1028,20 @@ struct SummaryArchive::Impl {
             previous_day = day->first;
         }
 
-        doc["mapping"] = hex(mapping_digest(next));
+        Digest mapping;
+        if (!mapping_digest(next, mapping))
+            return fail("summary_archive_mapping_limit", SummaryArchiveFailure::Observation);
+        doc["mapping"] = hex(mapping);
         status.new_records = added.size();
         const size_t json_size = measureJson(doc);
         const size_t total = HEADER + raw.size() + json_size;
-        if (doc.overflowed() || total > MAX_FRAME || end > UINT32_MAX - total || sequence == UINT64_MAX)
-            return fail("summary_archive_capacity");
+        if (doc.overflowed()) {
+            if (allocator.allocation_failed()) return fail("summary_archive_memory");
+            return fail("summary_archive_encode", SummaryArchiveFailure::Observation);
+        }
+        if (total > MAX_FRAME) return fail("summary_archive_frame_limit", SummaryArchiveFailure::Observation);
+        if (end > UINT32_MAX - total) return fail("summary_archive_offset_limit", SummaryArchiveFailure::Archive);
+        if (sequence == UINT64_MAX) return fail("summary_archive_sequence_limit", SummaryArchiveFailure::Archive);
 
         auto bytes = LargeByteBuffer::allocate(total);
         if (!bytes) return fail("summary_archive_memory");
@@ -1031,7 +1053,7 @@ struct SummaryArchive::Impl {
         LittleEndian::put_le64(bytes->data() + 24, sequence + 1);
         if (raw.size()) memcpy(bytes->data() + HEADER, raw.data(), raw.size());
         if (serializeJson(doc, bytes->data() + HEADER + raw.size(), json_size) != json_size)
-            return fail("summary_archive_encode");
+            return fail("summary_archive_encode", SummaryArchiveFailure::Observation);
 
         output = LargeByteBuffer::freeze(std::move(bytes));
         // A newly closed session can need this response before its journal head is durable.
@@ -1109,7 +1131,7 @@ struct SummaryArchive::Impl {
         status.sequence = sequence;
         status.committed_bytes = end;
         next.clear();
-        journal_saved = true;
+        status.committed = true;
         cursor = end;
         replay_sequence = sequence;
         phase = Phase::UpdateIndex;
@@ -1178,13 +1200,22 @@ bool SummaryArchive::poll() {
     }
 }
 
-bool SummaryArchive::retry(const SummaryObservation &observation) {
-    // ReportTask retries the same admitted response. If only publication of
-    // its derived index failed, catch up without committing a second frame.
-    const bool saved = impl_ && impl_->journal_saved;
-    const bool accepted = start(observation);
-    if (impl_) impl_->journal_saved = saved;
-    return accepted;
+const char *SummaryArchive::blocked_reason(const std::string &serial) const {
+    if (!impl_) return nullptr;
+    const auto found = impl_->blocked.find(serial);
+    return found == impl_->blocked.end() ? nullptr : found->second;
+}
+
+bool SummaryArchive::resume_index() {
+    if (!impl_ || !impl_->status.committed || impl_->status.active) return false;
+    try {
+        SummaryObservation identity;
+        identity.device_serial = impl_->serial;
+        return impl_->start(identity, true);
+    } catch (const std::bad_alloc &) {
+        impl_->fail("summary_archive_memory");
+        return false;
+    }
 }
 
 void SummaryArchive::forget_media() {
@@ -1193,6 +1224,10 @@ void SummaryArchive::forget_media() {
         impl_->verify_buckets = 0;
         impl_->forget();
         impl_->parts.clear();
+        impl_->blocked.clear();
+        impl_->status.blocked_archives = 0;
+        impl_->status.last_block_reason = nullptr;
+        impl_->status.committed = false;
         impl_->repair_index = false;
         impl_->status.error[0] = '\0';
     }

@@ -586,10 +586,8 @@ static void observe_summary_transfer(void *, const ReportSpoolFetchCommand &comm
     observation.payload = LargeByteBuffer::copy_and_freeze(
         result->payload.data(), result->payload.size());
 
-    if (!report_task.publish_summary_observation(std::move(observation))) {
-        Log::logf(CAT_REPORT, LOG_WARN,
-                  "Summary archive observation not queued (identity, memory or storage admission)");
-    }
+    if (const char *reason = report_task.publish_summary_observation(std::move(observation)))
+        Log::logf(CAT_REPORT, LOG_WARN, "Summary archive observation not queued: %s", reason);
     observation = {};
 }
 
