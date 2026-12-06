@@ -682,7 +682,7 @@ struct NightCatalogRefreshRuntime {
         decltype(saved_days){}.swap(saved_days);
         verified_summary.reset();
         record_cursor.reset();
-        archive_day_damaged = false;
+        archive_unavailable = false;
         pending_session_summary.reset();
         previous_catalog.reset();
         layout_issues.reset();
@@ -773,6 +773,7 @@ struct NightCatalogRefreshRuntime {
         // Do not reuse a completed listing from builds that hashed STR offsets.
         uint64_t result = MonthInputListing::mix(2, MonthInputListing::mix(history_str_size, history_str_modified));
         result = MonthInputListing::mix(result, clock_context());
+        if (archive_unavailable) result = MonthInputListing::mix(result, 1);
         for (const auto &[day, month] : inputs->months) {
             uint64_t signature = month.signature;
             if (installed) {
@@ -921,7 +922,7 @@ struct NightCatalogRefreshRuntime {
     std::shared_ptr<SummaryArchive::Cursor> archive_cursor;
     std::shared_ptr<SummaryArchive::Cursor> record_cursor;
     std::shared_ptr<const LargeByteBuffer> verified_summary;
-    bool archive_day_damaged = false;
+    bool archive_unavailable = false;
     const SummaryArchive *archive_owner = nullptr;
     std::shared_ptr<const StorageScanSnapshot> archive_listing;
 
@@ -946,7 +947,7 @@ struct NightCatalogRefreshRuntime {
         if (result == SummaryArchive::VisitResult::Waiting) return result;
         if (archive_cursor->damaged) {
             // EDF, STR or a freshly fetched response may still supply this day.
-            archive_day_damaged = true;
+            archive_unavailable = true;
             cacheable_listing = false;
             result = SummaryArchive::VisitResult::Ready;
         }
@@ -954,7 +955,12 @@ struct NightCatalogRefreshRuntime {
             // A card with no observed Summary can still certify its EDF/STR
             // listing. The first committed Summary adds its own day evidence.
             const auto &archive = archive_owner->status();
-            if (archive.active || archive.error[0]) cacheable_listing = false;
+            // A blocked journal cannot contribute rows on this mount. Cache
+            // the other inputs without treating an unknown day as absent.
+            if (archive.error[0] && archive.failure == SummaryArchiveFailure::Archive)
+                archive_unavailable = true;
+            else if (archive.active || archive.error[0])
+                cacheable_listing = false;
             result = SummaryArchive::VisitResult::Ready;
         }
         verified_summary = std::move(archive_cursor->record_bytes);
@@ -3797,7 +3803,7 @@ bool NightCatalogRefreshService::poll() {
                     return true;
                 }
                 if (!runtime_->building_catalog->find(runtime_->target.sleep_day)) {
-                    if (runtime_->archive_day_damaged) {
+                    if (runtime_->archive_unavailable) {
                         fail("night_catalog_summary_unavailable");
                         return true;
                     }
