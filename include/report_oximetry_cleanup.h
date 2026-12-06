@@ -15,10 +15,10 @@ public:
                StorageReadPort &reads, StorageRangeWritePort &ranges,
                StorageAtomicWritePort &writes, StorageDeletePort &deletes, StoragePathPort &paths);
     bool poll(bool allowed, bool pressure, uint32_t now_ms);
-    bool active() const { return scan_.valid() || entries_ || delete_id_; }
+    bool active() const { return scan_.valid() || levels_[0].listing || entries_ || delete_id_; }
     bool deleting() const { return delete_id_ != 0 || remove_directory_.valid(); }
     bool settled() const {
-        return !active() && !deleting() && (!due_ || (originals_ && originals_->empty()));
+        return !active() && !deleting() && (!due_ || (publication_.version && publication_.empty));
     }
     void forget_media();
 
@@ -34,7 +34,13 @@ private:
     ReportOximetrySignalBuilder verifier_;
     StorageBoundedFileLoader manifest_reader_;
 
-    std::shared_ptr<const ReportOximetryCatalog> originals_;
+    ReportOximetryArchive::OriginalPublication publication_;
+    struct Level {
+        std::shared_ptr<const StorageScanSnapshot> listing;
+        size_t next = 0;
+    };
+    std::array<Level, 3> levels_; // years, months, days
+    size_t depth_ = 0;
     std::shared_ptr<const StorageScanSnapshot> entries_, contents_;
     OperationTicket scan_, remove_directory_;
     size_t cursor_ = 0;

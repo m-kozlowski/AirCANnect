@@ -1493,7 +1493,9 @@ void setup() {
         StorageService::stream_port(),
         StorageService::atomic_write_port(),
         StorageService::path_port(),
-        [] { return report_task.oximetry_originals(); },
+        [](std::string_view preference, std::string_view day, std::string_view after) {
+            return report_task.oximetry_export_day(preference, day, after);
+        },
         [](const char *ble_source_id) {
             OximetrySensorDevice known[AC_OXIMETRY_SENSOR_MAX_KNOWN];
             const auto count = oximetry_sensor_source.known_sensors(known, AC_OXIMETRY_SENSOR_MAX_KNOWN);
@@ -1659,7 +1661,7 @@ void setup() {
         Log::logf(CAT_BLE, LOG_ERROR,
                   "AS11 reconnect recovery failed to start\n");
     }
-    report_task.set_oximetry_catalog_consumer(OximetryCsv::publish_catalog);
+    report_task.set_oximetry_csv_consumer(OximetryCsv::convert_day);
     report_task.set_fallback_cleanup_request(ReportFallbackCleanup::request);
     if (!report_task.begin(StorageService::read_port(),
                            StorageService::atomic_write_port(),

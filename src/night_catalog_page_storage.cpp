@@ -614,10 +614,8 @@ bool NightCatalogPageStorage::stage_year() {
     }
 
     year_.months[month_ - 1] = ref;
-    const uint8_t slot = head_.slot(year_.year) == 1 ? 2 : 1;
     char path[AC_STORAGE_PATH_MAX];
-    if (!NightCatalogHead::year_path(year_.year, slot, path, sizeof(path)) ||
-        !draft_.select(year_.year, slot)) { fail(); return false; }
+    if (!draft_.prepare_year(head_, year_.year, path, sizeof(path))) { fail(); return false; }
 
     return schedule_write(path, year_.encode(), State::WriteYear);
 }

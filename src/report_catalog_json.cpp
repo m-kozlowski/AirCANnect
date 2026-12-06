@@ -56,12 +56,13 @@ uint64_t recording_identity(const ReportOximetryCatalog *oximetry) {
 
 std::shared_ptr<ReportCatalogJson> new_directory(
         std::shared_ptr<const ReportSignalStoreCatalog> store, uint32_t generation,
-        std::shared_ptr<const ReportOximetryCatalog> oximetry, const ReportCatalogJson *previous) {
+        std::shared_ptr<const ReportOximetryCatalog> oximetry, const ReportCatalogJson *previous,
+        uint64_t archive_revision = 0) {
     auto next = std::allocate_shared<ReportCatalogJson>(LargeAllocator<ReportCatalogJson>());
     next->store = std::move(store);
     next->oximetry = std::move(oximetry);
     next->generation = generation;
-    next->oximetry_identity = previous && next->oximetry == previous->oximetry
+    next->oximetry_identity = archive_revision ? archive_revision : previous && next->oximetry == previous->oximetry
         ? previous->oximetry_identity : recording_identity(next->oximetry.get());
     return next;
 }
@@ -153,11 +154,9 @@ void write_recording(JsonObject row, const ReportOximetryRecording &r) {
 
 }  // namespace
 
-const ReportOximetryRecording *ReportCatalogJson::recording(std::string_view source, std::string_view id,
-                                                           int64_t noon_s) const {
-    if (!oximetry) return nullptr;
-    const auto it = oximetry->find_slice(source, id, noon_s);
-    return it == oximetry->end() ? nullptr : &*it;
+std::shared_ptr<const ReportOximetryRecording> ReportCatalogJson::recording(
+        std::string_view source, std::string_view id, int64_t noon_s) const {
+    return oximetry ? oximetry->lease(oximetry->find_slice(source, id, noon_s)) : nullptr;
 }
 
 std::shared_ptr<const ReportCatalogJson> build_report_catalog_json(
@@ -183,13 +182,20 @@ std::shared_ptr<const ReportCatalogJson> build_report_catalog_json(
 std::shared_ptr<const ReportCatalogJson> build_paged_report_catalog_json(
     std::shared_ptr<const ReportCalendarDays> visible, std::shared_ptr<const ReportSignalStoreCatalog> store,
     uint32_t generation, std::shared_ptr<const ReportCatalogJson> previous,
-    std::shared_ptr<const ReportOximetryCatalog> oximetry) try {
+    std::shared_ptr<const ReportOximetryCatalog> oximetry,
+    std::shared_ptr<const ReportCalendarDays> oximetry_days, ReportOximetryCatalog::ReadDays loaded,
+    uint64_t archive_revision) try {
     if (!visible) return {};
-    if (previous && !previous->catalog && previous->therapy_days == visible && previous->store == store &&
+    if (previous && (!archive_revision || previous->oximetry_identity == archive_revision) &&
+        !previous->catalog && previous->therapy_days == visible && previous->store == store &&
+        previous->oximetry_days == oximetry_days && previous->loaded_oximetry.first == loaded.first &&
+        previous->loaded_oximetry.last == loaded.last && previous->loaded_oximetry.partial == loaded.partial &&
         previous->oximetry == oximetry && previous->generation == generation) return previous;
 
-    auto next = new_directory(std::move(store), generation, std::move(oximetry), previous.get());
+    auto next = new_directory(std::move(store), generation, std::move(oximetry), previous.get(), archive_revision);
     next->therapy_days = std::move(visible);
+    next->oximetry_days = std::move(oximetry_days);
+    next->loaded_oximetry = loaded;
     return next;
 } catch (const std::bad_alloc &) { return {}; }
 
@@ -200,7 +206,7 @@ std::shared_ptr<const ReportSummaryPage> ReportCatalogJson::page(SleepDayId anch
 
 std::shared_ptr<const ReportSummaryPage> ReportCatalogJson::page(SleepDayId anchor, ReportSummaryView view,
         const NightCatalog *first_month, const NightCatalog *second_month, SleepDayId &missing,
-        const uint32_t *absent_metadata) const try {
+        const uint32_t *absent_metadata, ReportOximetryCatalog::ReadDays *wanted) const try {
     missing = {};
     using OwnedRow = std::pair<const NightCatalog *, const NightCatalogRecord *>;
     auto find_visible_row = [&](SleepDayId day) -> OwnedRow {
@@ -221,16 +227,16 @@ std::shared_ptr<const ReportSummaryPage> ReportCatalogJson::page(SleepDayId anch
     JsonDocument doc(&allocator);
     const ReportRecordingDays empty;
     const auto *days = oximetry ? oximetry->recording_days() : nullptr;
-    const auto &ox = days ? *days : empty;
+    const auto &ox = oximetry_days ? *oximetry_days : days ? days->days : empty.days;
     auto nearest = [&](int32_t epoch, bool forward) {
-        const auto a = therapy_days->nearest(epoch, forward), b = ox.days.nearest(epoch, forward);
+        const auto a = therapy_days->nearest(epoch, forward), b = ox.nearest(epoch, forward);
         if (!a.valid()) return b;
         if (!b.valid()) return a;
         return forward ? std::min(a,b) : std::max(a,b);
     };
     const auto latest = nearest(INT32_MAX, false);
     if (!anchor.valid() || (view == ReportSummaryView::Night &&
-        !therapy_days->contains(anchor) && !ox.days.contains(anchor))) anchor = latest;
+        !therapy_days->contains(anchor) && !ox.contains(anchor))) anchor = latest;
 
     doc["state"] = "ready";
     if (view == ReportSummaryView::Trend) {
@@ -255,7 +261,7 @@ std::shared_ptr<const ReportSummaryPage> ReportCatalogJson::page(SleepDayId anch
             char id[9]{};
             if (!day.format_yyyymmdd(id, sizeof(id)) || strncmp(month, id, 6)) break;
             const bool therapy = therapy_days->contains(day);
-            if (!therapy && !ox.days.contains(day)) continue;
+            if (!therapy && !ox.contains(day)) continue;
             auto row = rows.add<JsonObject>();
             row["id"] = id;
             if (therapy) {
@@ -283,10 +289,16 @@ std::shared_ptr<const ReportSummaryPage> ReportCatalogJson::page(SleepDayId anch
             const auto start = night ? night->day_start_ms : 0;
             const auto end = night ? night->day_end_ms : 0;
             const auto read_days = ReportOximetryCatalog::read_days(anchor, start, end);
+            if (wanted && oximetry_days && (loaded_oximetry.first > read_days.first ||
+                loaded_oximetry.last < read_days.last)) {
+                const auto next = ox.nearest(read_days.first, true);
+                if (next.valid() && next.epoch_days() <= read_days.last) *wanted = read_days;
+            }
             if (night) {
                 auto row = nights.add<JsonObject>();
                 write_night(row, *this, *owner, *night, true);
-                if (read_days.partial) row["oximetry_partial"] = true;
+                if (read_days.partial || loaded_oximetry.partial || (wanted && wanted->first <= wanted->last))
+                    row["oximetry_partial"] = true;
             }
 
             std::vector<size_t, LargeAllocator<size_t>> slices;

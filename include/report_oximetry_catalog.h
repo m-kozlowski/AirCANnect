@@ -21,6 +21,16 @@ namespace aircannect {
 
 struct ReportOximetryPlanes;
 
+struct ReportOximetryDevices {
+    struct Entry {
+        char source[33], serial[33], device[33];
+    };
+    std::vector<Entry, LargeAllocator<Entry>> entries;
+
+    // A configured device ID wins over an alias; conflicting aliases select nothing.
+    std::string_view selected(std::string_view preference) const;
+};
+
 struct ReportRecordingDays {
     ReportCalendarDays days;
     struct Range {
@@ -46,6 +56,7 @@ struct ReportOximetryRecording : OximetryCsv::Header {
     uint32_t missing_csv_scan = 0; // Last directory scan that did not see the derived CSV.
     bool listed = false;
     bool export_clock_known = false;
+    bool identity_conflict = false;
     char day[9]{};
     int64_t noon_s = 0, next_noon_s = 0;
     std::shared_ptr<const ReportOximetryPlanes> planes;
@@ -54,6 +65,13 @@ struct ReportOximetryRecording : OximetryCsv::Header {
 
     std::string path() const;
     std::string_view directory_day() const { return {csv_bytes ? id + 5 : id, 8}; }
+    bool exceptional_slice(SleepDayId slice) const {
+        if (directory_day() == day) return false;
+        SleepDayId following;
+        char text[9]{};
+        return !SleepDayId::from_epoch_days(slice.epoch_days() + 1, following) ||
+               !following.format_yyyymmdd(text, sizeof(text)) || directory_day() != text;
+    }
     bool needs_tracks() const { return !planes && !invalid_tracks; }
     auto key() const { return std::make_pair(std::string_view(source), std::string_view(id)); }
     bool same_samples(const ReportOximetryRecording &r) const {
@@ -71,10 +89,21 @@ struct ReportOximetryRecording : OximetryCsv::Header {
     int64_t report_end_ms() const {
         return csv_bytes ? csv_end_ms - 1 + AC_OXIMETRY_SAMPLE_STALE_MS : end_ms();
     }
+    bool overlaps(const ReportOximetryRecording &other) const {
+        return start_ms < other.end_ms() && other.start_ms < end_ms();
+    }
+};
+
+struct ReportOximetryExportDay {
+    using Row = std::shared_ptr<const ReportOximetryRecording>;
+    std::vector<Row, LargeAllocator<Row>> rows;
+    char sweep_day[9]{};
 };
 
 // Snapshots share blocks. All public iteration is read-only, including on a
 // working catalog: looking up a record must never detach it.
+class OximetryDeviceIdentity;
+
 class ReportOximetryCatalog {
     using Row = ReportOximetryRecording;
     using Block = std::vector<Row, LargeAllocator<Row>>;
@@ -92,7 +121,7 @@ class ReportOximetryCatalog {
         uint16_t identity_rows = 0;
         uint32_t track_mask = 0; // Bit 16 means the lower 16 bits are known.
     };
-    friend void resolve_oximetry_devices(ReportOximetryCatalog &catalog);
+    friend void resolve_oximetry_devices(ReportOximetryCatalog &, const OximetryDeviceIdentity &);
 
     template<class Owner> class Cursor {
     public:
@@ -142,6 +171,13 @@ public:
     const_iterator begin() const { return {*this, 0}; }
     const_iterator end() const { return {*this, static_cast<std::ptrdiff_t>(size_)}; }
 
+    // A pending SD read pins its row's block, not all recordings.
+    std::shared_ptr<const Row> lease(const_iterator it) const {
+        if (it == end()) return {};
+        const auto &block = blocks_[page(it - begin())].data;
+        return {block, &*it};
+    }
+
     auto stem_range(std::string_view source, std::string_view prefix = {}) const {
         const auto key = std::make_pair(source, prefix);
         const auto first = std::lower_bound(begin(), end(), key,
@@ -157,6 +193,9 @@ public:
     // Updating track availability does not change either.
     void index_recording_days();
     const ReportRecordingDays *recording_days() const { return days_.get(); }
+    const auto &devices() const { return devices_; }
+    ReportOximetryExportDay export_day(std::string_view preference, std::string_view day = {},
+                                       std::string_view after = {}) const;
 
     // OXI-only reads name a day. CPAP reads use the stored UTC interval.
     struct DayPage {
@@ -298,8 +337,8 @@ private:
     std::vector<Slot, LargeAllocator<Slot>> blocks_;
     size_t size_ = 0;
     std::shared_ptr<const ReportRecordingDays> days_;
+    std::shared_ptr<const ReportOximetryDevices> devices_;
 };
 
-void resolve_oximetry_devices(ReportOximetryCatalog &catalog);
 
 }  // namespace aircannect

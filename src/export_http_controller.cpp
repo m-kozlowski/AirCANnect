@@ -337,10 +337,9 @@ void ExportHttpController::send_sleephq_sync_status(
             char id[17];
             for (size_t i = 0; i < count; ++i)
                 if (oximetry_ble_source(known[i].addr, id)) add(id, known[i].name);
-            const auto originals = reports_->oximetry_originals();
-            if (originals) for (const auto &r : *originals) {
-                add(r.device, r.serial);
-            }
+            const auto devices = reports_->oximetry_devices();
+            if (devices) for (const auto &entry : devices->entries)
+                add(entry.device, entry.serial);
         } catch (const std::bad_alloc &) {
             request->send(503);
             return;

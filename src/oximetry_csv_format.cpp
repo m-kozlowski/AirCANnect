@@ -77,12 +77,13 @@ size_t format_header(char (&out)[MaxHeader], const char *source, const char *id,
 }
 
 namespace {
-int format_times(int64_t utc_ms, int32_t offset_minutes, char (&time)[32], char (&utc)[32]) {
+int format_times(int64_t utc_ms, int32_t offset_minutes, char (&time)[32], char (&utc)[32],
+                 decltype(&format_utc_iso8601_ms) format_utc) {
     const time_t epoch = utc_ms / 1000 + int64_t(offset_minutes) * 60;
     tm local{};
     if (!gmtime_r(&epoch, &local) ||
         !strftime(time, sizeof(time), "%H:%M:%S %b %d %Y", &local) ||
-        !format_utc_iso8601_ms(utc_ms, utc, sizeof(utc))) return -1;
+        !format_utc(utc_ms, utc, sizeof(utc))) return -1;
     return local.tm_sec;
 }
 
@@ -102,13 +103,13 @@ size_t write_row(char (&out)[MaxRow], const char *time, const char *utc, int oxy
 size_t format_row(char (&out)[MaxRow], int64_t utc_ms, int32_t offset_minutes, int oxygen, int pulse,
                   int motion, float pi_percent) {
     char time[32], utc[32];
-    if (format_times(utc_ms, offset_minutes, time, utc) < 0) return 0;
+    if (format_times(utc_ms, offset_minutes, time, utc, format_utc_iso8601_ms) < 0) return 0;
     return write_row(out, time, utc, oxygen, pulse, motion, pi_percent);
 }
 
 size_t RingRows::next(char (&out)[MaxRow], int oxygen, int pulse, int motion) {
     if (second_ >= 60) {
-        const int second = format_times(utc_ms_, offset_minutes_, time_, utc_);
+        const int second = format_times(utc_ms_, offset_minutes_, time_, utc_, format_recorded_utc_iso8601_ms);
         if (second < 0) return 0;
         second_ = second;
     } else {

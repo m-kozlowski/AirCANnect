@@ -529,8 +529,17 @@ bool SleepHqSyncEngine::begin_run_locked(uint32_t now_ms) {
     if (runtime_blocked_.load()) return false;
 
     const RunKind kind = pending_run_kind_;
-    const auto originals = kind == RunKind::Oximetry && oximetry_catalog_ ? oximetry_catalog_() : nullptr;
-    if (kind == RunKind::Oximetry && !originals) return false;
+    std::optional<ReportOximetryExportDay> originals;
+    if (kind == RunKind::Oximetry) {
+        try {
+            if (oximetry_day_) originals = oximetry_day_(config_.oximetry_source, pending_datalog_day_, {});
+            if (!originals) return false;
+        } catch (const std::bad_alloc &) {
+            current_run_kind_ = kind;
+            fail_locked("oximetry_plan_alloc_failed");
+            return false;
+        }
+    }
     const auto checked_team = status_.team_id;
     char reason[AC_SLEEPHQ_SYNC_REASON_MAX] = {};
     char datalog_day[9] = {};
@@ -563,8 +572,7 @@ bool SleepHqSyncEngine::begin_run_locked(uint32_t now_ms) {
     if (kind == RunKind::Oximetry) {
         if (!datalog_day[0]) oximetry_deadline_.store(0);
         try {
-            oximetry_plan_.begin(originals, config_.oximetry_source, datalog_day,
-                                 config_.prefer_oximetry_bin);
+            oximetry_plan_.begin(std::move(*originals), config_.prefer_oximetry_bin);
         } catch (const std::bad_alloc &) {
             fail_locked("oximetry_plan_alloc_failed");
             return false;
@@ -1207,6 +1215,21 @@ ExportStep SleepHqSyncEngine::finish_import_or_sync_locked() {
         reset_import_batch_locked();
         return phase_ == WorkPhase::RemoveInflight ? ExportStep::Waiting
                                                    : ExportStep::Idle;
+    }
+    if (current_run_kind_ == RunKind::Oximetry && !oximetry_source_ &&
+        *oximetry_plan_.sweep_day() && oximetry_day_) {
+        try {
+            auto next = oximetry_day_(config_.oximetry_source, {}, oximetry_plan_.sweep_day());
+            if (!next) return ExportStep::Waiting;
+            if (*next->sweep_day) {
+                oximetry_plan_.begin(std::move(*next), config_.prefer_oximetry_bin);
+                next_oximetry_source_locked();
+                return ExportStep::Working;
+            }
+        } catch (const std::bad_alloc &) {
+            fail_locked("oximetry_plan_alloc_failed");
+            return ExportStep::Idle;
+        }
     }
     finish_sync_locked();
     return ExportStep::Idle;

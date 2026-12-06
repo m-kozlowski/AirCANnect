@@ -627,8 +627,7 @@ struct HttpStreamRef {
 struct ReportHttpController::PendingResponses {
     struct Entry {
         std::shared_ptr<const ReportSignalStoreCatalog> generation_owner;
-        std::shared_ptr<const ReportOximetryCatalog> archive;
-        const ReportOximetryRecording *recording = nullptr;
+        std::shared_ptr<const ReportOximetryRecording> recording;
         PendingKind kind = PendingKind::Events;
         ReportSummaryView view = ReportSummaryView::Night;
         String conditional;
@@ -776,8 +775,9 @@ void ReportHttpController::poll() {
             millis_deadline_reached(now_ms, entry.deadline_ms);
         if (entry.kind == PendingKind::Summary) {
             bool waiting = false;
-            const auto page = expired || timed_out ? nullptr :
-                report_task_->summary_page(entry.sleep_day, entry.view, waiting);
+            const auto page = expired ? nullptr :
+                report_task_->summary_page(entry.sleep_day, entry.view, waiting, timed_out);
+            if (timed_out) waiting = false;
             xSemaphoreTake(pending_->mutex, portMAX_DELAY);
             if (waiting) slot = std::move(entry);
             else slot = {};
@@ -920,12 +920,9 @@ void ReportHttpController::poll() {
         bool version_changed = false;
         if (admitted && entry.kind == PendingKind::Oximetry) {
             const auto current = report_task_->catalog_json_snapshot();
-            version_changed = !current || !current->oximetry;
-            if (!version_changed && current->oximetry != entry.archive) {
-                const auto &previous = *entry.recording;
-                const auto *r = current->recording(previous.source, previous.id, previous.noon_s);
-                version_changed = !r || !r->planes || !r->same_track(previous);
-            }
+            const auto &previous = *entry.recording;
+            const auto r = current ? current->recording(previous.source, previous.id, previous.noon_s) : nullptr;
+            version_changed = !r || !r->planes || !r->same_track(previous);
         } else if (admitted) {
             const ReportNightQuery current = report_task_->query_night(entry.sleep_day);
             if (current.state == ReportStoreQueryState::CatalogPending) {
@@ -1403,7 +1400,7 @@ void ReportHttpController::send_plot(AsyncWebServerRequest *request) {
             send_json_error(request, 400, "bad_signal_request");
             return;
         }
-        const auto *file = summary->recording(source.c_str(), id.c_str(), noon / 1000);
+        const auto file = summary->recording(source.c_str(), id.c_str(), noon / 1000);
         if (!file || slice != file->day || file->modified != modified || file->start_ms != int64_t(start) ||
             file->size() != size || file->noon_s * 1000 != int64_t(noon) ||
             file->next_noon_s * 1000 != int64_t(end) || !file->planes) {
@@ -1411,8 +1408,7 @@ void ReportHttpController::send_plot(AsyncWebServerRequest *request) {
             return;
         }
         pending.kind = PendingKind::Oximetry;
-        pending.archive = summary->oximetry;
-        pending.recording = &*file;
+        pending.recording = file;
         const auto &p = *file->planes;
         if (level == "index") {
             command.path = report_oximetry_signal_path(*file, "index");

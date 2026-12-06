@@ -133,7 +133,7 @@ struct ReportPublishedState {
     DisplayReportSummary display_summary;
     std::shared_ptr<const ReportCatalogJson> catalog_json;
     std::shared_ptr<const NightCatalogLayoutIssues> layout_issues;
-    std::shared_ptr<const ReportOximetryCatalog> originals;
+    std::shared_ptr<const ReportOximetryDevices> oximetry_devices;
     std::shared_ptr<const ReportCalendarDays> indexed_days;
     std::shared_ptr<const NightCatalog> months[2];
     uint32_t absent_metadata[2]{};
@@ -914,6 +914,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         pending_removals.merge(change.removals);
         if (change.oximetry.pending && change.oximetry.refresh_originals) {
             originals_dirty.store(true);
+            oximetry_export_result.reset();
             pending_oximetry_change.merge(change.oximetry);
         }
 
@@ -1320,12 +1321,13 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         const auto visible = indexed_dates(true);
         const auto json = build_paged_report_catalog_json(visible, store_catalog,
             durable_catalog_generation, previous ? previous->catalog_json : nullptr,
-            oximetry_archive.catalog());
+            oximetry_archive.catalog(), oximetry_archive.visible_days(), oximetry_archive.loaded_days(),
+            oximetry_archive.revision());
 
         std::shared_ptr<const ReportPublishedState> next =
             std::make_shared<ReportPublishedState>(ReportPublishedState{
                 catalog, store_catalog, display_summary, json,
-                catalog_store.layout_issues(), oximetry_archive.originals(), indexed_dates(false),
+                catalog_store.layout_issues(), oximetry_archive.devices(), indexed_dates(false),
                 {resident_months[0], resident_months[1]},
                 {absent_metadata[0], absent_metadata[1]}, catalog_load_pending});
         if (!next) return false;
@@ -3686,8 +3688,11 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
     ReportOximetrySignalBuilder oximetry_signals;
     ReportOximetryArchive oximetry_archive;
     bool oximetry_clock_catalog_ready = false;
-    std::weak_ptr<const ReportOximetryCatalog> delivered_ring_sources;
     std::atomic<bool> oximetry_requested{false};
+    ReportOximetryCatalog::ReadDays requested_oximetry_days{1, 0, false};
+    using ExportRequest = ReportOximetryArchive::ExportRequest;
+    std::shared_ptr<const ExportRequest> oximetry_export_request;
+    std::shared_ptr<const ReportOximetryExportDay> oximetry_export_result;
     ReportPeriodKey period_key;
     PeriodWindow current_period, period_windows[5];
     bool period_running = false;
@@ -3928,7 +3933,8 @@ bool ReportTask::begin(StorageReadPort &read_port,
     runtime_->spool_availability_probe.begin(spool_port);
     runtime_->store_catalog_loader.begin(read_port);
     runtime_->period_service.begin(read_port, write_port);
-    runtime_->oximetry_archive.begin(scan_port, read_port);
+    runtime_->oximetry_archive.begin(scan_port, read_port, write_port, range_write_port);
+    runtime_->oximetry_archive.set_csv_consumer(oximetry_consumer_);
     runtime_->oximetry_signals.begin(read_port, range_write_port, write_port);
     runtime_->oximetry_archive.set_signal_builder(runtime_->oximetry_signals);
     if (delete_port) {
@@ -4240,15 +4246,25 @@ ReportTask::catalog_json_snapshot() const {
 }
 
 std::shared_ptr<const ReportSummaryPage> ReportTask::summary_page(
-        SleepDayId day, ReportSummaryView view, bool &awaiting_month) const {
+        SleepDayId day, ReportSummaryView view, bool &awaiting_month, bool accept_partial_oximetry) const {
     awaiting_month = false;
     const auto state = runtime_ ? runtime_->published_state() : nullptr;
     if (!state || !state->catalog_json) return {};
     if (!state->indexed_days) return state->catalog_json->page(day, view);
 
     SleepDayId missing;
+    ReportOximetryCatalog::ReadDays wanted{1, 0, false};
     auto page = state->catalog_json->page(day, view, state->months[0].get(),
-                                          state->months[1].get(), missing, state->absent_metadata);
+                                          state->months[1].get(), missing, state->absent_metadata, &wanted);
+    if (wanted.first <= wanted.last && runtime_->lock()) {
+        runtime_->requested_oximetry_days = wanted;
+        runtime_->unlock();
+        runtime_->wake(Runtime::Archive);
+        if (!accept_partial_oximetry) {
+            awaiting_month = true;
+            return {};
+        }
+    }
     if (missing.valid()) {
         if (state->month_for(missing)) {
             ReportNightFailureStatus failure;
@@ -4265,9 +4281,31 @@ void ReportTask::request_oximetry_index() {
     if (runtime_ && !runtime_->oximetry_requested.exchange(true)) runtime_->wake(Runtime::Archive);
 }
 
-std::shared_ptr<const ReportOximetryCatalog> ReportTask::oximetry_originals() const {
+std::optional<ReportOximetryExportDay> ReportTask::oximetry_export_day(
+        std::string_view preference, std::string_view day, std::string_view after) const {
+    if (preference.empty()) return ReportOximetryExportDay{};
+    if (!runtime_) return std::nullopt;
+    const Runtime::ExportRequest key{std::string(preference), std::string(day), std::string(after)};
+    if (!runtime_->lock()) return std::nullopt;
+    const auto requested = runtime_->oximetry_export_request;
+    const auto result = runtime_->originals_dirty.load() ? nullptr : runtime_->oximetry_export_result;
+    runtime_->unlock();
+    if (requested && *requested == key)
+        return result ? std::optional<ReportOximetryExportDay>(*result) : std::nullopt;
+
+    auto next = std::make_shared<Runtime::ExportRequest>(key);
+    if (runtime_->lock()) {
+        runtime_->oximetry_export_request = std::move(next);
+        runtime_->oximetry_export_result.reset();
+        runtime_->unlock();
+        runtime_->wake(Runtime::Archive);
+    }
+    return std::nullopt;
+}
+
+std::shared_ptr<const ReportOximetryDevices> ReportTask::oximetry_devices() const {
     const auto state = runtime_ && !runtime_->originals_dirty.load() ? runtime_->published_state() : nullptr;
-    return state ? state->originals : nullptr;
+    return state ? state->oximetry_devices : nullptr;
 }
 
 std::shared_ptr<const ReportSignalStoreCatalog>
@@ -4495,6 +4533,7 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
         runtime.pending_source_change_count = 0;
         runtime.unlock();
         runtime.catalog_refresh.resume_media(clean_listing);
+        runtime.oximetry_archive.returned_media(runtime.returned_unchanged.load());
         runtime.storage_pause_started = false;
         runtime.storage_paused.store(false);
         runtime.catalog_load_pending = true;
@@ -4566,27 +4605,37 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
 
     const bool summary_media_available = runtime.storage_status && runtime.storage_status->mounted();
     if ((oximetry_consumer_ || runtime.oximetry_requested.load()) && summary_media_available &&
-        !runtime.activity.ota_install_active && !runtime.activity.realtime_stream_active) {
+        !runtime.activity.ota_install_active && !runtime.activity.realtime_stream_active &&
+        !runtime.activity.therapy_active && !runtime.post_therapy_settle_pending()) {
+        if (runtime.lock()) {
+            const auto wanted = runtime.requested_oximetry_days;
+            runtime.requested_oximetry_days = {1, 0, false};
+            const auto request = runtime.oximetry_export_request;
+            runtime.unlock();
+            runtime.oximetry_archive.request_days(wanted);
+            if (request) runtime.oximetry_archive.request_export(*request);
+        }
         if (runtime.oximetry_archive.scan_pending() && runtime.oximetry_clock_catalog_ready &&
             !runtime.catalog_load_pending) {
             const auto before = runtime.oximetry_archive.catalog();
+            const auto days = runtime.oximetry_archive.visible_days();
+            const auto view = runtime.oximetry_archive.loaded_days();
+            const auto revision = runtime.oximetry_archive.revision();
             worked = runtime.oximetry_archive.poll_indexed(now_ms, *this) || worked;
-            if (before != runtime.oximetry_archive.catalog()) runtime.publish_state();
+            const auto loaded = runtime.oximetry_archive.loaded_days();
+            if (revision != runtime.oximetry_archive.revision() || before != runtime.oximetry_archive.catalog() ||
+                days != runtime.oximetry_archive.visible_days() ||
+                view.first != loaded.first || view.last != loaded.last || view.partial != loaded.partial)
+                runtime.publish_state();
         }
-        if (runtime.originals_dirty.load()) {
-            const auto originals = runtime.oximetry_archive.originals();
-            const auto state = runtime.published_state();
-            if (originals && state && state->originals == originals && runtime.lock()) {
-                if (!runtime.pending_oximetry_change.pending) runtime.originals_dirty.store(false);
-                runtime.unlock();
+        if (runtime.lock()) {
+            if (!runtime.pending_oximetry_change.pending && runtime.oximetry_archive.originals_ready() &&
+                runtime.oximetry_archive.devices()) {
+                runtime.originals_dirty.store(false);
+                if (runtime.oximetry_export_request)
+                    runtime.oximetry_export_result = runtime.oximetry_archive.export_result(*runtime.oximetry_export_request);
             }
-        }
-        const auto &ring = runtime.oximetry_archive.ring_sources();
-        if (oximetry_consumer_ && runtime.oximetry_clock_catalog_ready && !runtime.catalog_load_pending &&
-            !runtime.oximetry_archive.scan_pending() && ring && (ring.owner_before(runtime.delivered_ring_sources) ||
-                     runtime.delivered_ring_sources.owner_before(ring))) {
-            oximetry_consumer_(ring);
-            runtime.delivered_ring_sources = ring;
+            runtime.unlock();
         }
     }
     if (runtime.summary_media_available && !summary_media_available) {

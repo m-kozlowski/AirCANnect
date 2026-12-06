@@ -69,6 +69,7 @@ struct NightCatalogYear {
 class NightCatalogHead {
 public:
     static constexpr size_t WireBytes = 8 + 2500;
+    static constexpr const char *Root = "/aircannect/report/index-v1";
     static constexpr const char *Path = "/aircannect/report/index-v1/head.bin";
 
     bool open(std::shared_ptr<const LargeByteBuffer> bytes);
@@ -76,9 +77,15 @@ public:
     bool select(unsigned year, uint8_t slot);
     const std::shared_ptr<const LargeByteBuffer> &bytes() const { return bytes_; }
 
-    static bool year_path(unsigned year, uint8_t slot, char *out, size_t size);
+    static bool year_path(unsigned year, uint8_t slot, char *out, size_t size,
+                          const char *root = Root);
     static bool month_path(unsigned year, unsigned month, uint8_t slot,
-                           char *out, size_t size);
+                           char *out, size_t size, const char *root = Root);
+
+    // Base is the published head, even when staging a second month of
+    // the same year. Both months must stay private until the head write.
+    bool prepare_year(const NightCatalogHead &base, unsigned year,
+                      char *out, size_t size, const char *root = Root);
 
 private:
     std::shared_ptr<const LargeByteBuffer> bytes_;

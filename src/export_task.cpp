@@ -37,7 +37,7 @@ bool ExportTask::begin(const ExportEndpointConfig &config,
                        StorageStreamPort &stream_port,
                        StorageAtomicWritePort &write_port,
                        StoragePathPort &path_port,
-                       SleepHqOximetryPlan::CatalogProvider originals,
+                       SleepHqOximetryPlan::DayProvider originals,
                        SleepHqOximetryPlan::SavedSensor saved_sensor) {
     if (runtime_) return true;
 

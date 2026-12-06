@@ -331,14 +331,16 @@ public:
                                                      ReportMonthRead *read = nullptr) const;
     std::shared_ptr<const ReportCatalogJson> catalog_json_snapshot() const;
     std::shared_ptr<const ReportSummaryPage> summary_page(SleepDayId day, ReportSummaryView view,
-                                                         bool &awaiting_month) const;
+                                                         bool &awaiting_month, bool accept_partial_oximetry = false) const;
     void request_oximetry_index();
-    std::shared_ptr<const ReportOximetryCatalog> oximetry_originals() const;
+    std::optional<ReportOximetryExportDay> oximetry_export_day(
+        std::string_view preference, std::string_view day, std::string_view after) const;
+    std::shared_ptr<const ReportOximetryDevices> oximetry_devices() const;
     // Register before begin() when another SD consumer needs the same clock mapping.
-    using OximetryCatalogConsumer = void (*)(std::shared_ptr<const ReportOximetryCatalog>);
+    using OximetryCsvConsumer = ReportOximetryArchive::CsvConsumer;
     using FallbackCleanupRequest = void (*)(const ReportTask &);
     void set_fallback_cleanup_request(FallbackCleanupRequest request) { fallback_cleanup_ = request; }
-    void set_oximetry_catalog_consumer(OximetryCatalogConsumer consumer) {
+    void set_oximetry_csv_consumer(OximetryCsvConsumer consumer) {
         oximetry_consumer_ = consumer;
     }
     std::shared_ptr<const ReportSignalStoreCatalog>
@@ -372,7 +374,7 @@ private:
     std::atomic<uint32_t> storage_revision_{0};
 
     Runtime *runtime_ = nullptr;
-    OximetryCatalogConsumer oximetry_consumer_ = nullptr;
+    OximetryCsvConsumer oximetry_consumer_ = nullptr;
     FallbackCleanupRequest fallback_cleanup_ = nullptr;
 };
 

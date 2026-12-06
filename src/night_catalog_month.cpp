@@ -102,18 +102,24 @@ bool NightCatalogHead::select(unsigned year, uint8_t slot) {
     return true;
 }
 
-bool NightCatalogHead::year_path(unsigned year, uint8_t slot, char *out, size_t size) {
+bool NightCatalogHead::year_path(unsigned year, uint8_t slot, char *out, size_t size,
+                                 const char *root) {
     if (!out || !year || year > 9999 || !slot || slot > 2) return false;
-    const int n = snprintf(out, size, "/aircannect/report/index-v1/%04u/y%u.bin", year, slot);
+    const int n = snprintf(out, size, "%s/%04u/y%u.bin", root, year, slot);
     return n > 0 && size_t(n) < size;
 }
 
 bool NightCatalogHead::month_path(unsigned year, unsigned month, uint8_t slot,
-                                  char *out, size_t size) {
+                                  char *out, size_t size, const char *root) {
     if (!out || !calendar_bits(year, month) || !slot || slot > 2) return false;
-    const int n = snprintf(out, size, "/aircannect/report/index-v1/%04u/%02u/%u.bin",
-                           year, month, slot);
+    const int n = snprintf(out, size, "%s/%04u/%02u/%u.bin", root, year, month, slot);
     return n > 0 && size_t(n) < size;
+}
+
+bool NightCatalogHead::prepare_year(const NightCatalogHead &base, unsigned year,
+                                    char *out, size_t size, const char *root) {
+    const uint8_t next = base.slot(year) == 1 ? 2 : 1;
+    return year_path(year, next, out, size, root) && select(year, next);
 }
 
 bool NightCatalogYear::decode(unsigned expected, const uint8_t *bytes,

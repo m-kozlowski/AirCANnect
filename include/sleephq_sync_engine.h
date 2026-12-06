@@ -117,9 +117,9 @@ public:
     bool request_sync_day(const char *day, const char *reason = "manual_day");
     bool request_post_therapy_sync();
     bool request_oximetry(const char *day = nullptr);
-    void set_oximetry_sources(SleepHqOximetryPlan::CatalogProvider catalog,
+    void set_oximetry_sources(SleepHqOximetryPlan::DayProvider day,
                               SleepHqOximetryPlan::SavedSensor saved_sensor) {
-        oximetry_catalog_ = catalog;
+        oximetry_day_ = day;
         saved_sensor_ = saved_sensor;
     }
     void cancel_post_therapy_sync();
@@ -383,7 +383,7 @@ private:
     // active export/import
     StorageExportInventorySession inventory_session_;
     SleepHqOximetryPlan oximetry_plan_;
-    SleepHqOximetryPlan::CatalogProvider oximetry_catalog_ = nullptr;
+    SleepHqOximetryPlan::DayProvider oximetry_day_ = nullptr;
     SleepHqOximetryPlan::SavedSensor saved_sensor_ = nullptr;
     const char *oximetry_source_ = nullptr;
     const ReportOximetryRecording *ring_header_check_ = nullptr;

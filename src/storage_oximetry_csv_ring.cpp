@@ -17,13 +17,14 @@ namespace aircannect::OximetryCsv {
 namespace {
 std::mutex pending_mutex;
 std::shared_ptr<const ReportOximetryCatalog> pending;
+using CsvDay = ReportOximetryArchive::CsvDay;
+CsvDay result = CsvDay::Pending;
 
 std::shared_ptr<const ReportOximetryCatalog> current;
-std::vector<uint8_t, LargeAllocator<uint8_t>> checked;
 size_t index = 0, offset = 0, used = 0;
 size_t input_pos = 0, input_end = 0;
-uint32_t sample = 0, retry_at = 0;
-bool replacing = false, rewind_after_file = false;
+uint32_t sample = 0;
+bool replacing = false, failed = false;
 std::string final, part;
 std::unique_ptr<LargeByteBuffer> chunk, input;
 OperationTicket ticket;
@@ -36,39 +37,13 @@ void reset_file() {
 }
 
 void next(bool complete = true) {
-    if (complete && index < checked.size()) checked[index] = 1;
-    index = rewind_after_file ? 0 : index + 1;
-    rewind_after_file = false;
+    failed |= !complete;
+    ++index;
     reset_file();
 }
 
-void adopt(std::shared_ptr<const ReportOximetryCatalog> latest) {
-    decltype(checked) seen(latest ? latest->size() : 0, 0);
-    size_t resume = seen.size();
-    size_t old = 0;
-    for (size_t i = 0; current && i < seen.size(); ++i) {
-        const auto &r = (*latest)[i];
-        if (r.csv_bytes || r.start_ms < r.noon_s * 1000) continue;
-        while (old < current->size() && (*current)[old].key() < r.key()) ++old;
-        if (old == current->size()) break;
-        const auto &before = (*current)[old];
-        if (!r.same_samples(before) || r.offset_minutes != before.offset_minutes) continue;
-
-        if (!r.missing_csv_scan || r.missing_csv_scan == before.missing_csv_scan)
-            seen[i] = checked[old];
-        if (old == index && sample) resume = i;
-    }
-
-    rewind_after_file = resume < seen.size();
-    if (!rewind_after_file) reset_file();
-    index = rewind_after_file ? resume : 0;
-    checked.swap(seen);
-    current = std::move(latest);
-}
-
-bool retry(uint32_t now, const char *error) {
+bool retry(uint32_t, const char *error) {
     Log::logf(CAT_OXI, LOG_WARN, "ring CSV %s file=%s\n", error, final.c_str());
-    retry_at = now + 60000;
     next(false);
     return true;
 }
@@ -88,18 +63,21 @@ bool step(uint32_t now) {
         return true;
     }
 
-    std::shared_ptr<const ReportOximetryCatalog> latest;
     {
         std::lock_guard lock(pending_mutex);
-        latest = pending;
+        if (!current) {
+            if (!pending || result != CsvDay::Pending) return false;
+            current = pending;
+            index = 0;
+            failed = false;
+        }
+        if (index >= current->size()) {
+            result = failed ? CsvDay::Retry : CsvDay::Verified;
+            current.reset();
+            return true;
+        }
     }
-    if (current != latest) adopt(std::move(latest));
-    if (current && index >= current->size() && retry_at &&
-        int32_t(now - retry_at) >= 0) {
-        index = retry_at = 0;
-    }
-    while (index < checked.size() && checked[index]) ++index;
-    if (!current || index >= current->size() || !publisher.recovery_complete()) return false;
+    if (!publisher.recovery_complete()) return false;
     const auto &r = (*current)[index];
     if (r.csv_bytes || r.start_ms < r.noon_s * 1000) {
         next(); // Only the first slice of a vendor BIN needs conversion.
@@ -210,20 +188,32 @@ bool step(uint32_t now) {
 }
 }  // namespace
 
-void publish_catalog(std::shared_ptr<const ReportOximetryCatalog> catalog) {
+CsvDay convert_day(std::shared_ptr<const ReportOximetryCatalog> page) {
     std::lock_guard lock(pending_mutex);
-    pending.swap(catalog);
+    if (pending == page) {
+        const auto done = result;
+        if (done != CsvDay::Pending) pending.reset();
+        return done;
+    }
+    if (!pending || result != CsvDay::Pending) {
+        pending = std::move(page);
+        result = CsvDay::Pending;
+    }
+    return CsvDay::Pending;
 }
 
 void reset_archive() {
     if (ticket.valid()) StorageService::atomic_write_port().abandon(ticket);
     ticket = {};
     current.reset();
-    publish_catalog({});
-    decltype(checked){}.swap(checked);
+    {
+        std::lock_guard lock(pending_mutex);
+        pending.reset();
+        result = CsvDay::Pending;
+    }
     reset_file();
-    rewind_after_file = false;
-    index = retry_at = 0;
+    failed = false;
+    index = 0;
 }
 
 bool archive_step(uint32_t now) try {

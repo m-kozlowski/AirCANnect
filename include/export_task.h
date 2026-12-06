@@ -89,7 +89,7 @@ public:
                StorageStreamPort &stream_port,
                StorageAtomicWritePort &write_port,
                StoragePathPort &path_port,
-               SleepHqOximetryPlan::CatalogProvider originals = nullptr,
+               SleepHqOximetryPlan::DayProvider originals = nullptr,
                SleepHqOximetryPlan::SavedSensor saved_sensor = nullptr);
 
     // immutable runtime inputs

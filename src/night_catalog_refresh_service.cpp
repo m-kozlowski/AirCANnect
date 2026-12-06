@@ -1,4 +1,5 @@
 #include "night_catalog_refresh_service.h"
+#include "report_input_signature.h"
 #include "night_catalog_month.h"
 #include "night_catalog_page_storage.h"
 
@@ -186,12 +187,7 @@ public:
     }
 
     static uint64_t mix(uint64_t a, uint64_t b) {
-        b ^= a * UINT64_C(0x9e3779b97f4a7c15) + UINT64_C(0xd1b54a32d192ed03);
-        b ^= b >> 30;
-        b *= UINT64_C(0xbf58476d1ce4e5b9);
-        b ^= b >> 27;
-        b *= UINT64_C(0x94d049bb133111eb);
-        return b ^ (b >> 31);
+        return report_input_mix(a, b);
     }
 
     void add(SleepDayId day, unsigned kind, uint64_t value) {
