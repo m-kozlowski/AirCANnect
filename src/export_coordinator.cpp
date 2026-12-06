@@ -91,7 +91,7 @@ void ExportCoordinator::record_request(
 }
 
 const char *ExportCoordinator::reconcile_block_reason() {
-    return storage_export_current_epoch_seconds_or_zero() ? nullptr : "device clock is not synchronized";
+    return storage_export_current_epoch_seconds_or_zero() ? nullptr : "clock_not_synchronized";
 }
 
 bool ExportCoordinator::request(const ExportRequest &work, const char **error) {

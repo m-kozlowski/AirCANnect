@@ -946,6 +946,8 @@
   "error.storage_low_space": "Za mało wolnego miejsca",
   "error.storage_unavailable": "Pamięć trwała jest niedostępna",
   "error.storage_usb": "Karta SD jest udostępniona przez USB",
+  "error.clock_not_synchronized": "Poczekaj na synchronizację zegara urządzenia i spróbuj ponownie.",
+  "error.sync_not_ready": "Synchronizacja nie jest jeszcze gotowa. Spróbuj ponownie później.",
   "error.update_failed": "Aktualizacja firmware nie powiodła się",
   "error.upload_cancelled": "Wysyłanie anulowane",
   "error.upload_not_active": "Wysyłanie nie jest już aktywne",

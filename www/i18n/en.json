@@ -944,6 +944,8 @@
   "error.storage_low_space": "Not enough free space",
   "error.storage_unavailable": "Storage is unavailable",
   "error.storage_usb": "SD card is shared over USB",
+  "error.clock_not_synchronized": "Wait for the device clock to synchronize, then try again.",
+  "error.sync_not_ready": "Sync is not ready. Try again later.",
   "error.update_failed": "Firmware update failed",
   "error.upload_cancelled": "Upload cancelled",
   "error.upload_not_active": "Upload is no longer active",

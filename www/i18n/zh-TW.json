@@ -909,6 +909,8 @@
   "error.storage_low_space": "可用空間不足",
   "error.storage_unavailable": "儲存空間無法使用",
   "error.storage_usb": "SD 卡已透過 USB 共用",
+  "error.clock_not_synchronized": "請等候裝置時鐘同步後再試一次。",
+  "error.sync_not_ready": "同步尚未就緒，請稍後再試。",
   "error.update_failed": "韌體更新失敗",
   "error.upload_cancelled": "上傳已取消",
   "error.upload_not_active": "上傳不再處於活動狀態",

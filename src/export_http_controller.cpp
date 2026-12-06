@@ -30,8 +30,6 @@ void append_smb_sync_json(LargeTextBuffer &json,
     json_add_bool(json, "pending", status.pending);
     json_add_bool(json, "last_run_verify", status.last_run_verify);
     json_add_bool(json, "last_run_reconcile", status.last_run_reconcile);
-    if (const char *reason = ExportCoordinator::reconcile_block_reason())
-        json_add_string(json, "verify_unavailable", reason);
     json_add_string(json, "pending_reason", status.pending_reason);
     json_add_string(json, "error", status.last_error);
     json_add_string(json, "current_path", status.current_path);
