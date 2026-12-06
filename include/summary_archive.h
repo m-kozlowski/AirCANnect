@@ -60,6 +60,7 @@ struct SummaryArchiveStatus {
     size_t records = 0;
     size_t new_records = 0;
     size_t changed = 0;
+    uint32_t damaged_records = 0;
     char error[AC_STORAGE_ERROR_MAX] = {};
     char recovery_reason[AC_STORAGE_ERROR_MAX] = {};
 };

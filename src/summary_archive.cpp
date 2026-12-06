@@ -8,8 +8,10 @@
 #include <cstring>
 #include <map>
 #include <new>
+#include <optional>
 
 #ifdef ARDUINO
+#include "debug_log.h"
 #include <mbedtls/sha256.h>
 #else
 #include <openssl/sha.h>
@@ -39,6 +41,9 @@ struct Blob {
     uint32_t frame = 0;
 };
 using BlobMap = ArchiveMap<Digest, Blob>;
+
+SummaryArchive::VisitResult read_indexed_day(SummaryArchive::Cursor &, const SummaryIndexedRecord &,
+    const std::string &, const std::string &, const SummaryIndexCheckpoint &, uint32_t, int32_t);
 
 constexpr size_t HEADER = 32;
 constexpr size_t HEAD = 24;
@@ -170,6 +175,94 @@ struct SummaryArchive::Impl {
     Phase phase = Phase::Idle;
     SummaryArchiveStatus status;
 
+    // At most one targeted verification publishes a negative result at a time.
+    // Re-select the row after any in-flight observation has finished.
+    struct Damage {
+        int32_t day;
+        Cursor::Location copy;
+        enum Step { Select, Stage, Commit } step = Select;
+        std::shared_ptr<SummaryIndexPages> editor;
+        bool write_failed = false;
+    };
+    std::optional<Damage> suspect;
+    // If a second bad copy displaces an unpersisted marker, verify matching
+    // incoming days in that bucket. A collision costs a read, not a rewrite.
+    uint32_t verify_buckets = 0;
+    std::shared_ptr<Cursor> verify_cursor;
+
+    void note_damage(int32_t day, Cursor::Location copy) {
+        if (suspect) verify_buckets |= 1u << (unsigned(suspect->day) % 32);
+        suspect.emplace(Damage{day, copy, Damage::Select, {}, false});
+        ++status.damaged_records;
+#ifdef ARDUINO
+        char date[9]{};
+        SleepDayId id;
+        SleepDayId::from_epoch_days(day, id);
+        id.format_yyyymmdd(date, sizeof(date));
+        Log::logf(CAT_REPORT, LOG_WARN,
+            "Summary archive damaged day=%s segment=%lu offset=%lu; awaiting a fresh copy\n",
+            date, static_cast<unsigned long>(copy.segment), static_cast<unsigned long>(copy.record.offset));
+#endif
+    }
+
+    bool mark_damage() try {
+        if (!suspect || suspect->write_failed || status.active || !loaded) return false;
+        auto &bad = *suspect;
+        const auto part = parts.find(bad.copy.segment);
+        if (part == parts.end()) { suspect.reset(); return true; }
+        const auto &cp = part->first == segment ? pages.checkpoint() : part->second;
+        if (!bad.editor) {
+            bad.editor = std::allocate_shared<SummaryIndexPages>(LargeAllocator<SummaryIndexPages>());
+            bad.editor->begin(*read, *atomic);
+            bad.editor->bind(part_path(part->first) + ".index", cp, generation);
+        }
+
+        IndexResult result;
+        if (bad.step == Damage::Select) {
+            int year;
+            unsigned month, day;
+            calendar_civil_from_days(bad.day, year, month, day);
+            result = bad.editor->select(year, month);
+            if (result == IndexResult::Ready) {
+                const auto *r = bad.editor->get(day);
+                const auto &copy = bad.copy.record;
+                if (!r || r->length != copy.length || r->offset != copy.offset ||
+                    r->digest != copy.digest || r->put_frame != copy.put_frame || r->frame != copy.frame) {
+                    suspect.reset();
+                    return true;
+                }
+                auto marked = copy;
+                marked.length = 0; // A raw record cannot be empty. Keep the day present but unavailable.
+                bad.editor->put(day, marked);
+                bad.step = Damage::Stage;
+                return true;
+            }
+        } else if (bad.step == Damage::Stage) {
+            result = bad.editor->stage();
+            if (result == IndexResult::Ready) { bad.step = Damage::Commit; return true; }
+        } else {
+            result = bad.editor->commit(cp.sequence, cp.end, cp.last_frame, cp.incomplete);
+            if (result == IndexResult::Ready) {
+                part->second = bad.editor->checkpoint();
+                if (part->first == segment) pages.bind(path + ".index", part->second, generation);
+                ++index_revision;
+                suspect.reset();
+                return true;
+            }
+        }
+
+        if (result == IndexResult::Waiting) return false;
+        // Keep the rejection in RAM. A new response can repair the day
+        // even when we could not publish the derived marker.
+        bad.editor.reset();
+        bad.write_failed = true;
+        return true;
+    } catch (const std::bad_alloc &) {
+        suspect->editor.reset();
+        suspect->write_failed = true;
+        return true;
+    }
+
     SummaryObservation observation;
     std::string serial;
     std::string base_path;
@@ -203,6 +296,7 @@ struct SummaryArchive::Impl {
 
     void cancel() {
         ++index_revision;
+        verify_cursor.reset();
         pages.reset();
         head_loader.reset();
         if (prepared.valid()) read->release_prepared(prepared);
@@ -408,7 +502,11 @@ struct SummaryArchive::Impl {
         if (value.payload && value.payload->size() > AC_REPORT_MAX_PAYLOAD_BYTES) return false;
 
         if (!loaded || serial != value.device_serial) {
-            if (serial != value.device_serial) repair_index = false;
+            if (serial != value.device_serial) {
+                repair_index = false;
+                suspect.reset();
+                verify_buckets = 0;
+            }
             forget();
             serial = value.device_serial;
             base_path = std::string(SUMMARY_ARCHIVE_ROOT) + "/" + hex(digest(serial.data(), serial.size()));
@@ -419,7 +517,9 @@ struct SummaryArchive::Impl {
 
         observation = value;
         const size_t records = loaded ? status.records : 0;
+        const auto damaged = status.damaged_records;
         status = {};
+        status.damaged_records = damaged;
         status.active = true;
         status.reason = observation.reason;
         status.from_ms = observation.from_ms;
@@ -533,6 +633,10 @@ struct SummaryArchive::Impl {
         }
         loaded = true;
         if (journal_saved) {
+            if (suspect) {
+                suspect->write_failed = false;
+                suspect->step = Damage::Select;
+            }
             journal_saved = false;
             status.active = false;
             observation = {};
@@ -808,7 +912,20 @@ struct SummaryArchive::Impl {
                 if (result == IndexResult::Waiting) return false;
                 if (result == IndexResult::Invalid) return rebuild_index();
                 if (result != IndexResult::Ready) return fail("summary_index_page_unavailable");
-                if (const auto *row = pages.get(day)) known_days[it->first] = row->digest;
+                if (const auto *row = pages.get(day); row && row->length) {
+                    if (row->digest == it->second && (verify_buckets & (1u << (unsigned(it->first) % 32)))) {
+                        if (!verify_cursor) {
+                            verify_cursor = std::allocate_shared<Cursor>(LargeAllocator<Cursor>());
+                            verify_cursor->reader.begin(*read);
+                        }
+                        const auto checked = read_indexed_day(*verify_cursor, *row, path + ".journal",
+                            serial, pages.checkpoint(), generation, it->first);
+                        if (checked == IndexResult::Waiting) return false;
+                        verify_cursor.reset();
+                        if (checked == IndexResult::Unavailable) return fail("summary_archive_read_failed");
+                        if (checked == IndexResult::Ready) known_days[it->first] = row->digest;
+                    } else known_days[it->first] = row->digest;
+                }
             }
             ++it;
             if (it != next.end()) next_page_day = it->first;
@@ -847,7 +964,8 @@ struct SummaryArchive::Impl {
             const auto *bytes = observation.payload->data() + slice.offset;
             const auto &key = next.at(day);
             const auto previous = known_days.find(day);
-            const bool changed = previous == known_days.end() || previous->second != key;
+            const bool changed = previous == known_days.end() || previous->second != key ||
+                (suspect && suspect->copy.segment == segment && suspect->day == day);
             if (changed && !added.count(key)) {
                 const size_t offset = raw.size();
                 if (!raw.append(bytes, length)) throw std::bad_alloc();
@@ -1014,6 +1132,7 @@ bool SummaryArchive::start(const SummaryObservation &observation) {
     if (!impl_) return false;
 
     try {
+        if (impl_->suspect && impl_->suspect->editor) return false;
         return impl_->start(observation);
     } catch (const std::bad_alloc &) {
         impl_->fail("summary_archive_memory");
@@ -1024,6 +1143,7 @@ bool SummaryArchive::start(const SummaryObservation &observation) {
 bool SummaryArchive::poll() {
     if (!impl_) return false;
     try {
+        if (!impl_->status.active && impl_->suspect) return impl_->mark_damage();
         switch (impl_->phase) {
             case Impl::Phase::Discover: return impl_->discover();
             case Impl::Phase::Head: return impl_->load_head();
@@ -1057,6 +1177,8 @@ bool SummaryArchive::retry(const SummaryObservation &observation) {
 
 void SummaryArchive::forget_media() {
     if (impl_) {
+        impl_->suspect.reset();
+        impl_->verify_buckets = 0;
         impl_->forget();
         impl_->parts.clear();
         impl_->repair_index = false;
@@ -1169,6 +1291,11 @@ Visit read_indexed_day(SummaryArchive::Cursor &c, const SummaryIndexedRecord &ro
 
 SummaryArchive::VisitResult SummaryArchive::visit_committed_days(
     Cursor &c, void *context, VisitRecord visit, SleepDayId only) const {
+    if (impl_ && only.valid() && impl_->loaded && impl_->suspect && !impl_->suspect->write_failed) {
+        if (!impl_->status.active) impl_->mark_damage();
+        return VisitResult::Waiting;
+    }
+    if (c.damaged) return VisitResult::Unavailable;
     if (!impl_ || !impl_->loaded || (!visit && !only.valid()) ||
         impl_->pages.checkpoint().sequence != impl_->sequence)
         return VisitResult::Unavailable;
@@ -1231,10 +1358,20 @@ SummaryArchive::VisitResult SummaryArchive::visit_committed_days(
         const auto &loc = c.rows[i];
         const auto path = impl_->part_path(loc.segment)+".journal";
         if (only.valid()) {
+            if (!loc.record.length) {
+                c.damaged = true;
+                return VisitResult::Unavailable;
+            }
             const auto verified = read_indexed_day(c, loc.record, path, impl_->serial,
                 checkpoint(*impl_->parts.find(loc.segment)), impl_->generation, only.epoch_days());
             if (verified == VisitResult::Invalid) {
                 c.damaged = true;
+                if (!impl_->suspect || impl_->suspect->day != first+int(i) ||
+                    impl_->suspect->copy.segment != loc.segment ||
+                    impl_->suspect->copy.record.offset != loc.record.offset) {
+                    impl_->note_damage(first+i, loc);
+                    return VisitResult::Waiting;
+                }
                 return VisitResult::Unavailable;
             }
             if (verified != VisitResult::Ready) return verified;
