@@ -6,7 +6,6 @@
 #include <stdint.h>
 
 #include "board_report.h"
-#include "display_report_summary.h"
 #include "edf_session_metadata.h"
 #include "night_catalog_refresh_service.h"
 #include "night_catalog_store_service.h"
@@ -303,6 +302,8 @@ public:
         std::shared_ptr<const ReportPeriodResult> *ready = nullptr,
         bool retry_failed = false);
     std::shared_ptr<const ReportPeriodResult> period_snapshot(ReportPeriodKey key) const;
+    // Requests fresh data; returns the last successful summary on this medium.
+    ReportCatalogSummary request_latest_summary();
     bool completion_snapshot(uint32_t &serial, ReportEngineCompletion &night) const;
     OperationAdmission publish_session_ended(
         uint32_t sessions_ended,
@@ -345,7 +346,6 @@ public:
     }
     std::shared_ptr<const ReportSignalStoreCatalog>
         store_catalog_snapshot() const;
-    DisplayReportSummary display_summary_snapshot() const;
     ReportMemoryUsage memory_usage() const;
 
     ReportNightQuery query_night(SleepDayId sleep_day) const;

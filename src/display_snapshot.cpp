@@ -83,7 +83,7 @@ DisplaySnapshot compose_display_snapshot(
     const TherapyTelemetrySnapshot &telemetry,
     const ExportTaskControlSnapshot &exports,
     int therapy_mode,
-    const DisplayReportSummary &reports) {
+    const ReportCatalogSummary &reports) {
     DisplaySnapshot out;
 
     if (system.time.esp_time_valid) {

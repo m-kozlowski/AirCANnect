@@ -1295,7 +1295,7 @@ static void refresh_status_presentations(uint32_t now_ms) {
             therapy_telemetry_broker.snapshot(snapshot.now_ms),
             export_coordinator.status_snapshot(),
             therapy_mode,
-            report_task.display_summary_snapshot());
+            report_task.request_latest_summary());
         display_manager.publish(display_snapshot, now_ms);
     }
 

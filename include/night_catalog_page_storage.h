@@ -69,6 +69,7 @@ public:
     std::shared_ptr<const ReportCalendarDays> present_days() const { return present_; }
     bool diagnostic_counts(uint32_t &conflicts, uint32_t &unresolved) const;
     uint64_t month_version(SleepDayId day) const;
+    SleepDayId newest_month_with_resolved_night() const;
     const NightCatalogMonthRef *committed_month(SleepDayId day) const;
     const NightCatalogAvailableYears &available_years() const { return available_years_; }
     size_t unavailable_sources() const { return unavailable_; }

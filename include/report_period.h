@@ -5,6 +5,7 @@
 #include "large_allocator.h"
 #include "large_text_buffer.h"
 #include "report_calendar_days.h"
+#include "report_catalog_summary.h"
 #include "report_signal_store_catalog.h"
 #include "report_signal_store_metadata_loader.h"
 #include "storage_bounded_file_loader.h"
@@ -28,12 +29,20 @@ struct ReportPeriodKey {
     std::shared_ptr<const ReportSessionSelection> sessions;
     SourceRevision source_revision;
     uint32_t generation = 0;
+    bool latest_catalog = false;
+
+    static ReportPeriodKey latest_30_days() {
+        ReportPeriodKey key;
+        key.days = 30;
+        key.latest_catalog = true;
+        return key;
+    }
 
     bool valid() const;
     SleepDayId first() const;
     bool operator==(const ReportPeriodKey &other) const {
         return end == other.end && days == other.days && source_revision == other.source_revision &&
-            generation == other.generation &&
+            generation == other.generation && latest_catalog == other.latest_catalog &&
             ((!sessions && !other.sessions) ||
              (sessions && other.sessions && *sessions == *other.sessions));
     }
@@ -43,6 +52,7 @@ struct ReportPeriodResult {
     ReportPeriodKey key;
     uint64_t revision = 0;
     LargeTextBuffer body;
+    ReportCatalogSummary summary;
     char error[AC_STORAGE_ERROR_MAX] = {};
 };
 
@@ -66,8 +76,10 @@ public:
                       std::shared_ptr<const ReportCalendarDays> days,
                       std::shared_ptr<const ReportSignalStoreCatalog> store,
                       std::shared_ptr<const NightCatalogLayoutIssues> layout_issues = {});
+    bool start_latest_months(std::shared_ptr<const ReportCalendarDays> days, SleepDayId candidate);
     SleepDayId needed_month() const;
     void supply_month(std::shared_ptr<const NightCatalog> month);
+    void fail_month(const char *error);
     bool poll();
     void cancel();
     void clear_cache();
@@ -80,6 +92,10 @@ private:
                  std::shared_ptr<const NightCatalogLayoutIssues> issues);
     struct Runtime;
     struct Cache;
+    struct CatalogWork;
+    bool start_catalog(ReportPeriodKey key, std::shared_ptr<const ReportCalendarDays> days,
+                       std::shared_ptr<const NightCatalog> catalog, SleepDayId candidate);
+    std::shared_ptr<CatalogWork> catalog_work_;
     std::shared_ptr<Runtime> runtime_;
     std::shared_ptr<Cache> cache_;
     ReportSignalStoreMetadataLoader metadata_loader_;

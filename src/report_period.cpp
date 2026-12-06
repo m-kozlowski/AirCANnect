@@ -99,6 +99,8 @@ bool metadata_matches_snapshot(
 }  // namespace
 
 bool ReportPeriodKey::valid() const {
+    if (latest_catalog) return !end.valid() && days == 30 && !sessions &&
+        !source_revision.valid() && !generation;
     if (sessions) {
         return end.valid() && days == 1 && !sessions->empty() &&
             source_revision.valid() && generation &&
@@ -639,6 +641,27 @@ struct ReportPeriodService::Runtime {
     }
 };
 
+struct ReportPeriodService::CatalogWork {
+    ReportCatalogSummaryBuilder builder;
+    std::shared_ptr<ReportPeriodResult> result;
+};
+
+bool ReportPeriodService::start_catalog(ReportPeriodKey key,
+        std::shared_ptr<const ReportCalendarDays> days, std::shared_ptr<const NightCatalog> catalog,
+        SleepDayId candidate) {
+    cancel();
+    if (!key.valid() || (!days && !catalog)) return false;
+    try {
+        auto work = std::allocate_shared<CatalogWork>(LargeAllocator<CatalogWork>());
+        work->result = std::make_shared<ReportPeriodResult>();
+        work->result->key = key;
+        work->builder.begin(std::move(days), candidate);
+        if (catalog) work->builder.append(*catalog);
+        catalog_work_ = std::move(work);
+        return true;
+    } catch (const std::bad_alloc &) { return false; }
+}
+
 ReportPeriodService::ReportPeriodService() = default;
 ReportPeriodService::~ReportPeriodService() { cancel(); }
 
@@ -657,6 +680,7 @@ bool ReportPeriodService::start(ReportPeriodKey key,
     std::shared_ptr<const NightCatalog> catalog,
     std::shared_ptr<const ReportSignalStoreCatalog> store, uint64_t revision,
     std::shared_ptr<const NightCatalogLayoutIssues> layout_issues) {
+    if (key.latest_catalog) return start_catalog(key, {}, std::move(catalog), {});
     if (!catalog || !prepare(key, std::move(store), std::move(layout_issues))) return false;
     runtime_->catalog = std::move(catalog);
     runtime_->result->revision = revision;
@@ -667,10 +691,16 @@ bool ReportPeriodService::start_months(ReportPeriodKey key,
     std::shared_ptr<const ReportCalendarDays> days,
     std::shared_ptr<const ReportSignalStoreCatalog> store,
     std::shared_ptr<const NightCatalogLayoutIssues> issues) {
+    if (key.latest_catalog) return false;
     if (!days || !prepare(key, std::move(store), std::move(issues))) return false;
     runtime_->days = std::move(days);
     runtime_->result->revision = begin_revision(key);
     return true;
+}
+
+bool ReportPeriodService::start_latest_months(std::shared_ptr<const ReportCalendarDays> days,
+        SleepDayId candidate) {
+    return start_catalog(ReportPeriodKey::latest_30_days(), std::move(days), {}, candidate);
 }
 
 bool ReportPeriodService::prepare(ReportPeriodKey key,
@@ -695,6 +725,7 @@ bool ReportPeriodService::prepare(ReportPeriodKey key,
 }
 
 SleepDayId ReportPeriodService::needed_month() const {
+    if (catalog_work_) return catalog_work_->builder.needed_month();
     if (!active()) return {};
     const auto &r = *runtime_;
     if (!r.days || r.phase != Runtime::Phase::Night || r.cursor == r.result->key.days) return {};
@@ -705,15 +736,28 @@ SleepDayId ReportPeriodService::needed_month() const {
 }
 
 void ReportPeriodService::supply_month(std::shared_ptr<const NightCatalog> month) {
+    if (catalog_work_ && month && !catalog_work_->builder.append(*month))
+        fail_month("period_month_inconsistent");
     if (runtime_ && runtime_->days) runtime_->catalog = std::move(month);
 }
 
 bool ReportPeriodService::active() const {
+    if (catalog_work_) return catalog_work_->builder.needed_month().valid();
     return runtime_ && runtime_->phase != Runtime::Phase::Done;
 }
 
+void ReportPeriodService::fail_month(const char *error) {
+    if (!error) error = "period_month_unavailable";
+    if (catalog_work_) {
+        copy_cstr(catalog_work_->result->error, sizeof(catalog_work_->result->error), error);
+        catalog_work_->builder = {};
+    } else if (runtime_) {
+        runtime_->fail(error);
+    }
+}
+
 bool ReportPeriodService::poll() {
-    if (!active()) return false;
+    if (catalog_work_ || !active()) return false;
     auto &r = *runtime_;
     using Phase = Runtime::Phase;
     if (r.phase == Phase::Night) {
@@ -1152,6 +1196,7 @@ bool ReportPeriodService::poll() {
 }
 
 void ReportPeriodService::cancel() {
+    catalog_work_.reset();
     metadata_loader_.reset();
     loader_.reset();
     if (write_port_ && write_ticket_.valid()) write_port_->abandon(write_ticket_);
@@ -1160,6 +1205,12 @@ void ReportPeriodService::cancel() {
 }
 
 std::shared_ptr<const ReportPeriodResult> ReportPeriodService::take_completed() {
+    if (catalog_work_ && !active()) {
+        auto result = std::move(catalog_work_->result);
+        result->summary = catalog_work_->builder.finish();
+        catalog_work_.reset();
+        return result;
+    }
     if (!runtime_ || active()) return {};
     auto out = std::move(runtime_->result);
     runtime_.reset();

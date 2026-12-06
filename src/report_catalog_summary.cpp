@@ -1,6 +1,4 @@
-#include "display_report_summary.h"
-
-#include <stdio.h>
+#include "report_catalog_summary.h"
 
 #include "night_catalog.h"
 #include "report_calendar_days.h"
@@ -8,18 +6,9 @@
 namespace aircannect {
 namespace {
 
-void format_date(SleepDayId sleep_day, char (&out)[11]) {
-    char compact[9] = {};
-    if (!sleep_day.format_yyyymmdd(compact, sizeof(compact))) return;
-
-    snprintf(out, sizeof(out), "%.4s-%.2s-%.2s",
-             compact, compact + 4, compact + 6);
-}
-
-void set_latest(DisplayReportSummary &out, const NightCatalog &catalog,
+void set_latest(ReportCatalogSummary &out, const NightCatalog &catalog,
                 const NightCatalogRecord *latest) {
-    out.latest.valid = true;
-    format_date(latest->sleep_day, out.latest.date);
+    out.latest.day = latest->sleep_day;
     out.latest.duration_valid =
         latest->metrics.has(NightCatalogMetric::DurationMinutes) ||
         latest->session_count > 0;
@@ -50,14 +39,14 @@ void set_latest(DisplayReportSummary &out, const NightCatalog &catalog,
 
 }  // namespace
 
-void DisplayReportSummaryBuilder::begin(std::shared_ptr<const ReportCalendarDays> days) {
+void ReportCatalogSummaryBuilder::begin(std::shared_ptr<const ReportCalendarDays> days, SleepDayId candidate) {
     *this = {};
     days_ = std::move(days);
-    if (days_) next_ = days_->nearest(INT32_MAX, false);
+    next_ = candidate;
 }
 
-void DisplayReportSummaryBuilder::append(const NightCatalog &catalog) {
-    if (days_ && (!next_.valid() || !catalog.find(next_))) return;
+bool ReportCatalogSummaryBuilder::append(const NightCatalog &catalog) {
+    if (days_ && (!next_.valid() || !catalog.find(next_))) return false;
     auto &out = summary_;
 
     for (size_t i = 0; i < catalog.size(); ++i) {
@@ -66,7 +55,7 @@ void DisplayReportSummaryBuilder::append(const NightCatalog &catalog) {
         if (record->sleep_day.epoch_days() < first_day_) break;
         if (record->unresolved_history) continue;
 
-        if (!out.latest.valid) {
+        if (!out.latest.day.valid()) {
             set_latest(out, catalog, record);
             first_day_ = record->sleep_day.epoch_days() - 29;
         }
@@ -119,13 +108,17 @@ void DisplayReportSummaryBuilder::append(const NightCatalog &catalog) {
     }
 
     if (days_) {
+        // The year directory promised a resolved row in the starting month.
+        // Do not turn an inconsistent page into a search through older years.
+        if (!out.latest.day.valid()) return false;
         const auto oldest = catalog.record(catalog.size() - 1)->sleep_day;
         next_ = days_->nearest(oldest.epoch_days() - 1, false);
         if (next_.epoch_days() < first_day_) next_ = {};
     }
+    return true;
 }
 
-DisplayReportSummary DisplayReportSummaryBuilder::finish() const {
+ReportCatalogSummary ReportCatalogSummaryBuilder::finish() const {
     auto out = summary_;
     out.last_30_days.valid = out.last_30_days.used_nights > 0;
     if (duration_nights > 0 &&
@@ -166,12 +159,6 @@ DisplayReportSummary DisplayReportSummaryBuilder::finish() const {
             static_cast<float>(weighted_leak_95 / leak_95_minutes);
     }
     return out;
-}
-
-DisplayReportSummary build_display_report_summary(const NightCatalog &catalog) {
-    DisplayReportSummaryBuilder builder;
-    builder.append(catalog);
-    return builder.finish();
 }
 
 }  // namespace aircannect

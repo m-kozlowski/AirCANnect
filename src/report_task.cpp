@@ -88,10 +88,7 @@ struct ReportTaskCommand {
     uint32_t generation = 0;
     SleepDayId first_day;
     SleepDayId last_day;
-    uint16_t period_days = 0;
-    std::shared_ptr<const ReportSessionSelection> period_sessions;
-    SourceRevision period_source_revision;
-    uint32_t period_generation = 0;
+    ReportPeriodKey period;
 };
 
 struct PendingCatalogRefresh {
@@ -130,7 +127,6 @@ struct ReportNightFailureEntry {
 struct ReportPublishedState {
     std::shared_ptr<const NightCatalog> catalog;
     std::shared_ptr<const ReportSignalStoreCatalog> store_catalog;
-    DisplayReportSummary display_summary;
     std::shared_ptr<const ReportCatalogJson> catalog_json;
     std::shared_ptr<const NightCatalogLayoutIssues> layout_issues;
     std::shared_ptr<const ReportOximetryDevices> oximetry_devices;
@@ -140,6 +136,8 @@ struct ReportPublishedState {
     bool migrating = false;
 
     uint64_t period_inputs(const ReportPeriodKey &key) const {
+        // Catalog-only periods depend on committed nights, not plot metadata.
+        if (key.latest_catalog) return 0;
         if (indexed_days) {
             return report_period_store_revision(key, *indexed_days, store_catalog.get(), layout_issues.get());
         }
@@ -160,10 +158,12 @@ struct PeriodWindow {
     SleepDayId first, last;
     uint64_t inputs = 0;
     bool monthly = false;
+    bool moving_end = false;
     std::atomic<bool> stale{true};
 
-    void set(const ReportPeriodKey &key, uint64_t stamp, bool paged) {
-        first = key.first();
+    void set(const ReportPeriodKey &key, uint64_t stamp, bool paged, SleepDayId resolved_end = {}) {
+        moving_end = key.latest_catalog;
+        first = moving_end ? ReportPeriodKey{resolved_end, key.days}.first() : key.first();
         last = key.end;
         inputs = stamp;
         monthly = paged;
@@ -171,7 +171,7 @@ struct PeriodWindow {
     }
 
     void changed(SleepDayId day) {
-        if (!day.valid() || (!(day < first) && !(last < day))) stale = true;
+        if (!day.valid() || (!(day < first) && (moving_end || !(last < day)))) stale = true;
     }
 };
 
@@ -356,7 +356,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         ReportTaskCommand command,
         std::shared_ptr<const ReportPeriodResult> *period_ready = nullptr,
         bool retry_failed = false) {
-        if (!lock()) return OperationAdmission::Busy;
+        if (!(command.period.latest_catalog ? lock(0) : lock())) return OperationAdmission::Busy;
         if (storage_suspend_requested.load()) {
             unlock();
             return OperationAdmission::Rejected;
@@ -389,8 +389,11 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
 
         std::shared_ptr<const ReportPeriodResult> *retry_slot = nullptr;
         if (command.kind == ReportTaskCommandKind::Period) {
-            const ReportPeriodKey key{command.sleep_day, command.period_days, command.period_sessions,
-                command.period_source_revision, command.period_generation};
+            const auto &key = command.period;
+            if (key.latest_catalog && (!published || (!published->indexed_days && !published->catalog))) {
+                unlock();
+                return OperationAdmission::Busy;
+            }
             if (period_running && period_key == key) {
                 unlock();
                 return OperationAdmission::Accepted;
@@ -432,12 +435,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         for (size_t i = 0; i < command_count; ++i) {
             ReportTaskCommand &queued = commands[i];
             if (queued.kind != command.kind) continue;
-            if (queued.period_days != command.period_days) continue;
-            if (queued.kind == ReportTaskCommandKind::Period &&
-                !(ReportPeriodKey{queued.sleep_day, queued.period_days, queued.period_sessions,
-                    queued.period_source_revision, queued.period_generation} ==
-                  ReportPeriodKey{command.sleep_day, command.period_days, command.period_sessions,
-                    command.period_source_revision, command.period_generation})) continue;
+            if (queued.kind == ReportTaskCommandKind::Period && !(queued.period == command.period)) continue;
             if (queued.sleep_day == command.sleep_day) {
                 if (queued.intent == ReportRequestIntent::Build &&
                     command.intent == ReportRequestIntent::LoadMetadata) {
@@ -525,8 +523,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         commands[--command_count] = {};
         if (command.kind == ReportTaskCommandKind::Period) {
             period_running = true;
-            period_key = {command.sleep_day, command.period_days, command.period_sessions,
-                command.period_source_revision, command.period_generation};
+            period_key = command.period;
         }
         unlock();
         return true;
@@ -536,7 +533,9 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
             const ReportPeriodKey &key, const std::shared_ptr<const ReportPublishedState> &state) {
         if (!state || (!state->indexed_days && !state->catalog)) return nullptr;
 
-        for (size_t i = 0; i < 5; ++i) {
+        const size_t first = key.latest_catalog ? WebPeriodSlots : 0;
+        const size_t end = key.latest_catalog ? WebPeriodSlots + 1 : WebPeriodSlots;
+        for (size_t i = first; i < end; ++i) {
             if (!period_cache[i] || !(period_cache[i]->key == key)) continue;
             const auto &window = period_windows[i];
             if (window.monthly == bool(state->indexed_days) &&
@@ -546,11 +545,17 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
     }
 
     void start_period(const std::shared_ptr<const ReportPublishedState> &state) {
+        period_month_read = {};
         period_completed.reset();
         const auto revision = state ? state->period_inputs(period_key) : 0;
         current_period.set(period_key, revision, state && state->indexed_days);
 
-        if (state && (state->indexed_days
+        if (state && state->indexed_days && period_key.latest_catalog) {
+            const auto legacy = legacy_view.legacy_directory();
+            const auto candidate = !catalog_pages.present_days() && legacy ? legacy->latest_resolved :
+                catalog_pages.newest_month_with_resolved_night();
+            if (period_service.start_latest_months(state->indexed_days, candidate)) return;
+        } else if (state && (state->indexed_days
                 ? period_service.start_months(period_key, state->indexed_days, state->store_catalog,
                                               state->layout_issues)
                 : period_service.start(period_key, state->catalog, state->store_catalog, revision,
@@ -567,32 +572,6 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
     void report_consumer_dates_changed(SleepDayId day = {}) {
         current_period.changed(day);
         for (auto &window : period_windows) window.changed(day);
-        display_dirty = true;
-    }
-
-    bool poll_display_summary() {
-        const auto days = catalog_pages.present_days();
-        if (!days) return false;
-
-        if (display_dirty) {
-            display_builder.begin(days);
-            display_dirty = false;
-        } else if (!display_builder.needed_month().valid()) return false;
-
-        const auto day = display_builder.needed_month();
-        if (day.valid()) {
-            bool pending = false;
-            const auto month = task_owner.month_snapshot(day, pending);
-            if (!month || !month->find(day)) return false;
-
-            display_builder.append(*month);
-            if (display_builder.needed_month().valid()) return true;
-        }
-
-        display_summary = display_builder.finish();
-        display_builder = {};
-        publish_state();
-        return true;
     }
 
     bool layout_blocked(SleepDayId day) const {
@@ -960,7 +939,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
             requested_month = {};
             requested_month_signal.reset();
             failed_month = 0;
-            for (auto &entry : period_cache) entry.reset();
+            clear_period_cache();
         }
         unlock();
 
@@ -990,6 +969,18 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
         return std::atomic_load_explicit(
             &published, std::memory_order_acquire);
+#pragma GCC diagnostic pop
+    }
+
+    void clear_period_cache() {
+        for (auto &entry : period_cache) entry.reset();
+        publish_latest_success({});
+    }
+
+    void publish_latest_success(std::shared_ptr<const ReportPeriodResult> result) {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+        std::atomic_store_explicit(&latest_success, std::move(result), std::memory_order_release);
 #pragma GCC diagnostic pop
     }
 
@@ -1088,8 +1079,6 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
 
         period_service.cancel();
         period_service.clear_cache();
-        display_builder = {};
-        display_summary = {};
         catalog_store.forget_media();
         store_catalog_loader.cancel();
         store_catalog_loader.reset();
@@ -1326,7 +1315,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
 
         std::shared_ptr<const ReportPublishedState> next =
             std::make_shared<ReportPublishedState>(ReportPublishedState{
-                catalog, store_catalog, display_summary, json,
+                catalog, store_catalog, json,
                 catalog_store.layout_issues(), oximetry_archive.devices(), indexed_dates(false),
                 {resident_months[0], resident_months[1]},
                 {absent_metadata[0], absent_metadata[1]}, catalog_load_pending});
@@ -1396,7 +1385,11 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
 
         catalog = std::move(next);
         oximetry_clock_catalog_ready = true;
-        if (!catalog_pages.present_days()) display_summary = build_display_report_summary(*catalog);
+        if (!catalog_pages.present_days()) {
+            // Legacy publication replaces the catalog without a changed-date list.
+            if (current_period.moving_end) current_period.changed({});
+            for (auto &window : period_windows) if (window.moving_end) window.changed({});
+        }
         if (catalog_pages.present_days()) engine.use_month(catalog);
         else engine.publish_catalog(catalog);
 
@@ -3509,7 +3502,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
             rebuild = {};
             period_running = false;
             period_key = {};
-            for (auto &cached : period_cache) cached.reset();
+            clear_period_cache();
             period_completed.reset();
             for (auto &failure : failures) failure = {};
             for (auto &failure : metadata_failures) failure = {};
@@ -3627,9 +3620,6 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
             reset_background_pass();
             invalidate_spool_availability();
             observed_engine_completion = {};
-            display_builder = {};
-            display_dirty = true;
-            display_summary = {};
             (void)publish_state();
             storage_paused.store(true);
             publish_status();
@@ -3685,6 +3675,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
     uint32_t date_preview_generation = 0;
     std::weak_ptr<const ReportSignalStoreCatalog> date_preview_store;
     ReportPeriodService period_service;
+    ReportMonthRead period_month_read;
     ReportOximetrySignalBuilder oximetry_signals;
     ReportOximetryArchive oximetry_archive;
     bool oximetry_clock_catalog_ready = false;
@@ -3694,9 +3685,11 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
     std::shared_ptr<const ExportRequest> oximetry_export_request;
     std::shared_ptr<const ReportOximetryExportDay> oximetry_export_result;
     ReportPeriodKey period_key;
-    PeriodWindow current_period, period_windows[5];
+    static constexpr size_t WebPeriodSlots = 5;
+    PeriodWindow current_period, period_windows[WebPeriodSlots + 1];
     bool period_running = false;
-    std::shared_ptr<const ReportPeriodResult> period_cache[5];
+    std::shared_ptr<const ReportPeriodResult> period_cache[WebPeriodSlots + 1];
+    std::shared_ptr<const ReportPeriodResult> latest_success;
     std::shared_ptr<const ReportPeriodResult> period_completed;
     size_t period_cache_cursor = 0;
 
@@ -3718,9 +3711,6 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
 
     std::shared_ptr<const NightCatalog> catalog;
     std::shared_ptr<const ReportSignalStoreCatalog> store_catalog;
-    DisplayReportSummary display_summary;
-    DisplayReportSummaryBuilder display_builder;
-    bool display_dirty = true;
     std::shared_ptr<const ReportPublishedState> published;
     bool presentation_pending = false;
     bool settled = false;
@@ -4058,10 +4048,7 @@ OperationAdmission ReportTask::request_period(
     ReportTaskCommand command;
     command.kind = ReportTaskCommandKind::Period;
     command.sleep_day = key.end;
-    command.period_days = key.days;
-    command.period_sessions = key.sessions;
-    command.period_source_revision = key.source_revision;
-    command.period_generation = key.generation;
+    command.period = std::move(key);
     return runtime_->enqueue(command, ready, retry_failed);
 }
 
@@ -4072,6 +4059,16 @@ std::shared_ptr<const ReportPeriodResult> ReportTask::period_snapshot(ReportPeri
     const auto result = slot ? *slot : nullptr;
     runtime_->unlock();
     return result;
+}
+
+ReportCatalogSummary ReportTask::request_latest_summary() {
+    if (!runtime_ || runtime_->storage_suspend_requested.load()) return {};
+    request_period(ReportPeriodKey::latest_30_days());
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+    const auto last = std::atomic_load_explicit(&runtime_->latest_success, std::memory_order_acquire);
+#pragma GCC diagnostic pop
+    return last ? last->summary : ReportCatalogSummary{};
 }
 
 bool ReportTask::completion_snapshot(uint32_t &serial, ReportEngineCompletion &night) const {
@@ -4314,13 +4311,6 @@ ReportTask::store_catalog_snapshot() const {
     const std::shared_ptr<const ReportPublishedState> state =
         runtime_->published_state();
     return state ? state->store_catalog : nullptr;
-}
-
-DisplayReportSummary ReportTask::display_summary_snapshot() const {
-    if (!runtime_) return {};
-    const std::shared_ptr<const ReportPublishedState> state =
-        runtime_->published_state();
-    return state ? state->display_summary : DisplayReportSummary{};
 }
 
 ReportMemoryUsage ReportTask::memory_usage() const {
@@ -4704,7 +4694,7 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
     if (runtime.date_repair.status().state == ReportDateRepairState::Complete &&
         !runtime.date_repair_observed) {
         if (!runtime.lock(0)) return worked;
-        for (auto &entry : runtime.period_cache) entry.reset();
+        runtime.clear_period_cache();
         runtime.unlock();
 
         runtime.date_repair_observed = true;
@@ -4767,7 +4757,6 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
         (!runtime.activity.manual_update_check_active || runtime.activity.foreground_report_demand);
 
     if (catalog_load_allowed) worked = runtime.poll_requested_month(now_ms) || worked;
-    if (catalog_load_allowed) worked = runtime.poll_display_summary() || worked;
     if (runtime.catalog_load_pending && runtime.store_purpose == CatalogStorePurpose::None) {
         if (catalog_load_allowed && summary_media_available) {
             worked = runtime.poll_index_start(now_ms) || worked;
@@ -5618,7 +5607,9 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
         const auto day = runtime.period_service.needed_month();
         if (day.valid()) {
             bool pending = false;
-            runtime.period_service.supply_month(month_snapshot(day, pending));
+            const auto page = month_snapshot(day, pending, &runtime.period_month_read);
+            if (page) runtime.period_service.supply_month(page);
+            else if (!pending) runtime.period_service.fail_month(runtime.period_month_read.error);
         }
         worked = runtime.period_service.poll() || worked;
         if (!runtime.period_completed) runtime.period_completed = runtime.period_service.take_completed();
@@ -5634,17 +5625,21 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
         }
 
         if (runtime.period_completed && runtime.lock(0)) {
-            std::shared_ptr<const ReportPeriodResult> *slot = nullptr;
-            for (auto &cached : runtime.period_cache) {
-                if (cached && cached->key == runtime.period_completed->key) {
-                    slot = &cached;
-                    break;
+            size_t index = Runtime::WebPeriodSlots;
+            if (!runtime.period_key.latest_catalog) {
+                for (index = 0; index < Runtime::WebPeriodSlots; ++index) {
+                    const auto &cached = runtime.period_cache[index];
+                    if (cached && cached->key == runtime.period_key) break;
                 }
+                if (index == Runtime::WebPeriodSlots) index = runtime.period_cache_cursor++ % Runtime::WebPeriodSlots;
             }
-            if (!slot) slot = &runtime.period_cache[runtime.period_cache_cursor++ % 5];
+            auto *slot = &runtime.period_cache[index];
             runtime.period_windows[slot - runtime.period_cache].set(
-                runtime.period_key, runtime.current_period.inputs, runtime.current_period.monthly);
+                runtime.period_key, runtime.current_period.inputs, runtime.current_period.monthly,
+                runtime.period_completed->summary.latest.day);
             *slot = runtime.period_completed;
+            if (runtime.period_key.latest_catalog && !runtime.period_completed->error[0])
+                runtime.publish_latest_success(runtime.period_completed);
 
             runtime.completion_serial = increment_generation(runtime.completion_serial);
             runtime.period_running = false;

@@ -83,6 +83,7 @@ class ReportSignalStoreCatalog;
 class NightCatalogLegacyDirectory {
 public:
     ReportCalendarDays present, visible;
+    SleepDayId latest_resolved;
 
 private:
     friend class NightCatalogMonthInput;

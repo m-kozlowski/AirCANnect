@@ -1637,6 +1637,8 @@ void NightCatalogMonthInput::directory_rows(const uint8_t *bytes, size_t length)
             auto &months = directory_->months_;
             if (months.empty() || months.back().first_day != first_day) months.push_back({first_day, next});
             directory_->present.set(row.sleep_day, true);
+            if (!row.unresolved_history && !directory_->latest_resolved.valid())
+                directory_->latest_resolved = row.sleep_day;
 
             bool needs_metadata;
             if (report_calendar_night_visible(row, directory_store_.get(), &needs_metadata)) {

@@ -584,7 +584,7 @@ void DisplayManager::render_idle_dashboard(
 
 void DisplayManager::render_idle_latest(const DisplaySnapshot &snapshot,
                                        uint8_t part) {
-    const DisplayNightSummary &night = snapshot.reports.latest;
+    const ReportLatestNight &night = snapshot.reports.latest;
     StatusRow rows[4] = {
         {"THERAPY"}, {"AHI / RDI"},
         {compact_layout_ ? "PRESSURE P50/P95" : "PRESSURE P50 / P95"},
@@ -609,13 +609,18 @@ void DisplayManager::render_idle_latest(const DisplaySnapshot &snapshot,
                        night.leak_95_valid, night.leak_95_l_min,
                        rows[3].value, sizeof(rows[3].value));
 
-    draw_status_page(night.valid ? night.date : "LATEST NIGHT",
+    char compact[9] = {}, date[11] = {};
+    if (night.day.format_yyyymmdd(compact, sizeof(compact))) {
+        snprintf(date, sizeof(date), "%.4s-%.2s-%.2s", compact, compact + 4, compact + 6);
+    }
+
+    draw_status_page(date[0] ? date : "LATEST NIGHT",
                      COLOR_ACCENT, 2, rows, part);
 }
 
 void DisplayManager::render_idle_period(const DisplaySnapshot &snapshot,
                                        uint8_t part) {
-    const DisplayPeriodSummary &period = snapshot.reports.last_30_days;
+    const ReportPeriodAverages &period = snapshot.reports.last_30_days;
     StatusRow rows[4] = {
         {"USED NIGHTS"}, {"AHI / RDI"},
         {compact_layout_ ? "PRESSURE P50/P95" : "PRESSURE P50 / P95"},

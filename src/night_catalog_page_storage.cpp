@@ -181,6 +181,24 @@ void NightCatalogPageStorage::accept_availability() {
     if (observer_) observer_->months_available(head_, available_years_);
 }
 
+SleepDayId NightCatalogPageStorage::newest_month_with_resolved_night() const {
+    SleepDayId newest;
+    unsigned newest_year = 0;
+    for (const auto &year : available_years_) {
+        if (year.year <= newest_year) continue;
+        for (unsigned m = 12; m; --m) {
+            const auto &ref = year.months[m - 1];
+            if (__builtin_popcount(ref.present) <= ref.unresolved) continue;
+
+            const auto last_present = 32 - __builtin_clz(ref.present);
+            SleepDayId::from_epoch_days(calendar_days_from_civil(year.year, m, last_present), newest);
+            newest_year = year.year;
+            break;
+        }
+    }
+    return newest;
+}
+
 uint64_t NightCatalogPageStorage::month_version(SleepDayId day) const {
     const auto *ref = committed_month(day);
     return ref ? ref->version : 0;
