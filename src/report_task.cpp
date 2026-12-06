@@ -4668,7 +4668,8 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
         bool failed = false;
         if (!runtime.summary_archive.status().active && !observation.device_serial.empty() &&
             (!runtime.summary_retry_attempt || deadline_due(now_ms, runtime.summary_retry_at)))
-            failed = !runtime.summary_archive.start(observation);
+            failed = !(runtime.summary_retry_attempt ? runtime.summary_archive.retry(observation)
+                                                      : runtime.summary_archive.start(observation));
 
         const bool archive_active = runtime.summary_archive.status().active;
         worked = runtime.summary_archive.poll() || worked;

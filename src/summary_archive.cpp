@@ -1,4 +1,6 @@
 #include "summary_archive.h"
+#include "summary_archive_index.h"
+#include "calendar_utils.h"
 
 #include <ArduinoJson.h>
 #include <algorithm>
@@ -107,7 +109,8 @@ void encode_clock(JsonObject target, const SummaryClockObservation &clock) {
 
 struct SummaryArchive::Impl {
     enum class Phase {
-        Idle, Discover, Head, CheckNew, Initialize, Header, Body, Prepare, Write, Commit, Failed
+        Idle, Discover, Head, CheckNew, Initialize, MountIndex, ResetIndex, Header, Body, UpdateIndex,
+        LoadDays, Prepare, Write, Commit, Failed
     };
 
     StorageReadPort *read = nullptr;
@@ -115,6 +118,17 @@ struct SummaryArchive::Impl {
     StorageAtomicWritePort *atomic = nullptr;
     StorageScanPort *scan = nullptr;
     StorageBoundedFileLoader head_loader;
+    SummaryIndexPages pages;
+    using IndexResult = SummaryIndexPages::Result;
+    uint32_t index_revision = 0;
+    uint64_t saved_cursor = 0, saved_sequence = 0;
+    bool checking_tip = false, journal_saved = false;
+    BlobMap searching;
+    ArchiveMap<int32_t, SummaryIndexedRecord> updates;
+    int32_t next_page_day = 0;
+    bool staging = false;
+    uint32_t last_frame = 0;
+    bool repair_index = false;
     OperationTicket ticket;
     StoragePreparedRead prepared;
     size_t prepared_used = 0;
@@ -132,6 +146,8 @@ struct SummaryArchive::Impl {
     DayMap known_days;
     // Pending response until its head commits.
     DayMap next;
+    struct Slice { int32_t day; uint32_t offset, length; };
+    std::vector<Slice, LargeAllocator<Slice>> slices;
     BlobMap blobs;
     BlobMap added;
     uint64_t end = 0;
@@ -152,6 +168,8 @@ struct SummaryArchive::Impl {
     ~Impl() { cancel(); }
 
     void cancel() {
+        ++index_revision;
+        pages.reset();
         head_loader.reset();
         if (prepared.valid()) read->release_prepared(prepared);
         prepared = {};
@@ -189,19 +207,28 @@ struct SummaryArchive::Impl {
         input.clear();
         output.reset();
         known_days.clear();
+        updates.clear();
+        searching.clear();
+        saved_cursor = saved_sequence = 0;
+        next_page_day = 0;
+        staging = checking_tip = journal_saved = false;
         next.clear();
+        decltype(slices){}.swap(slices);
         blobs.clear();
         added.clear();
     }
 
     bool continue_segment(const char *reason) {
+        // A checkpoint is derived. Confirm the damage from a journal boundary
+        // obtained from the source, not from a possibly incorrect page offset.
+        if (checking_tip) return rebuild_index();
+        if (observation.device_serial.empty()) return fail(reason);
         if (segment == UINT32_MAX) return fail("summary_archive_segment_limit");
 
-        cancel();
-        input.clear();
-        known_days.clear();
-        next.clear();
-        blobs.clear();
+        auto current = std::move(observation);
+        forget();
+        observation = std::move(current);
+        status.active = true;
         sequence = end = cursor = replay_sequence = 0;
         loaded = false;
 
@@ -261,6 +288,7 @@ struct SummaryArchive::Impl {
         if (value.payload && value.payload->size() > AC_REPORT_MAX_PAYLOAD_BYTES) return false;
 
         if (!loaded || serial != value.device_serial) {
+            if (serial != value.device_serial) repair_index = false;
             forget();
             serial = value.device_serial;
             base_path = std::string(SUMMARY_ARCHIVE_ROOT) + "/" + hex(digest(serial.data(), serial.size()));
@@ -281,7 +309,7 @@ struct SummaryArchive::Impl {
         status.segment = segment;
         copy_cstr(status.recovery_reason, sizeof(status.recovery_reason), recovery_reason);
         if (++generation == 0) ++generation;
-        phase = loaded ? Phase::Prepare : Phase::Discover;
+        phase = loaded ? Phase::LoadDays : Phase::Discover;
         return true;
     }
 
@@ -308,7 +336,8 @@ struct SummaryArchive::Impl {
         const auto file_size = head_loader.status().file_size;
         auto bytes = head_loader.take_completed();
         head_loader.reset();
-        if (!bytes || bytes->size() != head_size || file_size != head_size ||
+        if (!bytes) return fail("summary_archive_memory");
+        if (bytes->size() != head_size || file_size != head_size ||
             memcmp(bytes->data(), segment ? SEGMENT_HEAD_MAGIC : HEAD_MAGIC, 8))
             return continue_segment("summary_archive_head_invalid");
 
@@ -324,13 +353,72 @@ struct SummaryArchive::Impl {
         sequence = LittleEndian::get_le64(bytes->data() + 16);
         if ((end == 0) != (sequence == 0) || end > UINT32_MAX || (end && end < HEADER))
             return continue_segment("summary_archive_head_invalid");
-        if (!end) {
-            loaded = true;
-            phase = Phase::Prepare;
-            return true;
-        }
-        phase = Phase::Header;
+        pages.bind(path + ".index", {}, generation);
+        phase = Phase::MountIndex;
         return true;
+    }
+
+    bool mount_index() {
+        const auto result = pages.mount();
+        if (result == IndexResult::Waiting) return false;
+        if (result == IndexResult::Unavailable) return fail("summary_index_unavailable");
+        const auto cp = pages.checkpoint();
+        if (repair_index || result == IndexResult::Invalid || (cp.sequence &&
+            (cp.sequence > sequence || cp.end > end || (cp.sequence == sequence && cp.end != end))))
+            return rebuild_index();
+        if (cp.sequence) {
+            cursor = cp.last_frame;
+            replay_sequence = cp.sequence - 1;
+            checking_tip = true;
+        }
+        loaded = !end;
+        phase = loaded ? Phase::LoadDays : Phase::Header;
+        return true;
+    }
+
+    bool rebuild_index() {
+        auto current = std::move(observation);
+        const bool durable = journal_saved;
+        forget();
+        status.active = true;
+        journal_saved = durable;
+        observation = std::move(current);
+        pages.bind(path + ".index", {}, generation);
+        cursor = replay_sequence = 0;
+        repair_index = true;
+        phase = Phase::ResetIndex;
+        return true;
+    }
+
+    bool reset_index() {
+        // Invalidate the old selector durably before reusing any of its slots.
+        const auto result = pages.commit(0, 0, 0);
+        if (result == IndexResult::Waiting) return false;
+        if (result != IndexResult::Ready) return fail("summary_index_checkpoint_failed");
+        repair_index = false;
+        if (end) phase = Phase::Header;
+        else caught_up();
+        return true;
+    }
+
+    void caught_up() {
+        loaded = true;
+        if (journal_saved) {
+            journal_saved = false;
+            status.active = false;
+            observation = {};
+            phase = Phase::Idle;
+        } else phase = Phase::LoadDays;
+    }
+
+    void rewind_reader(uint64_t position, uint64_t seq) {
+        if (prepared.valid()) read->release_prepared(prepared);
+        prepared = {};
+        prepared_used = 0;
+        input.clear();
+        cursor = position;
+        replay_sequence = seq;
+        phase = Phase::Header;
     }
 
     bool check_new() {
@@ -450,31 +538,151 @@ struct SummaryArchive::Impl {
                 !item[1].is<uint32_t>() || !item[2].is<uint32_t>() ||
                 offset > raw_size || size > raw_size - offset)
                 return continue_segment("summary_archive_record_invalid");
-            blobs.emplace(key, Blob{cursor + HEADER + offset, static_cast<uint32_t>(size)});
+            Blob blob{cursor + HEADER + offset, static_cast<uint32_t>(size)};
+            if (saved_cursor) {
+                const auto it = searching.find(key);
+                if (it != searching.end()) it->second = blob;
+            } else blobs[key] = blob;
+        }
+        if (saved_cursor) {
+            const auto next_pos = cursor + frame_size;
+            if (std::all_of(searching.begin(), searching.end(), [](const auto &row) {
+                    return row.second.offset != 0;
+                })) {
+                blobs.merge(searching);
+                rewind_reader(saved_cursor, saved_sequence);
+                saved_cursor = saved_sequence = 0;
+            } else if (next_pos >= saved_cursor) return continue_segment("summary_archive_reference_invalid");
+            else {
+                ++replay_sequence;
+                cursor = next_pos;
+                input.clear();
+                phase = Phase::Header;
+            }
+            return true;
         }
         for (JsonArrayConst item : doc["put"].as<JsonArrayConst>()) {
             Digest key;
-            if (item.size() != 2 || !item[0].is<int32_t>() || !decode_digest(item[1], key) ||
-                blobs.find(key) == blobs.end()) return continue_segment("summary_archive_reference_invalid");
+            if (item.size() != 2 || !item[0].is<int32_t>() || !decode_digest(item[1], key))
+                return continue_segment("summary_archive_reference_invalid");
 
             const int32_t day = item[0].as<int32_t>();
-            if (day >= 0) known_days[day] = key;
+            if (checking_tip) continue;
+            auto blob = blobs.find(key);
+            if (blob == blobs.end()) searching.try_emplace(key);
+            else if (day >= 0) updates[day] = {key, uint32_t(blob->second.offset), blob->second.size};
+        }
+        // Legacy puts can reference any earlier frame, not just this day's
+        // latest version. Resolve only the missing keys of this frame.
+        if (!searching.empty()) {
+            if (!cursor) return continue_segment("summary_archive_reference_invalid");
+            saved_cursor = cursor;
+            saved_sequence = replay_sequence;
+            rewind_reader(0, 0);
+            return true;
         }
 
+        last_frame = cursor;
         cursor += frame_size;
         ++replay_sequence;
         input.clear();
+        if (checking_tip) {
+            if (cursor != pages.checkpoint().end) return continue_segment("summary_archive_frame_invalid");
+            checking_tip = false;
+        }
+        blobs.clear();
         if (cursor == end) {
             if (replay_sequence != sequence) return continue_segment("summary_archive_sequence_invalid");
             read->release_handle();
-            loaded = true;
             status.sequence = sequence;
             status.committed_bytes = end;
-            phase = Phase::Prepare;
-        } else {
-            if (end - cursor < HEADER) return continue_segment("summary_archive_truncated_header");
-            phase = Phase::Header;
+        } else if (end - cursor < HEADER) return continue_segment("summary_archive_truncated_header");
+        const bool checkpoint_due = updates.size() >= 64 ||
+            replay_sequence - pages.checkpoint().sequence >= 32 || cursor == end;
+        if (checkpoint_due && replay_sequence != pages.checkpoint().sequence) phase = Phase::UpdateIndex;
+        else if (cursor == end) caught_up();
+        else phase = Phase::Header;
+        return true;
+    }
+
+    bool update_index() {
+        if (staging) {
+            const auto result = pages.stage();
+            if (result == IndexResult::Waiting) return false;
+            if (result != IndexResult::Ready) return fail("summary_index_stage_failed");
+            staging = false;
         }
+        while (!updates.empty()) {
+            int year;
+            unsigned month, day;
+            auto it = updates.begin();
+            if (!calendar_civil_from_days(it->first, year, month, day) || year < 1 || year > 9999) {
+                updates.erase(it);
+                continue;
+            }
+            const auto result = pages.select(year, month);
+            if (result == IndexResult::Waiting) return false;
+            if (result == IndexResult::Invalid) return rebuild_index();
+            if (result != IndexResult::Ready) return fail("summary_index_page_unavailable");
+            const int32_t first = it->first - int32_t(day - 1);
+            const int32_t cutoff = first + calendar_days_in_month(year, month);
+            do {
+                pages.put(it->first - first + 1, it->second);
+                it = updates.erase(it);
+            } while (it != updates.end() && it->first < cutoff);
+            staging = true;
+            return true;
+        }
+        const auto result = pages.commit(replay_sequence, cursor, last_frame);
+        if (result == IndexResult::Waiting) return false;
+        if (result != IndexResult::Ready) return fail("summary_index_checkpoint_failed");
+        ++index_revision;
+        if (cursor == end) caught_up();
+        else phase = Phase::Header;
+        return true;
+    }
+
+    void accept_record(const uint8_t *bytes, size_t length) {
+        int32_t day = -static_cast<int32_t>(slices.size() + 1);
+        struct Context { int32_t day = -1; size_t count = 0; } context;
+        report_parse_summary_records(bytes, length,
+            [](void *opaque, const ReportSummaryRecord &record) {
+                auto &value = *static_cast<Context *>(opaque);
+                ++value.count;
+                report_summary_sleep_day_epoch_days(record, value.day);
+                return true;
+            }, &context, nullptr, 0);
+        if (context.count == 1 && context.day >= 0 && !next.count(context.day)) day = context.day;
+        next[day] = digest(bytes, length);
+        slices.push_back({day, uint32_t(bytes - observation.payload->data()), uint32_t(length)});
+    }
+
+    bool load_days() {
+        const auto &payload = observation.payload;
+        if (slices.empty() && payload && payload->size()) {
+            if (report_proto_all_length_fields(payload->data(), payload->size(), 2)) {
+                size_t index = 0;
+                ReportProtoField field;
+                while (report_proto_next(payload->data(), payload->size(), index, field))
+                    accept_record(field.data, field.len);
+            } else accept_record(payload->data(), payload->size());
+        }
+        auto it = next.lower_bound(next_page_day);
+        while (it != next.end()) {
+            int year;
+            unsigned month, day;
+            if (calendar_civil_from_days(it->first, year, month, day) && year >= 1 && year <= 9999) {
+                const auto result = pages.select(year, month);
+                if (result == IndexResult::Waiting) return false;
+                if (result == IndexResult::Invalid) return rebuild_index();
+                if (result != IndexResult::Ready) return fail("summary_index_page_unavailable");
+                if (const auto *row = pages.get(day)) known_days[it->first] = row->digest;
+            }
+            ++it;
+            if (it != next.end()) next_page_day = it->first;
+        }
+        next_page_day = 0;
+        phase = Phase::Prepare;
         return true;
     }
 
@@ -500,25 +708,15 @@ struct SummaryArchive::Impl {
         auto changes = doc["put"].to<JsonArray>();
         auto days = doc["days"].to<JsonArray>();
         ReportSpoolBuffer raw;
-        next.clear();
         added.clear();
-        size_t ordinal = 0;
-
-        auto add_record = [&](const uint8_t *bytes, size_t length) {
-            int32_t day = -static_cast<int32_t>(++ordinal);
-            struct Context { int32_t day = -1; size_t count = 0; } context;
-            report_parse_summary_records(bytes, length,
-                [](void *opaque, const ReportSummaryRecord &record) {
-                    auto &value = *static_cast<Context *>(opaque);
-                    ++value.count;
-                    report_summary_sleep_day_epoch_days(record, value.day);
-                    return true;
-                }, &context, nullptr, 0);
-            if (context.count == 1 && context.day >= 0 && !next.count(context.day)) day = context.day;
-
-            const Digest key = digest(bytes, length);
-            next[day] = key;
-            if (!blobs.count(key) && !added.count(key)) {
+        for (const auto &slice : slices) {
+            const auto day = slice.day;
+            const auto length = slice.length;
+            const auto *bytes = observation.payload->data() + slice.offset;
+            const auto &key = next.at(day);
+            const auto previous = known_days.find(day);
+            const bool changed = previous == known_days.end() || previous->second != key;
+            if (changed && !added.count(key)) {
                 const size_t offset = raw.size();
                 if (!raw.append(bytes, length)) throw std::bad_alloc();
                 added[key] = {end + HEADER + offset, static_cast<uint32_t>(length)};
@@ -528,25 +726,18 @@ struct SummaryArchive::Impl {
                 item.add(length);
             }
 
-            const auto previous = known_days.find(day);
-            if (day < 0 || previous == known_days.end() || previous->second != key) {
+            if (changed) {
+                if (day >= 0) {
+                    const auto &blob = added.at(key);
+                    updates[day] = {key, uint32_t(blob.offset), blob.size};
+                }
                 auto item = changes.add<JsonArray>();
                 item.add(day);
                 item.add(hex(key));
                 if (day >= 0) ++status.changed;
             }
-        };
-
-        const auto &payload = observation.payload;
-        if (payload && report_proto_all_length_fields(payload->data(), payload->size(), 2)) {
-            size_t index = 0;
-            ReportProtoField field;
-            while (report_proto_next(payload->data(), payload->size(), index, field))
-                add_record(field.data, field.len);
-        } else if (payload && payload->size()) {
-            // Preserve opaque or future formats even when no day can be decoded.
-            add_record(payload->data(), payload->size());
         }
+        decltype(slices){}.swap(slices);
 
         JsonArray span;
         int64_t previous_day = -2;
@@ -641,27 +832,25 @@ struct SummaryArchive::Impl {
 
         if (initialize) {
             loaded = true;
-            phase = Phase::Prepare;
+            pages.bind(path + ".index", {}, generation);
+            phase = Phase::LoadDays;
             return true;
         }
 
+        last_frame = end;
         end += output->size();
         ++sequence;
-        // The head is already durable. Transfer prepared nodes without allocating.
         status.records = next.size();
-        next.erase(next.begin(), next.lower_bound(0));
-        known_days.merge(next);
-        for (const auto &day : next) known_days.find(day.first)->second = day.second;
-
-        blobs.merge(added);
+        known_days.clear();
         added.clear();
         output.reset();
-        observation = {};
-        status.active = false;
         status.sequence = sequence;
         status.committed_bytes = end;
         next.clear();
-        phase = Phase::Idle;
+        journal_saved = true;
+        cursor = end;
+        replay_sequence = sequence;
+        phase = Phase::UpdateIndex;
         return true;
     }
 };
@@ -686,6 +875,7 @@ void SummaryArchive::begin(StorageReadPort &read, StorageRangeWritePort &range,
     impl_->atomic = &atomic;
     impl_->scan = &scan;
     impl_->head_loader.begin(read);
+    impl_->pages.begin(read, atomic);
 }
 
 bool SummaryArchive::start(const SummaryObservation &observation) {
@@ -705,6 +895,10 @@ bool SummaryArchive::poll() {
         switch (impl_->phase) {
             case Impl::Phase::Discover: return impl_->discover();
             case Impl::Phase::Head: return impl_->load_head();
+            case Impl::Phase::MountIndex: return impl_->mount_index();
+            case Impl::Phase::ResetIndex: return impl_->reset_index();
+            case Impl::Phase::UpdateIndex: return impl_->update_index();
+            case Impl::Phase::LoadDays: return impl_->load_days();
             case Impl::Phase::CheckNew: return impl_->check_new();
             case Impl::Phase::Header:
             case Impl::Phase::Body: return impl_->replay();
@@ -719,21 +913,66 @@ bool SummaryArchive::poll() {
     }
 }
 
-void SummaryArchive::forget_media() {
-    if (impl_) impl_->forget();
+bool SummaryArchive::retry(const SummaryObservation &observation) {
+    // ReportTask retries the same admitted response. If only publication of
+    // its derived index failed, catch up without committing a second frame.
+    const bool saved = impl_ && impl_->journal_saved;
+    const bool accepted = start(observation);
+    if (impl_) impl_->journal_saved = saved;
+    return accepted;
 }
 
-void SummaryArchive::visit_committed_days(void *context, VisitRecord visit, SleepDayId only) const {
-    if (!impl_ || !impl_->loaded || !visit) return;
-
-    const auto path = impl_->path + ".journal";
-    auto it = only.valid() ? impl_->known_days.find(only.epoch_days()) : impl_->known_days.begin();
-    for (; it != impl_->known_days.end(); ++it) {
-        const auto &entry = *it;
-        const auto &blob = impl_->blobs.at(entry.second);
-        visit(context, path, entry.first, blob.offset, blob.size, entry.second);
-        if (only.valid()) break;
+void SummaryArchive::forget_media() {
+    if (impl_) {
+        impl_->forget();
+        impl_->repair_index = false;
+        impl_->status.error[0] = '\0';
     }
+}
+
+SummaryArchive::VisitResult SummaryArchive::visit_committed_days(
+    Cursor &c, void *context, VisitRecord visit, SleepDayId only) const {
+    if (!impl_ || !impl_->loaded || !visit ||
+        impl_->pages.checkpoint().sequence != impl_->sequence)
+        return VisitResult::Unavailable;
+    if (!c.revision) {
+        c.pages.begin(*impl_->read, *impl_->atomic);
+        c.pages.bind(impl_->path + ".index", impl_->pages.checkpoint(), impl_->generation);
+        c.revision = impl_->index_revision;
+        if (only.valid()) {
+            int year;
+            unsigned day;
+            if (!calendar_civil_from_days(only.epoch_days(), year, c.month, day)) return VisitResult::Unavailable;
+            c.year = year;
+        }
+    }
+    if (c.revision != impl_->index_revision) return VisitResult::Unavailable;
+    const auto &cp = c.pages.checkpoint();
+    while (c.year <= 9999 && !cp.head.slot(c.year)) {
+        if (only.valid()) return VisitResult::Missing;
+        ++c.year;
+    }
+    if (c.year > 9999) return c.found ? VisitResult::Ready : VisitResult::Missing;
+    const auto result = c.pages.select(c.year, c.month);
+    if (result == VisitResult::Invalid) {
+        impl_->repair_index = true;
+        impl_->loaded = false;
+        return VisitResult::Unavailable;
+    }
+    if (result != VisitResult::Ready) return result;
+
+    const auto first = calendar_days_from_civil(c.year, c.month, 1);
+    const auto path = impl_->path + ".journal";
+    for (unsigned d = 1; d <= 31; ++d) {
+        if (only.valid() && first + d - 1 != only.epoch_days()) continue;
+        if (const auto *row = c.pages.get(d)) {
+            visit(context, path, first + d - 1, row->offset, row->length, row->digest);
+            c.found = true;
+        }
+    }
+    if (only.valid()) return c.found ? VisitResult::Ready : VisitResult::Missing;
+    if (++c.month == 13) { c.month = 1; ++c.year; }
+    return VisitResult::Waiting;
 }
 
 std::shared_ptr<const LargeByteBuffer> SummaryArchive::pending_session_payload() const {

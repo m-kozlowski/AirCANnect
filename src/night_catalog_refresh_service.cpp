@@ -676,6 +676,9 @@ struct NightCatalogRefreshRuntime {
         indexed_days.reset();
         fresh_summary = false;
         decltype(archived_days){}.swap(archived_days);
+        archive_cursor.reset();
+        archive_owner = nullptr;
+        archive_listing.reset();
         decltype(saved_days){}.swap(saved_days);
         journal_path.clear();
         pending_session_summary.reset();
@@ -915,6 +918,38 @@ struct NightCatalogRefreshRuntime {
         uint32_t length;
     };
     std::vector<ArchivedDay, LargeAllocator<ArchivedDay>> archived_days;
+    std::shared_ptr<SummaryArchive::Cursor> archive_cursor;
+    const SummaryArchive *archive_owner = nullptr;
+    std::shared_ptr<const StorageScanSnapshot> archive_listing;
+
+    SummaryArchive::VisitResult visit_archive() {
+        if (!archive_cursor) return SummaryArchive::VisitResult::Ready;
+        auto result = archive_owner->visit_committed_days(*archive_cursor, this,
+            [](void *context, const std::string &path, int32_t epoch_day, uint64_t offset,
+               uint32_t length, const std::array<uint8_t, 32> &digest) {
+                auto &r = *static_cast<NightCatalogRefreshRuntime *>(context);
+                SleepDayId day;
+                if (!SleepDayId::from_epoch_days(epoch_day, day)) return;
+                if (r.inputs) {
+                    uint64_t word = 0;
+                    for (auto byte : digest) word = MonthInputListing::mix(word, byte);
+                    r.inputs->add(day, 5, word);
+                }
+                if (r.sweep && (!r.summary || r.known_day(day))) return;
+                if (r.journal_path.empty()) r.journal_path = path;
+                r.archived_days.push_back({day, offset, length});
+            }, target.sleep_day);
+        if (result == SummaryArchive::VisitResult::Waiting) return result;
+        if (result == SummaryArchive::VisitResult::Unavailable && !archive_cursor->revision) {
+            // A card with no observed Summary can still certify its EDF/STR
+            // listing. The first committed Summary adds its own day evidence.
+            const auto &archive = archive_owner->status();
+            if (archive.active || archive.error[0]) cacheable_listing = false;
+            result = SummaryArchive::VisitResult::Ready;
+        }
+        archive_cursor.reset();
+        return result;
+    }
     std::vector<SleepDayId, LargeAllocator<SleepDayId>> saved_days;
     std::string journal_path;
     std::shared_ptr<const LargeByteBuffer> pending_session_summary;
@@ -1382,21 +1417,9 @@ OperationAdmission NightCatalogRefreshService::request_refresh(
                 ? std::move(queued_session_summary) : archive->pending_session_payload();
         }
         try {
-            archive->visit_committed_days(runtime_, [](void *context, const std::string &path,
-                int32_t epoch_day, uint64_t offset, uint32_t length, const std::array<uint8_t, 32> &digest) {
-                auto &r = *static_cast<NightCatalogRefreshRuntime *>(context);
-                SleepDayId day;
-                if (!SleepDayId::from_epoch_days(epoch_day, day)) return;
-                if (r.inputs) {
-                    uint64_t word = 0;
-                    for (auto byte : digest) word = MonthInputListing::mix(word, byte);
-                    r.inputs->add(day, 5, word);
-                }
-                if (r.sweep && (!r.summary || r.known_day(day))) return;
-
-                if (r.journal_path.empty()) r.journal_path = path;
-                r.archived_days.push_back({day, offset, length});
-            }, target.sleep_day);
+            runtime_->archive_cursor = std::allocate_shared<SummaryArchive::Cursor>(
+                LargeAllocator<SummaryArchive::Cursor>());
+            runtime_->archive_owner = archive;
         } catch (const std::bad_alloc &) {
             fail("night_catalog_summary_alloc_failed", true);
             return OperationAdmission::Rejected;
@@ -2941,11 +2964,21 @@ bool NightCatalogRefreshService::poll() {
                     fail(completion.error[0] ? completion.error : "night_catalog_scan_failed", true);
                     return true;
                 }
-            } else if (!runtime_->replay_listing || !runtime_->disk_listing) {
+                runtime_->archive_listing = std::move(completion.snapshot);
+            } else if (!runtime_->archive_listing && (!runtime_->replay_listing || !runtime_->disk_listing)) {
                 fail("night_catalog_listing_invalidated", true);
                 return true;
             }
 
+            try {
+                const auto result = runtime_->visit_archive();
+                if (result == SummaryArchive::VisitResult::Waiting) return true;
+                if (result == SummaryArchive::VisitResult::Unavailable) {
+                    fail("night_catalog_summary_unavailable", true);
+                    return true;
+                }
+            } catch (const std::bad_alloc &) { fail("night_catalog_summary_alloc_failed", true); return true; }
+            completion.snapshot = std::move(runtime_->archive_listing);
             if ((runtime_->inputs && !runtime_->inputs->complete) || !discover_days(*runtime_, completion.snapshot.get())) {
                 fail("night_catalog_discovery_alloc_failed", true);
                 return true;
@@ -3252,6 +3285,14 @@ bool NightCatalogRefreshService::poll() {
             return true;
 
         case NightCatalogRefreshRuntime::Phase::WaitScan: {
+            try {
+                const auto result = runtime_->visit_archive();
+                if (result == SummaryArchive::VisitResult::Waiting) return true;
+                if (result == SummaryArchive::VisitResult::Unavailable) {
+                    fail("night_catalog_summary_unavailable", true);
+                    return true;
+                }
+            } catch (const std::bad_alloc &) { fail("night_catalog_summary_alloc_failed", true); return true; }
             StorageScanCompletion completion;
             if (!scan_port_->take_completion(runtime_->scan_ticket,
                                               completion)) {

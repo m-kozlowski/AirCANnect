@@ -11,6 +11,7 @@
 #include "storage_read_port.h"
 #include "storage_scan_port.h"
 #include "summary_fetch_reason.h"
+#include "summary_archive_index.h"
 
 namespace aircannect {
 inline constexpr char SUMMARY_ARCHIVE_ROOT[] = "/aircannect/as11/summary";
@@ -75,6 +76,7 @@ public:
     void begin(StorageReadPort &read, StorageRangeWritePort &range,
                StorageAtomicWritePort &atomic, StorageScanPort &scan);
     bool start(const SummaryObservation &observation);
+    bool retry(const SummaryObservation &observation);
     bool poll();
     void forget_media();
     const SummaryArchiveStatus &status() const;
@@ -83,8 +85,15 @@ public:
     // The path is borrowed for the duration of the visit.
     using VisitRecord = void (*)(void *, const std::string &, int32_t,
                                  uint64_t, uint32_t, const std::array<uint8_t, 32> &);
-    void visit_committed_days(void *context, VisitRecord visit,
-                              SleepDayId only = {}) const;
+    struct Cursor {
+        SummaryIndexPages pages;
+        uint32_t revision = 0;
+        unsigned year = 1970, month = 1;
+        bool found = false;
+    };
+    using VisitResult = SummaryIndexPages::Result;
+    VisitResult visit_committed_days(Cursor &cursor, void *context, VisitRecord visit,
+                                     SleepDayId only = {}) const;
     std::shared_ptr<const LargeByteBuffer> pending_session_payload() const;
 
 private:

@@ -121,10 +121,14 @@ bool StorageBoundedFileLoader::finish_read() {
 
     const size_t length = static_cast<size_t>(
         std::min<uint64_t>(completion.file_size, maximum_size_));
-    if (!prepared_.valid() || length <= copied_ ||
-        prepared_.length != std::min(READ_BYTES, length - copied_)) {
+    if (!length) {
         finish(StorageBoundedFileLoadState::Failed,
                "storage_file_size_invalid");
+        return true;
+    }
+    if (!prepared_.valid() || length <= copied_ ||
+        prepared_.length != std::min(READ_BYTES, length - copied_)) {
+        finish(StorageBoundedFileLoadState::Failed, "storage_file_read_short");
         return true;
     }
 
