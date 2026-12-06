@@ -46,7 +46,8 @@ public:
                              size_t maximum_size,
                              uint32_t generation,
                              StorageReadLane lane,
-                             bool whole_file_size_only = false);
+                             bool whole_file_size_only = false,
+                             uint64_t offset = 0);
     bool poll();
     void cancel();
     void reset();
@@ -69,6 +70,7 @@ private:
     StoragePreparedRead prepared_;
     uint32_t generation_ = 0;
     size_t maximum_size_ = 0;
+    uint64_t offset_ = 0;
     size_t copied_ = 0;
     size_t prepared_copied_ = 0;
     bool handle_requested_ = false;

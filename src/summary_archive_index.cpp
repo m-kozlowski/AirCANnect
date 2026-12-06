@@ -9,7 +9,8 @@ using namespace LittleEndian;
 
 constexpr size_t CheckpointHeader = 24;
 constexpr size_t LeafHeader = 16;
-constexpr size_t RowBytes = 40;
+constexpr size_t LegacyRowBytes = 40;
+constexpr size_t RowBytes = 48;
 }
 
 void SummaryIndexPages::begin(StorageReadPort &read, StorageAtomicWritePort &write) {
@@ -63,9 +64,10 @@ SummaryIndexPages::Result SummaryIndexPages::mount() {
     auto result = load((root_ + "/head.bin").c_str(), CheckpointHeader + NightCatalogHead::WireBytes, bytes);
     if (result != Result::Ready) return result;
 
-    if (bytes->size() < CheckpointHeader || memcmp(bytes->data(), "ACSUIDX1", 8))
-        return Result::Invalid;
     SummaryIndexCheckpoint found;
+    if (bytes->size() < CheckpointHeader) return Result::Invalid;
+    found.incomplete = !memcmp(bytes->data(), "ACSUIGP1", 8);
+    if (!found.incomplete && memcmp(bytes->data(), "ACSUIDX1", 8)) return Result::Invalid;
     found.sequence = get_le64(bytes->data() + 8);
     found.end = get_le32(bytes->data() + 16);
     found.last_frame = get_le32(bytes->data() + 20);
@@ -112,10 +114,13 @@ SummaryIndexPages::Result SummaryIndexPages::select(unsigned year, unsigned mont
             return Result::Unavailable;
         const auto result = load(path, LeafHeader + 31 * RowBytes, bytes);
         if (result == Result::Waiting || result == Result::Unavailable) return result;
-        if (result != Result::Ready || bytes->size() != LeafHeader + RowBytes * __builtin_popcount(ref.present))
+        if (result != Result::Ready || bytes->size() < LeafHeader)
             return Result::Invalid;
         const auto *p = bytes->data();
-        if (memcmp(p, "ACSUMPG1", 8) || get_le32(p + 8) != year * 100 + month ||
+        const auto stride = !memcmp(p, "ACSUMPG1", 8) ? LegacyRowBytes : RowBytes;
+        if ((stride == RowBytes && memcmp(p, "ACSUMPG2", 8)) ||
+            bytes->size() != LeafHeader + stride * __builtin_popcount(ref.present) ||
+            get_le32(p + 8) != year * 100 + month ||
             get_le32(p + 12) != ref.present) return Result::Invalid;
         p += LeafHeader;
         for (unsigned i = 0; i < 31; ++i) {
@@ -124,9 +129,11 @@ SummaryIndexPages::Result SummaryIndexPages::select(unsigned year, unsigned mont
             memcpy(row.digest.data(), p, 32);
             row.offset = get_le32(p + 32);
             row.length = get_le32(p + 36);
+            row.frame = stride == RowBytes ? get_le32(p + 40) : UINT32_MAX;
+            row.put_frame = stride == RowBytes ? get_le32(p + 44) : UINT32_MAX;
             if (row.offset > base_.end || row.length > base_.end - row.offset)
                 return Result::Invalid;
-            p += RowBytes;
+            p += stride;
         }
     }
     present_ = ref.present;
@@ -179,7 +186,7 @@ SummaryIndexPages::Result SummaryIndexPages::stage() {
             auto bytes = LargeByteBuffer::allocate_shared(LeafHeader + RowBytes * __builtin_popcount(present_));
             if (!bytes) return Result::Unavailable;
             auto *p = bytes->data();
-            memcpy(p, "ACSUMPG1", 8);
+            memcpy(p, "ACSUMPG2", 8);
             put_le32(p + 8, year_.year * 100 + month_);
             put_le32(p + 12, present_);
             p += LeafHeader;
@@ -189,6 +196,8 @@ SummaryIndexPages::Result SummaryIndexPages::stage() {
                 memcpy(p, row.digest.data(), 32);
                 put_le32(p + 32, row.offset);
                 put_le32(p + 36, row.length);
+                put_le32(p + 40, row.frame);
+                put_le32(p + 44, row.put_frame);
                 p += RowBytes;
             }
             pending_ = std::move(bytes);
@@ -208,12 +217,13 @@ SummaryIndexPages::Result SummaryIndexPages::stage() {
     return result;
 }
 
-SummaryIndexPages::Result SummaryIndexPages::commit(uint64_t sequence, uint32_t end, uint32_t last_frame) {
+SummaryIndexPages::Result SummaryIndexPages::commit(uint64_t sequence, uint32_t end, uint32_t last_frame,
+                                                   bool incomplete) {
     if (!pending_) {
         const auto &slots = draft_.bytes();
         auto bytes = LargeByteBuffer::allocate_shared(CheckpointHeader + (slots ? slots->size() : 0));
         if (!bytes) return Result::Unavailable;
-        memcpy(bytes->data(), "ACSUIDX1", 8);
+        memcpy(bytes->data(), incomplete ? "ACSUIGP1" : "ACSUIDX1", 8);
         put_le64(bytes->data() + 8, sequence);
         put_le32(bytes->data() + 16, end);
         put_le32(bytes->data() + 20, last_frame);
@@ -221,7 +231,7 @@ SummaryIndexPages::Result SummaryIndexPages::commit(uint64_t sequence, uint32_t 
         pending_ = std::move(bytes);
     }
     const auto result = save((root_ + "/head.bin").c_str(), pending_);
-    if (result == Result::Ready) base_ = {draft_, sequence, end, last_frame};
+    if (result == Result::Ready) base_ = {draft_, sequence, end, last_frame, incomplete};
     return result;
 }
 

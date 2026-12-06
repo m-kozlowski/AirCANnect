@@ -11,12 +11,14 @@ namespace aircannect {
 struct SummaryIndexedRecord {
     std::array<uint8_t, 32> digest{};
     uint32_t offset = 0, length = 0;
+    uint32_t frame = UINT32_MAX, put_frame = UINT32_MAX;
 };
 
 struct SummaryIndexCheckpoint {
     NightCatalogHead head;
     uint64_t sequence = 0;
     uint32_t end = 0, last_frame = 0;
+    bool incomplete = false;
 };
 
 // One selected month at a time. A missing slot is a known absence; a
@@ -36,7 +38,7 @@ public:
     const SummaryIndexedRecord *get(unsigned day) const;
     void put(unsigned day, const SummaryIndexedRecord &row);
     Result stage();
-    Result commit(uint64_t sequence, uint32_t end, uint32_t last_frame);
+    Result commit(uint64_t sequence, uint32_t end, uint32_t last_frame, bool incomplete = false);
 
 private:
     Result load(const char *path, size_t size, std::shared_ptr<const LargeByteBuffer> &out);

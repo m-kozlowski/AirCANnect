@@ -81,15 +81,27 @@ public:
     void forget_media();
     const SummaryArchiveStatus &status() const;
 
-    // Locations belong to the committed journal of the observed AS11.
-    // The path is borrowed for the duration of the visit.
+    // Enumerate candidate days from all committed segments of the observed
+    // AS11. A single-day read returns verified record_bytes; its callback
+    // is optional. Paths passed to the callback are borrowed.
     using VisitRecord = void (*)(void *, const std::string &, int32_t,
                                  uint64_t, uint32_t, const std::array<uint8_t, 32> &);
     struct Cursor {
         SummaryIndexPages pages;
         uint32_t revision = 0;
         unsigned year = 1970, month = 1;
-        bool found = false;
+        uint32_t part = 0, present = 0;
+        struct Location { SummaryIndexedRecord record; uint32_t segment; };
+        std::array<Location, 31> rows{};
+        bool found = false, bound = false, incomplete = false, damaged = false;
+
+        // A targeted visit checks the originating frame and returns the same
+        // accepted bytes to the report consumer.
+        StorageBoundedFileLoader reader;
+        enum class Check { None, Header, Metadata, PutHeader, PutMetadata, Payload } check = Check::None;
+        uint32_t search_end = 0, frame = 0, meta = 0, meta_length = 0;
+        uint64_t frame_sequence = 0;
+        std::shared_ptr<const LargeByteBuffer> record_bytes;
     };
     using VisitResult = SummaryIndexPages::Result;
     VisitResult visit_committed_days(Cursor &cursor, void *context, VisitRecord visit,

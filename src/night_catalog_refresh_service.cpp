@@ -680,7 +680,9 @@ struct NightCatalogRefreshRuntime {
         archive_owner = nullptr;
         archive_listing.reset();
         decltype(saved_days){}.swap(saved_days);
-        journal_path.clear();
+        verified_summary.reset();
+        record_cursor.reset();
+        archive_day_damaged = false;
         pending_session_summary.reset();
         previous_catalog.reset();
         layout_issues.reset();
@@ -914,19 +916,20 @@ struct NightCatalogRefreshRuntime {
     bool fresh_summary = false;
     struct ArchivedDay {
         SleepDayId day;
-        uint64_t offset;
-        uint32_t length;
     };
     std::vector<ArchivedDay, LargeAllocator<ArchivedDay>> archived_days;
     std::shared_ptr<SummaryArchive::Cursor> archive_cursor;
+    std::shared_ptr<SummaryArchive::Cursor> record_cursor;
+    std::shared_ptr<const LargeByteBuffer> verified_summary;
+    bool archive_day_damaged = false;
     const SummaryArchive *archive_owner = nullptr;
     std::shared_ptr<const StorageScanSnapshot> archive_listing;
 
     SummaryArchive::VisitResult visit_archive() {
         if (!archive_cursor) return SummaryArchive::VisitResult::Ready;
         auto result = archive_owner->visit_committed_days(*archive_cursor, this,
-            [](void *context, const std::string &path, int32_t epoch_day, uint64_t offset,
-               uint32_t length, const std::array<uint8_t, 32> &digest) {
+            [](void *context, const std::string &, int32_t epoch_day, uint64_t,
+               uint32_t, const std::array<uint8_t, 32> &digest) {
                 auto &r = *static_cast<NightCatalogRefreshRuntime *>(context);
                 SleepDayId day;
                 if (!SleepDayId::from_epoch_days(epoch_day, day)) return;
@@ -936,10 +939,15 @@ struct NightCatalogRefreshRuntime {
                     r.inputs->add(day, 5, word);
                 }
                 if (r.sweep && (!r.summary || r.known_day(day))) return;
-                if (r.journal_path.empty()) r.journal_path = path;
-                r.archived_days.push_back({day, offset, length});
+                r.archived_days.push_back({day});
             }, target.sleep_day);
         if (result == SummaryArchive::VisitResult::Waiting) return result;
+        if (archive_cursor->damaged) {
+            // EDF, STR or a freshly fetched response may still supply this day.
+            archive_day_damaged = true;
+            cacheable_listing = false;
+            result = SummaryArchive::VisitResult::Ready;
+        }
         if (result == SummaryArchive::VisitResult::Unavailable && !archive_cursor->revision) {
             // A card with no observed Summary can still certify its EDF/STR
             // listing. The first committed Summary adds its own day evidence.
@@ -947,11 +955,12 @@ struct NightCatalogRefreshRuntime {
             if (archive.active || archive.error[0]) cacheable_listing = false;
             result = SummaryArchive::VisitResult::Ready;
         }
+        if (archive_cursor->incomplete) cacheable_listing = false;
+        verified_summary = std::move(archive_cursor->record_bytes);
         archive_cursor.reset();
         return result;
     }
     std::vector<SleepDayId, LargeAllocator<SleepDayId>> saved_days;
-    std::string journal_path;
     std::shared_ptr<const LargeByteBuffer> pending_session_summary;
     std::shared_ptr<const NightCatalogSummarySnapshot> recovered_summary;
 
@@ -1731,9 +1740,6 @@ bool prepare_scan_sources(NightCatalogRefreshRuntime &runtime,
     size_t metadata_file_count = 0;
     size_t fallback_file_count = 0;
     size_t read_bytes = runtime.uses_str_directory() ? EDF_HEADER_READ_MAX : SOURCE_READ_BUFFER_BYTES;
-    if (const auto *record = runtime.archived_day(runtime.target.valid()
-            ? runtime.target.sleep_day : runtime.current_day))
-        read_bytes = std::max(read_bytes, static_cast<size_t>(record->length));
     LargeScratchArray<uint8_t> scan_entry_kinds;
     if (!scan_entry_kinds.allocate(runtime.scan->size())) {
         return false;
@@ -3285,6 +3291,17 @@ bool NightCatalogRefreshService::poll() {
             return true;
 
         case NightCatalogRefreshRuntime::Phase::WaitScan: {
+            if (runtime_->scan_ticket.valid()) {
+                StorageScanCompletion completion;
+                if (!scan_port_->take_completion(runtime_->scan_ticket, completion)) return false;
+                runtime_->scan_ticket = {};
+                if (completion.outcome.disposition != OperationDisposition::Succeeded ||
+                    !completion.snapshot || completion.snapshot->generation() != status_.generation) {
+                    fail(completion.error[0] ? completion.error : "night_catalog_scan_failed", true);
+                    return true;
+                }
+                runtime_->scan = std::move(completion.snapshot);
+            }
             try {
                 const auto result = runtime_->visit_archive();
                 if (result == SummaryArchive::VisitResult::Waiting) return true;
@@ -3293,23 +3310,6 @@ bool NightCatalogRefreshService::poll() {
                     return true;
                 }
             } catch (const std::bad_alloc &) { fail("night_catalog_summary_alloc_failed", true); return true; }
-            StorageScanCompletion completion;
-            if (!scan_port_->take_completion(runtime_->scan_ticket,
-                                              completion)) {
-                return false;
-            }
-            runtime_->scan_ticket = {};
-            if (completion.outcome.disposition !=
-                    OperationDisposition::Succeeded ||
-                !completion.snapshot ||
-                completion.snapshot->generation() != status_.generation) {
-                fail(completion.error[0] ? completion.error
-                                         : "night_catalog_scan_failed",
-                     true);
-                return true;
-            }
-
-            runtime_->scan = std::move(completion.snapshot);
             if (!prepare_scan_sources(*runtime_, status_)) {
                 fail("night_catalog_source_alloc_failed", true);
                 return true;
@@ -3608,27 +3608,31 @@ bool NightCatalogRefreshService::poll() {
 
             const auto *record = runtime_->archived_day(day);
             auto observed = std::move(runtime_->pending_session_summary);
+            const bool fresh_observation = bool(observed);
             if ((observed || record) && !runtime_->edf_session_count && !runtime_->recovered_summary) {
-                auto &cursor = runtime_->source_read;
-                if (!observed && !cursor.ticket.valid() && !cursor.prepared.valid()) {
-                    StorageReadCommand command;
-                    command.path = runtime_->journal_path;
-                    command.offset = record->offset;
-                    command.length = record->length;
-                    command.generation = status_.generation;
-                    const auto submitted = read_port_->request_read(command);
-                    if (submitted.admission == OperationAdmission::Busy) return false;
-                    if (!submitted.accepted()) fail("night_catalog_summary_read_rejected", true);
-                    else cursor.begin(submitted.ticket);
-                    return true;
-                }
-
-                const auto state = observed ? SourceReadState::Ready :
-                    cursor.poll(*read_port_, runtime_->read_buffer, runtime_->read_buffer_bytes, record->length);
-                if (state == SourceReadState::Waiting) return false;
-                if (state != SourceReadState::Ready) {
-                    fail("night_catalog_summary_read_failed", true);
-                    return true;
+                if (!observed) observed = std::move(runtime_->verified_summary);
+                if (!observed) {
+                    try {
+                        if (!runtime_->record_cursor)
+                            runtime_->record_cursor = std::allocate_shared<SummaryArchive::Cursor>(
+                                LargeAllocator<SummaryArchive::Cursor>());
+                        auto &cursor = *runtime_->record_cursor;
+                        const auto result = runtime_->archive_owner->visit_committed_days(cursor, nullptr, nullptr, day);
+                        if (result == SummaryArchive::VisitResult::Waiting) return true;
+                        if (result != SummaryArchive::VisitResult::Ready && !cursor.damaged) {
+                            fail("night_catalog_summary_read_failed", true);
+                            return true;
+                        }
+                        observed = std::move(cursor.record_bytes);
+                        runtime_->record_cursor.reset();
+                    } catch (const std::bad_alloc &) {
+                        fail("night_catalog_summary_alloc_failed", true);
+                        return true;
+                    }
+                    if (!observed) {
+                        runtime_->cacheable_listing = false;
+                        set_warning(status_, "night_catalog_summary_unavailable");
+                    }
                 }
 
                 struct Parsed {
@@ -3654,8 +3658,8 @@ bool NightCatalogRefreshService::poll() {
                     p.snapshot = NightCatalogSummarySnapshot::build(&raw, 1);
                     return p.snapshot != nullptr;
                 };
-                const bool decoded = (!runtime_->target.valid() || parsed.ended) && report_parse_summary_records(
-                    observed ? observed->data() : runtime_->read_buffer, observed ? observed->size() : record->length,
+                const bool decoded = observed && (!runtime_->target.valid() || !fresh_observation || parsed.ended) && report_parse_summary_records(
+                    observed->data(), observed->size(),
                     parse, &parsed, nullptr, 0);
                 if (parsed.attempted && !parsed.snapshot) {
                     fail("night_catalog_summary_alloc_failed", true);
@@ -3792,6 +3796,10 @@ bool NightCatalogRefreshService::poll() {
                     return true;
                 }
                 if (!runtime_->building_catalog->find(runtime_->target.sleep_day)) {
+                    if (runtime_->archive_day_damaged) {
+                        fail("night_catalog_summary_unavailable");
+                        return true;
+                    }
                     // A new, finalized short capture can contain only headers.
                     // Never classify loss of an existing night's sources this way.
                     bool finalized_capture = false;
