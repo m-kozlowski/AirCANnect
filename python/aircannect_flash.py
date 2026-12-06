@@ -421,6 +421,7 @@ def start_url_update(
     encoding: str,
     auth: str | None,
     timeout: float,
+    force: bool = False,
 ) -> dict[str, Any]:
     query: dict[str, Any] = {"url": source_url, "encoding": encoding}
 
@@ -431,6 +432,9 @@ def start_url_update(
         die("OTA status failed: " + describe_ota_error(status, capabilities))
     if not capabilities.get("url_update"):
         die("target firmware does not support OTA from URL")
+    if force:
+        require_force_support(capabilities)
+        query["force"] = "1"
     if encoding not in capabilities.get("upload_encodings", []):
         die(f"target firmware does not support {encoding} OTA images")
 
@@ -515,6 +519,12 @@ def wait_for_url_update(
     die("timed out waiting for URL update")
 
 
+def require_force_support(capabilities: dict[str, Any]) -> None:
+    if capabilities.get("force_update") is not True:
+        die("installed firmware does not support --force")
+    emit("forced ESP update: pending recordings or USB writes may be lost")
+
+
 def prepare_upload(
     target: Target,
     *,
@@ -522,8 +532,15 @@ def prepare_upload(
     auth: str | None,
     timeout: float,
     prepare_timeout: float,
+    force: bool = False,
 ) -> None:
     query = {"size": str(payload.raw_size)}
+    if force:
+        status, capabilities = request_json(target, "GET", "/api/ota", auth=auth, timeout=timeout)
+        if status != 200:
+            die("OTA status failed: " + describe_ota_error(status, capabilities))
+        require_force_support(capabilities)
+        query["force"] = "1"
     if payload.encoding != "plain":
         query["encoding"] = payload.encoding
         query["wire_size"] = str(payload.wire_size)
@@ -865,6 +882,8 @@ def main() -> int:
         help="do not wait for the device API after upload",
     )
     parser.add_argument("--timeout", type=float, default=10.0)
+    parser.add_argument("--force", action="store_true",
+                        help="skip ESP peripheral and USB readiness waits; unsaved data may be lost")
     parser.add_argument("--prepare-timeout", type=float, default=65.0)
     parser.add_argument("--url-timeout", type=float, default=600.0)
     parser.add_argument("--reboot-timeout", type=float, default=90.0)
@@ -894,6 +913,7 @@ def main() -> int:
                 encoding=encoding,
                 auth=authorization,
                 timeout=args.timeout,
+                force=args.force,
             )
             body = wait_for_url_update(
                 target,
@@ -987,6 +1007,7 @@ def main() -> int:
             auth=authorization,
             timeout=args.timeout,
             prepare_timeout=args.prepare_timeout,
+            force=args.force,
         )
         body = upload_multipart(
             target,

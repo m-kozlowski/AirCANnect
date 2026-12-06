@@ -89,6 +89,7 @@ void FirmwareInstaller::poll(bool reboot_allowed, bool therapy_active) {
 
     const bool reboot_due =
         reboot_at_ms_ && static_cast<int32_t>(now - reboot_at_ms_) >= 0;
+    reboot_allowed |= force_reboot_;
     bool log_reboot_wait = false;
     if (reboot_due && !reboot_allowed && !reboot_wait_logged_) {
         reboot_wait_logged_ = true;
@@ -268,7 +269,7 @@ bool FirmwareInstaller::take_partition_result(PartitionOperationResult &result) 
 bool FirmwareInstaller::reserve_source(FirmwareInstallSource source,
                                        OtaUploadEncoding encoding,
                                        size_t image_size,
-                                       size_t wire_size) {
+                                       size_t wire_size, bool force) {
     if (source == FirmwareInstallSource::None) return false;
 
     if (!lock()) return false;
@@ -276,7 +277,7 @@ bool FirmwareInstaller::reserve_source(FirmwareInstallSource source,
         unlock();
         return true;
     }
-    if (const char *blocked = source_blocked_locked()) {
+    if (const char *blocked = source_blocked_locked(force)) {
         set_error_locked(blocked);
         unlock();
         return false;
@@ -286,6 +287,7 @@ bool FirmwareInstaller::reserve_source(FirmwareInstallSource source,
     status_.source = source;
     status_.encoding = encoding;
     status_.source_reserved = true;
+    force_install_ = force;
     status_.total_size = image_size;
     status_.wire_total_size = wire_size;
     status_.last_error = "";
@@ -306,7 +308,7 @@ bool FirmwareInstaller::owned_by(FirmwareInstallSource source) const {
 bool FirmwareInstaller::request_prepare(size_t image_size,
                                         OtaUploadEncoding encoding,
                                         size_t wire_size,
-                                        FirmwareInstallSource source) {
+                                        FirmwareInstallSource source, bool force) {
     if (source == FirmwareInstallSource::None) {
         return false;
     }
@@ -314,21 +316,22 @@ bool FirmwareInstaller::request_prepare(size_t image_size,
 
     if (!lock()) return false;
 
+    const bool reserved_by_source =
+        status_.source_reserved && status_.source == source;
+    if (reserved_by_source) force = force_install_;
     const bool same_request =
-        status_.source == source && prepared_image_size_ == image_size &&
+        status_.source == source && force_install_ == force && prepared_image_size_ == image_size &&
         prepared_encoding_ == encoding && prepared_wire_size_ == wire_size;
     if (same_request && (status_.prepare_pending || status_.prepared)) {
         unlock();
         return true;
     }
 
-    const bool reserved_by_source =
-        status_.source_reserved && status_.source == source;
     const bool replace_http_prepare =
         status_.prepared && status_.source == FirmwareInstallSource::HttpUpload &&
-        source == FirmwareInstallSource::HttpUpload && !StorageUsb::suspended();
+        source == FirmwareInstallSource::HttpUpload && (force || !StorageUsb::suspended());
     const char *blocked = (reserved_by_source || replace_http_prepare)
-        ? nullptr : source_blocked_locked();
+        ? nullptr : source_blocked_locked(force);
 
     if (blocked) {
         set_error_locked(blocked);
@@ -342,6 +345,7 @@ bool FirmwareInstaller::request_prepare(size_t image_size,
     }
 
     clear_install_state_locked();
+    force_install_ = force;
     status_.source = source;
     status_.encoding = encoding;
     status_.prepare_pending = true;
@@ -378,6 +382,8 @@ bool FirmwareInstaller::request_prepare(size_t image_size,
     erase_size_ = image_size
         ? ((image_size + sector - 1) / sector) * sector : partition_->size;
     status_.partition = partition_->label;
+    if (force) Log::logf(CAT_OTA, LOG_WARN,
+        "forced ESP update: not waiting for device traffic or pending recording writes\n");
     Log::logf(CAT_OTA, LOG_INFO,
               "ESP OTA prepare source=%s partition=%s image_size=%u "
               "encoding=%s wire_size=%u\n",
@@ -398,7 +404,7 @@ void FirmwareInstaller::poll_prepare(bool as11_quiesced,
         return;
     }
 
-    if (as11_quiesced && oximetry_suspended) {
+    if (force_install_ || (as11_quiesced && oximetry_suspended)) {
         if (status_.source != FirmwareInstallSource::PartitionTable &&
             !erase_partition_step()) {
             unlock();
@@ -409,8 +415,9 @@ void FirmwareInstaller::poll_prepare(bool as11_quiesced,
         status_.prepared = true;
         prepared_at_ms_ = millis();
         Log::logf(CAT_OTA, LOG_INFO,
-                  "ESP OTA prepared source=%s; device traffic paused, oximetry suspended\n",
-                  firmware_install_source_name(status_.source));
+                  "ESP OTA prepared source=%s; AS11 quiesced=%u oximetry suspended=%u force=%u\n",
+                  firmware_install_source_name(status_.source), as11_quiesced,
+                  oximetry_suspended, force_install_);
         unlock();
         return;
     }
@@ -932,7 +939,7 @@ bool FirmwareInstaller::finish() {
     write_encoding_ = OtaUploadEncoding::Auto;
     ota_handle_ = 0;
     partition_ = nullptr;
-    schedule_reboot(2000);
+    schedule_reboot(2000, force_install_);
     unlock();
     return true;
 }
@@ -972,7 +979,7 @@ void FirmwareInstaller::http_response_closed() {
 
     if (status_.source == FirmwareInstallSource::HttpUpload &&
         status_.ready && status_.reboot_pending) {
-        schedule_reboot(0);
+        schedule_reboot(0, force_install_);
     }
 
     unlock();
@@ -996,17 +1003,24 @@ bool FirmwareInstaller::request_prepared_reboot(RebootPreparation prepare,
     return true;
 }
 
-void FirmwareInstaller::schedule_reboot(uint32_t delay_ms) {
-    if (StorageUsb::suspended()) {
+bool FirmwareInstaller::schedule_reboot(uint32_t delay_ms, bool force) {
+    if (!force && StorageUsb::suspended()) {
         Log::logf(CAT_OTA, LOG_WARN, "reboot rejected: SD is assigned to USB");
-        return;
+        return false;
     }
-    if (!lock()) return;
+    if (!lock()) return false;
+    // Never accelerate a pending format or reboot an unsafe partition table.
+    if (force && (reboot_preparation_ || status_.source == FirmwareInstallSource::PartitionTable)) {
+        unlock();
+        return false;
+    }
+    force_reboot_ = force;
     reboot_at_ms_ = millis() + delay_ms;
     if (!reboot_at_ms_) reboot_at_ms_ = 1;
     reboot_wait_logged_ = false;
     status_.reboot_pending = true;
     unlock();
+    return true;
 }
 
 bool FirmwareInstaller::active() const {
@@ -1182,8 +1196,8 @@ bool FirmwareInstaller::apply_wire_progress(size_t bytes) {
     return true;
 }
 
-const char *FirmwareInstaller::source_blocked_locked() const {
-    if (StorageUsb::suspended()) return "usb_storage_active";
+const char *FirmwareInstaller::source_blocked_locked(bool force) const {
+    if (!force && StorageUsb::suspended()) return "usb_storage_active";
     const bool busy = status_.source_reserved || status_.prepare_pending ||
                       status_.prepared || status_.writing || status_.ready ||
                       status_.reboot_pending;
@@ -1218,6 +1232,7 @@ void FirmwareInstaller::clear_install_state_locked() {
     memset(probe_bytes_, 0, sizeof(probe_bytes_));
     image_magic_checked_ = false;
     status_.source = FirmwareInstallSource::None;
+    force_install_ = false;
     status_.encoding = OtaUploadEncoding::Auto;
     status_.source_reserved = false;
     status_.prepare_pending = false;

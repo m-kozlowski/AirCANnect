@@ -140,6 +140,7 @@ void build_ota_json(JsonOut &json, const OtaStatusSnapshot &ota) {
     json_add_string(json, "release_target", AC_OTA_RELEASE_TARGET);
     json += ",\"upload_encodings\":[\"auto\",\"plain\",\"zlib\"]";
     json_add_bool(json, "url_update", true);
+    json_add_bool(json, "force_update", true);
     json_add_bool(json, "http_prepare_pending", ota.http_prepare_pending);
     json_add_bool(json, "http_prepared", ota.http_prepared);
     json_add_bool(json, "http_active", ota.http_active);
@@ -397,10 +398,12 @@ void OtaHttpController::register_routes(HttpRouteRegistry &server) {
         }
 
         String url;
+        size_t force = 0;
         size_t image_size = 0;
         size_t wire_size = 0;
         OtaUploadEncoding encoding = OtaUploadEncoding::Auto;
-        if (!request_url_args(request, url, image_size, encoding,
+        if (!http_size_arg(request, "force", 0, 1, force) ||
+            !request_url_args(request, url, image_size, encoding,
                               wire_size)) {
             request->send(400, "application/json",
                           "{\"error\":\"invalid_url_args\"}");
@@ -408,7 +411,7 @@ void OtaHttpController::register_routes(HttpRouteRegistry &server) {
         }
 
         const bool ok = url_source_->request(url, encoding, image_size,
-                                             wire_size);
+                                             wire_size, force != 0);
         request_snapshot();
         const OtaStatusSnapshot status = collect_ota_status(
             *installer_, *url_source_, *update_checker_);
@@ -429,7 +432,9 @@ void OtaHttpController::register_routes(HttpRouteRegistry &server) {
         size_t image_size = 0;
         size_t wire_size = 0;
         OtaUploadEncoding encoding = OtaUploadEncoding::Auto;
-        if (!request_upload_args(request, image_size, encoding, wire_size)) {
+        size_t force = 0;
+        if (!http_size_arg(request, "force", 0, 1, force) ||
+            !request_upload_args(request, image_size, encoding, wire_size)) {
             request->send(400, "application/json",
                           "{\"error\":\"invalid_upload_args\"}");
             return;
@@ -437,7 +442,7 @@ void OtaHttpController::register_routes(HttpRouteRegistry &server) {
 
         const bool ok = installer_->request_prepare(
             image_size, encoding, wire_size,
-            FirmwareInstallSource::HttpUpload);
+            FirmwareInstallSource::HttpUpload, force != 0);
         request_snapshot();
         const OtaStatusSnapshot status = collect_ota_status(
             *installer_, *url_source_, *update_checker_);

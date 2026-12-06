@@ -70,14 +70,14 @@ public:
     bool reserve_source(FirmwareInstallSource source,
                         OtaUploadEncoding encoding = OtaUploadEncoding::Auto,
                         size_t image_size = 0,
-                        size_t wire_size = 0);
+                        size_t wire_size = 0, bool force = false);
     bool owned_by(FirmwareInstallSource source) const;
 
     // Prepared partition writer
     bool request_prepare(size_t image_size,
                          OtaUploadEncoding encoding,
                          size_t wire_size,
-                         FirmwareInstallSource source);
+                         FirmwareInstallSource source, bool force = false);
     void poll_prepare(bool as11_quiesced, bool as11_quiesce_timed_out,
                       bool oximetry_suspended);
     bool begin_write(const String &filename,
@@ -92,7 +92,7 @@ public:
     // Lifecycle and query
     void http_response_closed();
     bool request_prepared_reboot(RebootPreparation prepare, void *context);
-    void schedule_reboot(uint32_t delay_ms = 750);
+    bool schedule_reboot(uint32_t delay_ms = 750, bool force = false);
     bool active() const;
     bool as11_quiesce_required() const;
     bool reboot_pending() const;
@@ -116,7 +116,7 @@ private:
     bool apply_wire_progress(size_t bytes);
 
     // Shared state
-    const char *source_blocked_locked() const;
+    const char *source_blocked_locked(bool force = false) const;
     void set_error_locked(const char *error);
     void clear_install_state_locked();
     bool lock(TickType_t timeout = portMAX_DELAY) const;
@@ -127,6 +127,7 @@ private:
 
     uint32_t reboot_at_ms_ = 0;
     bool reboot_wait_logged_ = false;
+    bool force_reboot_ = false;
     RebootPreparation reboot_preparation_ = nullptr;
     void *reboot_preparation_context_ = nullptr;
     uint32_t last_progress_log_percent_ = 255;
@@ -141,6 +142,7 @@ private:
     uint32_t erase_idle_generation_ = 0;
     uint32_t prepared_at_ms_ = 0;
     uint32_t prepare_started_ms_ = 0;
+    bool force_install_ = false;
     uint32_t write_last_activity_ms_ = 0;
     OtaUploadEncoding prepared_encoding_ = OtaUploadEncoding::Auto;
     OtaUploadEncoding write_encoding_ = OtaUploadEncoding::Auto;

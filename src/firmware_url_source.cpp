@@ -16,7 +16,7 @@ void FirmwareUrlSource::begin() {
 bool FirmwareUrlSource::request(const String &url,
                                 OtaUploadEncoding encoding,
                                 size_t image_size,
-                                size_t wire_size) {
+                                size_t wire_size, bool force) {
     if (!ota_url_supported(url.c_str()) ||
         url.length() > AC_OTA_URL_MAX_LENGTH) {
         set_error("url_invalid");
@@ -53,7 +53,7 @@ bool FirmwareUrlSource::request(const String &url,
     }
 
     if (!installer_.reserve_source(FirmwareInstallSource::Url, encoding,
-                                   image_size, wire_size)) {
+                                   image_size, wire_size, force)) {
         Memory::free(owned_url);
         const FirmwareInstallStatus install = installer_.status();
         if (lock()) {
