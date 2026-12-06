@@ -207,6 +207,48 @@ uint32_t earlier_deadline(uint32_t left, uint32_t right) {
     return static_cast<int32_t>(left - right) < 0 ? left : right;
 }
 
+// The main loop is the only producer (and requests USB suspension).
+// Only the Report worker consumes slots or inspects their published payloads.
+class SummaryInbox {
+public:
+    bool push(SummaryObservation &&value) {
+        const uint32_t end = written_.load(std::memory_order_relaxed);
+        if (end - read_.load(std::memory_order_acquire) == slots_.size()) return false;
+
+        slots_[end % slots_.size()] = std::move(value);
+        written_.store(end + 1, std::memory_order_release);
+        return true;
+    }
+
+    bool empty() const {
+        return read_.load(std::memory_order_relaxed) == written_.load(std::memory_order_acquire);
+    }
+
+    bool pop(SummaryObservation &value) {
+        const uint32_t start = read_.load(std::memory_order_relaxed);
+        if (start == written_.load(std::memory_order_acquire)) return false;
+
+        auto &slot = slots_[start % slots_.size()];
+        value = std::move(slot);
+        slot = {};
+        read_.store(start + 1, std::memory_order_release);
+        return true;
+    }
+
+    std::shared_ptr<const LargeByteBuffer> newest_session_payload() const {
+        const uint32_t start = read_.load(std::memory_order_relaxed);
+        for (auto end = written_.load(std::memory_order_acquire); end != start; --end) {
+            const auto &slot = slots_[(end - 1) % slots_.size()];
+            if (slot.reason == SummaryFetchReason::PostTherapy && slot.payload) return slot.payload;
+        }
+        return {};
+    }
+
+private:
+    std::array<SummaryObservation, 2> slots_;
+    std::atomic<uint32_t> written_{0}, read_{0};
+};
+
 bool same_refresh_target(const NightCatalogRefreshTarget &left,
                          const NightCatalogRefreshTarget &right) {
     return left.valid() && right.valid() &&
@@ -1704,7 +1746,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         if (!pending_session_ended.pending && !pending_timezone_change) pending_inputs &= ~RefreshInputs;
         if (!pending_source_change_count && !pending_oximetry_change.pending && !pending_removals.owners)
             pending_inputs &= ~Sources;
-        if (!pending_summary_count) pending_inputs &= ~Summary;
+        if (pending_summary.empty()) pending_inputs &= ~Summary;
         if (!status_pending) pending_inputs &= ~Status;
         if (archive_observed) pending_inputs &= ~Archive;
         pending_inputs &= ~Media;
@@ -1758,7 +1800,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
     }
 
     bool queued_inputs() const {
-        return command_count || activity_pending || capture_pending || pending_summary_count ||
+        return command_count || activity_pending || capture_pending || !pending_summary.empty() ||
             pending_timezone_change || pending_session_ended.pending || pending_removals.owners ||
             pending_source_change_count || pending_oximetry_change.pending;
     }
@@ -3524,10 +3566,10 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
             period_completed.reset();
             for (auto &failure : failures) failure = {};
             for (auto &failure : metadata_failures) failure = {};
-            summary_archive_drops += pending_summary_count;
-            pending_summary_count = 0;
-            for (auto &observation : pending_summary) observation = {};
             unlock();
+
+            SummaryObservation discarded;
+            while (pending_summary.pop(discarded)) ++summary_archive_drops;
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
@@ -3818,8 +3860,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
     StorageStatusPort *storage_status = nullptr;
 
     SummaryArchive summary_archive;
-    SummaryObservation pending_summary[2];
-    size_t pending_summary_count = 0;
+    SummaryInbox pending_summary;
     SummaryObservation archiving_summary;
     uint32_t summary_permanent_drops = 0;
     char summary_last_rejection[AC_STORAGE_ERROR_MAX] = {};
@@ -4170,7 +4211,7 @@ const char *ReportTask::publish_summary_observation(SummaryObservation observati
     else if (!observation.payload && !observation.empty_payload) reason = "missing_payload";
     else if (observation.payload && observation.payload->size() > AC_REPORT_MAX_PAYLOAD_BYTES) reason = "payload_limit";
     else if (runtime_->storage_suspend_requested.load()) reason = "storage_suspended";
-    else if (!runtime_->lock(0)) reason = "report_busy";
+    else if (!runtime_->pending_summary.push(std::move(observation))) reason = "queue_full";
 
     if (reason) {
         ++runtime_->summary_archive_drops;
@@ -4178,14 +4219,6 @@ const char *ReportTask::publish_summary_observation(SummaryObservation observati
         return reason;
     }
 
-    if (runtime_->pending_summary_count == 2) {
-        runtime_->unlock();
-        ++runtime_->summary_archive_drops;
-        runtime_->wake(Runtime::Status);
-        return "queue_full";
-    }
-    runtime_->pending_summary[runtime_->pending_summary_count++] = std::move(observation);
-    runtime_->unlock();
     runtime_->wake(Runtime::Summary);
     return nullptr;
 }
@@ -4673,15 +4706,7 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
         !runtime.activity.therapy_active && !runtime.activity.realtime_stream_active &&
         !runtime.activity.ota_install_active) {
         auto &observation = runtime.archiving_summary;
-        if (observation.device_serial.empty() && runtime.lock(0)) {
-            if (runtime.pending_summary_count) {
-                observation = std::move(runtime.pending_summary[0]);
-                runtime.pending_summary[0] = std::move(runtime.pending_summary[1]);
-                runtime.pending_summary[1] = {};
-                --runtime.pending_summary_count;
-            }
-            runtime.unlock();
-        }
+        if (observation.device_serial.empty()) runtime.pending_summary.pop(observation);
 
         if (!observation.device_serial.empty()) {
             if (const char *blocked = runtime.summary_archive.blocked_reason(observation.device_serial)) {
@@ -5485,14 +5510,7 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
 
         std::shared_ptr<const LargeByteBuffer> queued_session_summary;
         if (target_day.valid() && runtime.pending_refresh.post_therapy) {
-            if (!runtime.lock(0)) return worked;
-            for (size_t i = runtime.pending_summary_count; i > 0; --i) {
-                const auto &observation = runtime.pending_summary[i - 1];
-                if (observation.reason != SummaryFetchReason::PostTherapy || !observation.payload) continue;
-                queued_session_summary = observation.payload;
-                break;
-            }
-            runtime.unlock();
+            queued_session_summary = runtime.pending_summary.newest_session_payload();
             if (!queued_session_summary && runtime.archiving_summary.reason == SummaryFetchReason::PostTherapy)
                 queued_session_summary = runtime.archiving_summary.payload;
         }
