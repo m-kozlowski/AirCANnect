@@ -929,15 +929,17 @@ struct NightCatalogRefreshRuntime {
         if (!archive_cursor) return SummaryArchive::VisitResult::Ready;
         auto result = archive_owner->visit_committed_days(*archive_cursor, this,
             [](void *context, const std::string &, int32_t epoch_day, uint64_t,
-               uint32_t, const std::array<uint8_t, 32> &digest) {
+               uint32_t length, const std::array<uint8_t, 32> &digest) {
                 auto &r = *static_cast<NightCatalogRefreshRuntime *>(context);
                 SleepDayId day;
                 if (!SleepDayId::from_epoch_days(epoch_day, day)) return;
                 if (r.inputs) {
-                    uint64_t word = 0;
+                    uint64_t word = length ? 0 : 1;
                     for (auto byte : digest) word = MonthInputListing::mix(word, byte);
                     r.inputs->add(day, 5, word);
                 }
+                // A durable damage marker is a listing input, not a readable record.
+                if (!length) return;
                 if (r.sweep && (!r.summary || r.known_day(day))) return;
                 r.archived_days.push_back({day});
             }, target.sleep_day);
@@ -955,7 +957,6 @@ struct NightCatalogRefreshRuntime {
             if (archive.active || archive.error[0]) cacheable_listing = false;
             result = SummaryArchive::VisitResult::Ready;
         }
-        if (archive_cursor->incomplete) cacheable_listing = false;
         verified_summary = std::move(archive_cursor->record_bytes);
         archive_cursor.reset();
         return result;
