@@ -43,6 +43,18 @@ struct ClockSelection {
     static constexpr size_t Bytes = 36;
     ClockBounds bounds;
     unsigned parts = 0;
+    std::vector<ClockBounds, LargeAllocator<ClockBounds>> ranges;
+
+    void add_part(const ClockBounds &range) {
+        if (parts == 1) ranges.push_back(bounds);
+        if (parts) ranges.push_back(range);
+        ++parts;
+        bounds.include(range);
+    }
+
+    const ClockBounds &part_bounds(unsigned part) const {
+        return ranges.empty() ? bounds : ranges[part];
+    }
 
     void decode(const uint8_t *count, const uint8_t *range) {
         parts = LittleEndian::get_le32(count);
@@ -99,6 +111,7 @@ struct ClockPage {
     using Directory = std::map<std::string, GroupRef>;
     Directory slots;
     std::optional<Directory::iterator> upgrading;
+    bool load_old_leaves = false;
     ReportRingClockTable::Bounds replaced;
     bool clock_changed = false;
     static int32_t month_of(SleepDayId day) {
@@ -114,11 +127,18 @@ struct ClockPage {
     std::shared_ptr<const LargeByteBuffer> directory() const {
         using namespace LittleEndian;
         size_t size = 8 + 12 * corrections.size();
-        for (const auto &[path, ref] : slots) size += 3 + path.size() + ClockSelection::Bytes;
+        // Old basis.bin has group totals only. Leave those years in ACG5
+        // until their committed parts are read by the lazy upgrade.
+        const bool ranged = std::all_of(slots.begin(), slots.end(), [](const auto &entry) {
+            const auto &r = entry.second;
+            return r.parts < 2 || r.ranges.size() == r.parts;
+        });
+        for (const auto &[path, ref] : slots)
+            size += 3 + path.size() + ClockSelection::Bytes + (ranged ? 32 * ref.ranges.size() : 0);
         auto out = LargeByteBuffer::allocate_shared(size);
         if (!out) return {};
         auto p = out->data();
-        memcpy(p, "ACG5", 4);
+        memcpy(p, ranged ? "ACG6" : "ACG5", 4);
         put_le32(p+4, corrections.size());
         p += 8;
         for (const auto &[month, version] : corrections) {
@@ -133,6 +153,10 @@ struct ClockPage {
             p += 3 + path.size();
             ref.encode(p, p+4);
             p += ClockSelection::Bytes;
+            if (ranged) for (const auto &range : ref.ranges) {
+                write_bounds(p, range);
+                p += 32;
+            }
         }
         return out;
     }
@@ -143,7 +167,9 @@ struct ClockPage {
         const auto end = p + bytes.size();
         if (end-p < 8) return false;
         const bool legacy = !memcmp(p, "ACG4", 4);
-        if (!legacy && memcmp(p, "ACG5", 4)) return false;
+        const bool ranged = !memcmp(p, "ACG6", 4);
+        if (!legacy && !ranged && memcmp(p, "ACG5", 4)) return false;
+        bool needs_parts = false;
         const auto count = get_le32(p+4);
         p += 8;
         if (count > 12 || size_t(end-p) < 12*count) return false;
@@ -172,10 +198,16 @@ struct ClockPage {
                 if (size_t(end-p) < ClockSelection::Bytes) return false;
                 ref.decode(p, p+4);
                 p += ClockSelection::Bytes;
+                if (ranged && ref.parts > 1) {
+                    if (ref.parts > size_t(end-p)/32) return false;
+                    ref.ranges.reserve(ref.parts);
+                    for (unsigned i = 0; i < ref.parts; ++i, p += 32) ref.ranges.push_back(read_bounds(p));
+                } else if (ref.parts > 1) needs_parts = true;
             }
-            if (!slots.emplace(std::move(path), ref).second) return false;
+            if (!slots.emplace(std::move(path), std::move(ref)).second) return false;
         }
-        if (legacy && !slots.empty()) upgrading = slots.begin();
+        load_old_leaves = legacy;
+        if ((legacy || needs_parts) && !slots.empty()) upgrading = slots.begin();
         return true;
     }
 
@@ -317,7 +349,7 @@ struct ClockSummary {
         auto out = LargeByteBuffer::allocate_shared(18 + id->size());
         if (!out) return {};
         auto p = out->data();
-        memcpy(p, "ACS3", 4);
+        memcpy(p, "ACS4", 4);
         p[4] = verified;
         p[5] = routing;
         LittleEndian::put_le32(p+6, confirmed_groups);
@@ -328,7 +360,7 @@ struct ClockSummary {
 
     bool open_head(const LargeByteBuffer &bytes) {
         const auto p = bytes.data();
-        if (bytes.size() < 18 || memcmp(p, "ACS", 3) || p[3] < '1' || p[3] > '3' || p[4] > 1 || p[5] > 2 ||
+        if (bytes.size() < 18 || memcmp(p, "ACS", 3) || p[3] < '1' || p[3] > '4' || p[4] > 1 || p[5] > 2 ||
             !clock->open_identity(p+18, bytes.size()-18)) return false;
         verified = p[4];
         routing = p[5];
@@ -667,11 +699,10 @@ struct ReportOximetryArchive::Paged {
         return page->upgrading ? Read::Progress : Read::Done;
     }
 
-    // ACG4 names the committed leaves but has no bounds. Enrich the
-    // selected year atomically without changing any source evidence or slot.
+    // ACG4 lacks group totals; ACG5 has them but not the part ranges.
     Read upgrade_year(Source &s, uint32_t generation) {
         auto &it = *page->upgrading;
-        if (it != page->slots.end()) {
+        if (page->load_old_leaves && it != page->slots.end()) {
             const auto loaded = select_group(it->first, generation);
             if (loaded != Read::Done) return loaded;
             const auto group = page->groups.find(it->first);
@@ -679,6 +710,26 @@ struct ReportOximetryArchive::Paged {
             page->groups.erase(group);
             ++it;
             return Read::Progress;
+        }
+
+        if (page->load_old_leaves) {
+            page->load_old_leaves = false;
+            it = page->slots.begin();
+        }
+        while (it != page->slots.end() &&
+               (it->second.parts < 2 || it->second.ranges.size() == it->second.parts)) ++it;
+        if (it != page->slots.end()) {
+            auto &ref = it->second;
+            const auto loaded = read_leaf(generation, [&] { return basis_path(it->first, ref.ranges.size()); },
+                [&](const LargeByteBuffer &bytes) {
+                    ReportRingClockTable part(s.name);
+                    uint64_t witness;
+                    uint32_t count;
+                    if (!part.open(bytes, witness, count)) return false;
+                    ref.ranges.push_back(part.bounds());
+                    return true;
+                });
+            return loaded == Read::Done ? Read::Progress : loaded;
         }
 
         char path[AC_STORAGE_PATH_MAX];
@@ -726,12 +777,11 @@ struct ReportOximetryArchive::Paged {
         return Read::Done;
     }
 
-    Read select_group(const std::string &path, uint32_t generation) {
-        const auto it = page->slots.find(path);
-        if (it == page->slots.end() || page->groups.count(path)) return Read::Done;
+    template<class Path, class Decode>
+    Read read_leaf(uint32_t generation, Path path, Decode decode) {
         using Load = StorageBoundedFileLoadState;
         if (clock_reader.status().state == Load::Idle) {
-            const auto leaf = basis_dir(path) + "/g" + std::to_string(it->second.slot) + ".bin";
+            const auto leaf = path();
             return clock_reader.start(leaf.c_str(), AC_STORAGE_PREPARED_READ_MAX_BYTES,
                 generation, StorageReadLane::Maintenance) == OperationAdmission::Accepted ? Read::Progress : Read::Failed;
         }
@@ -739,7 +789,14 @@ struct ReportOximetryArchive::Paged {
         if (clock_reader.status().state != Load::Ready) return Read::Failed;
         const auto bytes = clock_reader.take_completed();
         clock_reader.reset();
-        return bytes && page->open_group(path,*bytes) ? Read::Done : Read::Failed;
+        return bytes && decode(*bytes) ? Read::Done : Read::Failed;
+    }
+
+    Read select_group(const std::string &path, uint32_t generation) {
+        const auto it = page->slots.find(path);
+        if (it == page->slots.end() || page->groups.count(path)) return Read::Done;
+        return read_leaf(generation, [&] { return basis_dir(path) + "/g" + std::to_string(it->second.slot) + ".bin"; },
+            [&](const LargeByteBuffer &bytes) { return page->open_group(path, bytes); });
     }
 
     void start_clock_pass() {
@@ -1230,10 +1287,15 @@ bool ReportOximetryArchive::resolve_month_clock(bool &worked) {
         worked = true;
         return false;
     }
-    if (m.resolve_part >= key->second.parts ||
-        std::none_of(building_->begin(), building_->end(), [&](const auto &row) {
-            return key->second.bounds.might_resolve(row);
-        })) {
+    const auto candidate = [&](const ClockBounds &range) {
+        return std::any_of(building_->begin(), building_->end(),
+            [&](const auto &row) { return range.might_resolve(row); });
+    };
+    const auto &group = key->second;
+    if (!candidate(group.bounds)) m.resolve_part = group.parts;
+    while (group.parts > 1 && m.resolve_part < group.parts &&
+           !candidate(group.part_bounds(m.resolve_part))) ++m.resolve_part;
+    if (m.resolve_part >= group.parts) {
         if (++key == m.page->slots.end()) {
             ++m.resolve_year;
             m.resolve_group.clear();
@@ -1386,7 +1448,7 @@ bool ReportOximetryArchive::poll_media(uint32_t now, const NightLookup &nights) 
             auto bytes = m.basis.take_completed();
             if (!bytes) return retry();
             if (!s.open_head(*bytes)) return m.rebuild_invalid_basis(s);
-            if (bytes->data()[3] != '3') {
+            if (bytes->data()[3] != '4') {
                 m.basis.reset();
                 return m.save_basis(s, generation_, Paged::Mounted) || retry();
             }
@@ -2010,8 +2072,7 @@ bool ReportOximetryArchive::poll_media(uint32_t now, const NightLookup &nights) 
             m.clock_write = {};
             m.write_part = false;
         }
-        g.parts = m.walk.clock_part() + 1;
-        g.bounds.include(m.part->bounds());
+        g.add_part(m.part->bounds());
         g.identity.add_identity(*m.part);
         m.part.reset();
     }
