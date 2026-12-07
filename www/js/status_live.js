@@ -985,6 +985,37 @@
       }
     }
 
+    function setDashboardCardExpanded(button, expanded) {
+      document.getElementById(button.getAttribute("aria-controls")).hidden = !expanded;
+      button.setAttribute("aria-expanded", String(expanded));
+    }
+
+    function dashboardCardKey(button) {
+      return "aircannect.dashboard.expanded." + button.getAttribute("aria-controls");
+    }
+
+    AirCANnect.startup.register(() => {
+      for (const button of document.querySelectorAll(".dashboard-toggle")) {
+        try {
+          setDashboardCardExpanded(button, localStorage.getItem(dashboardCardKey(button)) === "1");
+        } catch {
+          // The markup supplies the default when browser storage is unavailable.
+        }
+      }
+    });
+
+    AirCANnect.actions.register("dashboard.toggle-card", (_event, button) => {
+      const expanded = button.getAttribute("aria-expanded") !== "true";
+      setDashboardCardExpanded(button, expanded);
+
+      try {
+        if (expanded) localStorage.setItem(dashboardCardKey(button), "1");
+        else localStorage.removeItem(dashboardCardKey(button));
+      } catch {
+        // The card still toggles for this page visit.
+      }
+    });
+
     AirCANnect.actions.register("therapy.command", (_event, element) =>
       therapy(element.dataset.value));
     AirCANnect.actions.register("time.command", (_event, element) =>

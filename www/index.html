@@ -146,68 +146,59 @@
 
       <div class="content">
         <section class="pane active" id="p-dash">
-          <div class="grid">
+          <div class="grid dashboard-cards">
             <div class="card">
-              <div class="card-head">
+              <button type="button" class="card-head dashboard-toggle" data-action="dashboard.toggle-card"
+                      aria-controls="dashDeviceDetails" aria-expanded="false">
                 <span class="label" data-i18n="ui.device"></span>
                 <span class="badge" id="therapyBadge"><span id="therapyState" data-i18n="ui.unknown"></span><span id="therapyElapsed" hidden></span></span>
-              </div>
+              </button>
               <div class="headline" id="productName">--</div>
-              <div class="row">
-                <label data-i18n="ui.serial"></label>
-                <span class="value" id="serial">--</span>
-              </div>
-              <div class="row">
-                <label data-i18n="ui.firmware"></label>
-                <span class="value" id="firmware">--</span>
-              </div>
-              <div class="row">
-                <label data-i18n="ui.connection"></label>
-                <div class="connection-control">
-                  <span class="value" id="as11Connection">--</span>
-                  <button class="btn" id="as11ConnectButton" hidden
-                          data-action="as11.connect-dashboard"
-                          title="Connect to the paired AirSense" data-i18n-title="ui.connect.to.the.paired.airsense" data-i18n="ui.connect"></button>
-                  <button class="btn" id="as11PairButton" hidden
-                          data-action="as11.pair-dashboard" data-i18n="ui.pair"></button>
-                </div>
-              </div>
-              <div class="row">
-                <label data-i18n="ui.profile"></label>
-                <span class="value" id="profile">--</span>
-              </div>
-              <div class="row">
-                <label data-i18n="ui.motor.hours"></label>
-                <span class="value" id="motorHours">--</span>
-              </div>
               <div class="btns device-actions">
                 <button class="btn" id="therapyStart" data-action="therapy.command" data-value="start" data-i18n="ui.therapy"></button>
                 <button class="btn" id="therapyStop" data-action="therapy.command" data-value="stop" data-i18n="ui.standby"></button>
                 <button class="btn" id="warmupStart" hidden data-action="therapy.command" data-value="warmup" data-i18n="ui.warm.up"></button>
               </div>
               <div class="msg" id="warmupMsg" role="status" hidden></div>
+              <div id="dashDeviceDetails" hidden>
+                <div class="row">
+                  <label data-i18n="ui.serial"></label>
+                  <span class="value" id="serial">--</span>
+                </div>
+                <div class="row">
+                  <label data-i18n="ui.firmware"></label>
+                  <span class="value" id="firmware">--</span>
+                </div>
+                <div class="row">
+                  <label data-i18n="ui.connection"></label>
+                  <div class="connection-control">
+                    <span class="value" id="as11Connection">--</span>
+                    <button class="btn" id="as11ConnectButton" hidden
+                            data-action="as11.connect-dashboard"
+                            title="Connect to the paired AirSense" data-i18n-title="ui.connect.to.the.paired.airsense" data-i18n="ui.connect"></button>
+                    <button class="btn" id="as11PairButton" hidden
+                            data-action="as11.pair-dashboard" data-i18n="ui.pair"></button>
+                  </div>
+                </div>
+                <div class="row">
+                  <label data-i18n="ui.profile"></label>
+                  <span class="value" id="profile">--</span>
+                </div>
+                <div class="row">
+                  <label data-i18n="ui.motor.hours"></label>
+                  <span class="value" id="motorHours">--</span>
+                </div>
+              </div>
             </div>
 
             <div class="card">
-              <div class="card-head">
+              <button type="button" class="card-head dashboard-toggle" data-action="dashboard.toggle-card"
+                      aria-controls="dashSystemDetails" aria-expanded="false">
                 <span class="label" data-i18n="ui.system"></span>
-              </div>
+              </button>
               <div class="row">
                 <label data-i18n="ui.time"></label>
                 <span class="value" id="espTime">--</span>
-              </div>
-              <div class="row">
-                <label>ResMed</label>
-                <span class="value" id="deviceTime">--</span>
-              </div>
-              <div class="row">
-                <label data-i18n="ui.time.sync"></label>
-                <span class="value" id="timeSync">--</span>
-              </div>
-              <div class="btns">
-                <button class="btn" data-action="time.command" data-value="ntp_sync">NTP</button>
-                <button id="timeToResmed" class="btn" data-action="time.command" data-value="sync_to_resmed" data-i18n="ui.to.resmed"></button>
-                <button class="btn" data-action="time.command" data-value="sync_from_resmed" data-i18n="ui.from.resmed"></button>
               </div>
               <div class="row">
                 <label data-i18n="ui.storage"></label>
@@ -216,15 +207,31 @@
               <div class="storage-meter">
                 <div class="storage-meter-fill" id="storageMeter"></div>
               </div>
-              <div class="msg" id="timeMsg"></div>
               <ul id="systemIssues" class="system-issues" aria-live="polite" hidden></ul>
+              <div id="dashSystemDetails" hidden>
+                <div class="row">
+                  <label>ResMed</label>
+                  <span class="value" id="deviceTime">--</span>
+                </div>
+                <div class="row">
+                  <label data-i18n="ui.time.sync"></label>
+                  <span class="value" id="timeSync">--</span>
+                </div>
+                <div class="btns">
+                  <button class="btn" data-action="time.command" data-value="ntp_sync">NTP</button>
+                  <button id="timeToResmed" class="btn" data-action="time.command" data-value="sync_to_resmed" data-i18n="ui.to.resmed"></button>
+                  <button class="btn" data-action="time.command" data-value="sync_from_resmed" data-i18n="ui.from.resmed"></button>
+                </div>
+                <div class="msg" id="timeMsg"></div>
+              </div>
             </div>
 
             <div class="card">
-              <div class="card-head">
+              <button type="button" class="card-head dashboard-toggle" data-action="dashboard.toggle-card"
+                      aria-controls="dashOximetryDetails" aria-expanded="false">
                 <span class="label" data-i18n="ui.oximetry"></span>
                 <span class="badge" id="oxiBadge" data-i18n="ui.off"></span>
-              </div>
+              </button>
               <div class="metric-grid">
                 <div class="metric">
                   <span>
@@ -248,17 +255,19 @@
                   <small>Pulse</small>
                 </div>
               </div>
-              <div class="row">
-                <label data-i18n="ui.source"></label>
-                <span class="value" id="oxiSource">--</span>
-              </div>
-              <div class="row">
-                <label>AirSense</label>
-                <span class="value" id="oxiAs11">--</span>
-              </div>
-              <div class="row">
-                <label data-i18n="ui.advertising"></label>
-                <span class="value" id="oxiAdvertise">--</span>
+              <div id="dashOximetryDetails" hidden>
+                <div class="row">
+                  <label data-i18n="ui.source"></label>
+                  <span class="value" id="oxiSource">--</span>
+                </div>
+                <div class="row">
+                  <label>AirSense</label>
+                  <span class="value" id="oxiAs11">--</span>
+                </div>
+                <div class="row">
+                  <label data-i18n="ui.advertising"></label>
+                  <span class="value" id="oxiAdvertise">--</span>
+                </div>
               </div>
             </div>
           </div>
