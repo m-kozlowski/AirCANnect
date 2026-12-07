@@ -24,19 +24,13 @@ To signal no finger / invalid reading, send `0xFF 0x07` for both fields.
 The encoding is compatible with the Bluetooth PLX standard (SFLOAT), so raw BLE
 notifications can be forwarded directly without conversion.
 
-Invalid packets (wrong size, bad magic, out-of-range values) are silently
-dropped.
+Packets with the wrong size or bad magic are silently dropped. Out-of-range
+values count as no reading, the same as `0xFF 0x07`.
 
-## Config
+## Port
 
-`oxi_en` - default on, set off to disable.
-`oxi_udp` - default 8025.
-`oxi_adv` - default auto. Auto advertises to AS11 only while source data is
-fresh.
-
-When AS11 RPC uses BLE, AirCANnect disables AirSense pairing and PLX
-advertising. Accepted oximetry samples are written directly to local SA2 EDF
-records instead.
+AirCANnect listens on UDP port `8025`. Change it with
+[`oxi_udp`](configuration.md#oximetry).
 
 ## Source arbitration
 

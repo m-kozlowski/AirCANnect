@@ -9,15 +9,17 @@ logging, and the ResMed firmware repository.
 
 ## Choose a hardware path
 
-| Board | microSD | ResMed connection | Local features |
-| --- | --- | --- | --- |
-| [**Waveshare ESP32-S3-Touch-LCD-1.54**](https://docs.waveshare.com/ESP32-S3-Touch-LCD-1.54) | Onboard, 4-bit SDMMC | **BLE** | LCD, buttons, automatic rotation, speaker alerts |
-| [**Waveshare ESP32-S3-GEEK**](https://docs.waveshare.com/ESP32-S3-GEEK) | Onboard, 4-bit SDMMC | **BLE**, CAN | LCD, configurable button |
-| [**XIAO ESP32-S3 Plus**](https://wiki.seeedstudio.com/xiao_esp32s3_getting_started/) | External, 4-bit SDMMC or SPI | BLE, **CAN** | - |
+Boards with onboard microSD need no wiring for BLE.
+
+| Board | Build profile | microSD | ResMed connection | Local features |
+| --- | --- | --- | --- | --- |
+| [**Waveshare ESP32-S3-Touch-LCD-1.54**](https://docs.waveshare.com/ESP32-S3-Touch-LCD-1.54) | `waveshare-esp32s3-touch-lcd-1-54` | Onboard, 4-bit SDMMC | **BLE** | LCD, buttons, automatic rotation, speaker alerts |
+| [**Waveshare ESP32-S3-GEEK**](https://docs.waveshare.com/ESP32-S3-GEEK) | `waveshare-esp32s3-geek` | Onboard, 4-bit SDMMC | **BLE**, CAN | LCD, configurable button |
+| [**XIAO ESP32-S3 Plus**](https://wiki.seeedstudio.com/xiao_esp32s3_getting_started/) | `xiao-esp32s3-plus-sdmmc4`, `xiao-esp32s3-plus-spisd` | External, 4-bit SDMMC or SPI | BLE, **CAN** | - |
 
 The default connection is **bold**. BLE pairing is available in the setup
-wizard. Boards with onboard microSD need no external wiring for BLE use.
-AirMini requires CAN. See [Wiring tips](#wiring-tips) for external SD wiring.
+wizard. AirMini requires CAN. See [Wiring tips](#wiring-tips) for external SD
+wiring.
 
 ## XIAO CAN wiring
 

@@ -1,14 +1,14 @@
 # ResMed Firmware Installation
 
 AirCANnect can install compatible AirSense 11, AirCurve 11, and AirMini firmware
-from the OTA tab or management console. This page covers the choices exposed by
+from the Update tab or management console. This page covers the choices exposed by
 AirCANnect. The container format and device protocol are documented in
 [airbreak-plus](https://github.com/m-kozlowski/airbreak-plus/blob/master/docs/as11/ota_protocol.md).
 
 Firmware installation can make the therapy device unbootable. Use an image
 intended for the exact device family and firmware line, keep power stable, and
 do not interrupt an active erase or programming operation. Bootloader and full
-flash targets require particular care.
+flash regions require particular care.
 
 ## Installation methods
 
@@ -17,42 +17,39 @@ flash targets require particular care.
 | Native RPC | CAN or BLE | Running stock or Airbreak application | The image is uploaded and verified by the running firmware before apply. |
 | Patched Bootloader | CAN only | A bootloader with the Airbreak service extension | Faster direct flash access. It cannot operate through the AS11 BLE connection. |
 
-Update preselects **Patched Bootloader** on CAN when the connected AirSense
-lists `fgbl-service` in `AirbreakInfo.patches.ok`. Otherwise the default is
-**Native RPC**. You can change the selection; this does not start an install.
+The Update tab preselects **Patched Bootloader** on CAN when the connected
+AirSense reports the Airbreak `fgbl-service` patch. Otherwise the default is
+**Native RPC**. You can change the selection.
 
 AirMini supports Native RPC over CAN only. Patched Bootloader and
 **Dump firmware** are not available for AirMini.
 
 ### Stock firmware, Airbreak, and the OTA key
 
-Native RPC uses the selected CAN or BLE application connection for upload and
-verification. Applying the verified image depends on the connection:
+Stock firmware installs an image over BLE only with the device's OTA key. Over
+CAN, no key is needed. Airbreak can also make `ApplyUpgrade` available over
+BLE, allowing installation without an OTA key.
 
 | Method | Stock firmware availability | OTA key |
 | --- | --- | --- |
 | `ApplyUpgrade` | CAN only | Not required |
 | `ApplyAuthenticatedUpgrade` | CAN and BLE | Required |
 
-Before uploading to the device, AirCANnect probes `ApplyUpgrade` without an
-image hash. If unavailable, it probes `ApplyAuthenticatedUpgrade` and checks
-that an OTA key is configured. Airbreak can also make `ApplyUpgrade` available
-over BLE, allowing installation without an OTA key. After upload and
-verification, AirCANnect invokes only the selected apply method. An apply
-timeout does not cause another installation attempt.
+Before uploading, AirCANnect checks which apply method the device accepts,
+preferring `ApplyUpgrade`. If neither is available, or only
+`ApplyAuthenticatedUpgrade` is available and no valid OTA key is configured,
+installation stops before transferring the image. After upload and
+verification, AirCANnect invokes only the selected method. Whether the key
+belongs to this device is verified by the device when applying the image.
 
 The OTA key is a device-specific 32-byte secret stored as 64 hexadecimal
-characters in `as11_ota_key`. See
+characters in `as11_ota_key`. Read it with [Read OTA key](#reading-the-ota-key)
+or see
 [Retrieving the local OTA key](https://github.com/m-kozlowski/airbreak-plus/blob/master/docs/as11/ota_protocol.md#retrieving-the-local-ota-key).
 
-Without an available apply method or the required OTA key, managed Native RPC
-installation stops before transferring the image to the device. The probe
-checks permissions and key format, not whether the key belongs to this device;
-authentication is verified by the device when applying the image.
+## Firmware regions
 
-## Firmware targets
-
-The default target is **CONF + APPL**, which updates the model definition and
+The default region is **CONF + APPL**, which updates the model definition and
 main application together.
 
 | UI name | Code | Contents |
@@ -61,8 +58,7 @@ main application together.
 | APPL | `APPL` | Main application only. |
 | CONF | `CONF` | Device model definition and available feature set. |
 | Bootloader | `FGBL` | Bootloader and lower updater region. A bad image can prevent normal boot and recovery. |
-| Full flash | `FGCB` | Bootloader, model definition, and application. Highest-risk target. |
-
+| Full flash | `FGCB` | Bootloader, model definition, and application. Highest-risk region. |
 
 ## Firmware repository
 
@@ -78,8 +74,8 @@ installation. Clicking an entry downloads it; rename and delete actions manage
 the stored file. Recognized bootloader-only images are moved into
 `bootloaders/<bootloader-version>/`: stock bootloaders become `stock.bin`, and
 bootloaders with the Airbreak service extension become `patched.bin` for
-service-mode recovery. Stock identification uses the boot ID and a known CRC16;
-unrecognized images stay at their uploaded path. Uploading a raw 2 MiB Air11
+service-mode recovery. Unrecognized images stay at their uploaded path.
+Uploading a raw 2 MiB Air11
 full image also extracts its recognized bootloader into that directory while
 keeping the full image unchanged. If the matching `stock.bin` or `patched.bin`
 already exists, it is left unchanged. To replace it, upload the bootloader-only
@@ -100,9 +96,8 @@ dump-<family>-<firmware-version>_vid<NN>.bin
 
 If service mode is unavailable, AirCANnect can offer to install a matching
 patched bootloader through Native RPC and retry. Recovery bootloaders are kept
-under `bootloaders/<bootloader-version>/patched.bin`; the directory is selected
-from the bootloader identifier, not from the main application version. This
-fallback is performed only after explicit confirmation.
+under `bootloaders/<bootloader-version>/patched.bin`. This fallback is
+performed only after explicit confirmation.
 
 The service protocol itself is documented in
 [airbreak-plus](https://github.com/m-kozlowski/airbreak-plus/blob/master/docs/as11/bootloader_service_protocol.md).
@@ -120,10 +115,10 @@ an existing key; closing the dialog leaves it unchanged.
 ## Typical installation
 
 1. Stop therapy and keep the device on stable power.
-2. Select **Native RPC** unless a patched bootloader is already installed.
+2. Keep the preselected installation method.
 3. Leave **CONF + APPL** selected for a normal firmware update.
 4. Choose an image from the repository or upload another image.
-5. Confirm the selected target and wait for verification, programming, and
+5. Confirm the selected region and wait for verification, programming, and
    reboot to finish.
 
 The management console exposes the same operations. Run `help resmed-ota` for

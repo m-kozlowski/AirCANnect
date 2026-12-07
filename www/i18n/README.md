@@ -17,14 +17,6 @@ update the firmware's language choices. No separate language list or device
 endpoint needs editing. Unknown keys and mismatched parameters are errors;
 missing translations are not.
 
-Each language is served as a separate compressed resource from firmware.
-The build fills omitted entries with English text in the generated resource,
-preserving English plural rules for those entries. Source catalogs are not
-changed. The HTML response supplies the saved preference in a cookie, so
-browsers immediately load only the selected language. Later status SSE events
-apply preference changes. English is fetched separately only if that resource
-fails to load, or if the user selects English.
-
 English entries beginning with `config.field.`, `config.option.`,
 `config.section.`, `config.action.`, `clinical.label.`, `clinical.option.`
 and `clinical.group.`
@@ -41,8 +33,7 @@ private test environment is required. To build the tool directly, run
 
 Some descriptor entries apply only to other boards or ResMed models; keep them
 in the template even if your device does not display them. JSON comments are
-not supported. Firmware metadata remains the source for CLI text; the complete
-English catalog is also used by the browser, not just as an unused reference.
+not supported.
 
 `python3 python/tools/web_localization.py --descriptors` checks descriptor
 drift as well as catalog coverage and parameters.

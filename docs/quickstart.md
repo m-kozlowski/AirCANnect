@@ -1,7 +1,8 @@
 # AirCANnect Quickstart
 
-From a supported ESP32-S3 board to a working web UI in a few minutes. Assumes
-the [hardware](hardware.md) is wired up.
+From a supported ESP32-S3 board to a working web UI in a few minutes. For CAN,
+wire the [hardware](hardware.md) first; boards with onboard microSD need no
+wiring for BLE.
 
 ## 1. Install firmware
 
@@ -46,14 +47,14 @@ near the start. On CAN-enabled builds, repeated `[CAN] alert:` lines with
 
 Two paths.
 
-**SoftAP setup**  With no stored profile the device
+**SoftAP setup.** With no stored profile the device
 brings up SoftAP `aircannect_XXXXXX` (password `aircannect`). Join it from
 a phone or laptop, open `http://192.168.4.1/`, log in as `admin` /
 `aircannect`, and use the first page of the setup wizard to add your home
 Wi-Fi and choose a hostname. The connection may close when AirCANnect switches
 from SoftAP to the selected network; reopen it by hostname or its new IP.
 
-**SD provisioning**  On SD-enabled builds, drop a `config.txt` on the
+**SD provisioning.** Drop a `config.txt` on the
 card root and the device applies it at next boot, then renames the file
 to `config.ok`. The file can be empty - no key is required. A typical
 Wi-Fi-only seed:
@@ -66,7 +67,7 @@ pass_0=your-password
 Multiple profiles use `ssid_0` / `pass_0` through `ssid_3` / `pass_3`.
 Common boot settings such as `host`, `wifi_ctry`, `tz`, `http_user`,
 `http_pass`, `syslog_en`, `oxi_en`, `smb_ep`, and `shq_id` can also be seeded
-this way. `config.txt` uses exact NVS keys; no aliases are accepted.
+this way. `config.txt` uses exact key names; no aliases are accepted.
 Full key reference: [configuration.md](configuration.md).
 
 After the first STA profile is stored, SoftAP stays as a recovery fallback.
@@ -89,14 +90,17 @@ router or use the SoftAP URL.
 
 ## 5. Connect the AS11
 
-The XIAO release profiles default to CAN. Connect the transceiver as described
-in [hardware.md](hardware.md); no pairing is required.
+The default connection of each board profile is listed in
+[hardware.md](hardware.md#choose-a-hardware-path).
+
+For CAN, connect the transceiver as described in [hardware.md](hardware.md);
+no pairing is required.
 
 AirMini is detected automatically and is supported over CAN only. Keep the
 AirMini app closed while AirCANnect is recording.
 
-The Waveshare profile defaults to BLE. Pair it from the setup wizard or the
-AS11 section of the Config tab:
+For BLE, pair from the setup wizard or the AS11 connection section of the
+Config tab:
 
 1. Select BLE transport and save it, then select **Pair**.
 2. On the AirSense or AirCurve, open **More > myAir App** and select

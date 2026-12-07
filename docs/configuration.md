@@ -11,8 +11,8 @@ Boolean values accept `on`/`off`, `yes`/`no`, `true`/`false`, `1`/`0`, and
 | --- | --- | --- | --- |
 | `onboard` | boolean | `off` on a fresh device | Mark the first-run wizard complete. Set it off or open `/wizard` to run setup again. |
 | `host` | Hostname, 1-63 alnum/hyphen chars, not starting or ending with hyphen | `aircannect` | Device hostname and SoftAP SSID prefix. |
-| `ui_language` | `auto`, `en`, `pl` | `auto` | WebUI language. Auto follows each browser's preferences; an explicit language applies to all browsers. Independent of the ResMed language. |
-| `edf_cap` | boolean | on when the build has SD storage | Enable AS11-style EDF capture on SD card. |
+| `ui_language` | `auto`, or a language tag | `auto` | WebUI language. Auto follows each browser's preferences; an explicit language applies to all browsers. Independent of the ResMed language. The Config tab and `config help ui_language` list the available languages. |
+| `edf_cap` | boolean | on when the build has SD storage | Enable ResMed-style EDF capture on SD card. |
 
 ## AS11 Connection
 
@@ -66,15 +66,14 @@ Empty `http_user` and `http_pass` mean open access for HTTP and telnet.
 | --- | --- | --- | --- |
 | `update_url` | HTTP(S) URL, or empty | GitHub latest-release manifest | Release manifest checked for compatible AirCANnect firmware. Empty disables update checks. |
 
-AirCANnect checks about one minute after IPv4 becomes available and then every
-six hours. Checks wait until the device is idle: no therapy, foreground report
-work, storage export, or firmware update may be active.
+AirCANnect checks shortly after connecting to the network and then every six
+hours, while the device is idle.
 
 ## Time
 
 | Key | Values | Default | Description |
 | --- | --- | --- | --- |
-| `tz` | POSIX timezone string, max 64 chars | `UTC` | Local timezone used for UI/CLI display. AS11 RPC time remains UTC. |
+| `tz` | POSIX timezone string, max 64 chars | `UTC` | Local timezone used for UI/CLI display. |
 | `resmed_time` | boolean | `off` | When NTP is synced and therapy is idle, push ESP time to the ResMed device. |
 
 ## Buttons
@@ -118,7 +117,7 @@ These keys are available on builds with a local display.
 | Key | Values | Default | Description |
 | --- | --- | --- | --- |
 | `oxi_en` | boolean | `on` | Enable oximetry input and recording. |
-| `oxi_udp` | UDP port `1` to `65535` | `8025` | UDP source port. Source format is AirBridge-compatible 7-byte packets. |
+| `oxi_udp` | UDP port `1` to `65535` | `8025` | UDP source port for [AirBridge-compatible packets](udp_oximetry.md). |
 | `oxi_adv` | `auto`, `manual` | `auto` | `auto` advertises to AirSense while a source is available. `manual` uses explicit `oxi advertise start` / `stop`. |
 
 Known BLE oximeters are stored separately and managed from the Web UI or
@@ -166,9 +165,7 @@ The tunnel waits for NTP time before its first handshake. Once the peer
 answers, destinations in `wg_allowed` use the tunnel; other destinations use
 Wi-Fi. Local subnets and connections bound to an interface retain their routes,
 including with `0.0.0.0/0`. If the peer stops answering, the device falls back
-to the Wi-Fi gateway and retries with backoff. `/api/status` reports
-`vpn_state`, `vpn_default_route` (an active `/0` route), `vpn_handshake_age`,
-and `vpn_error`.
+to the Wi-Fi gateway and retries with backoff.
 
 ## SleepHQ Sync
 
