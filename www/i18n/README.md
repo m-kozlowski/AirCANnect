@@ -13,8 +13,7 @@ Values are plain text, not HTML. Do not translate protocol identifiers,
 channel names, units or product names.
 
 Run `python3 python/tools/web_localization.py --sync` to validate catalogs and
-update the firmware's language choices. No separate language list or device
-endpoint needs editing. Unknown keys and mismatched parameters are errors;
+update the firmware's language choices. Unknown keys and mismatched parameters are errors;
 missing translations are not.
 
 English entries beginning with `config.field.`, `config.option.`,
@@ -27,8 +26,7 @@ maintained here. The synchronization never overwrites their translations.
 
 Descriptor commands require PlatformIO (`pio` on PATH) and a host GCC C++
 compiler. They build the `ui-descriptors` environment in `platformio.ini`;
-PlatformIO installs its dependencies on first use. No firmware build or
-private test environment is required. To build the tool directly, run
+PlatformIO installs its dependencies on first use. To build the tool directly, run
 `pio run -e ui-descriptors`.
 
 Some descriptor entries apply only to other boards or ResMed models; keep them

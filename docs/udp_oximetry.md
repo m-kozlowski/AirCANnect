@@ -21,8 +21,8 @@ script or app that reads your device and sends readings over the network.
 
 To signal no finger / invalid reading, send `0xFF 0x07` for both fields.
 
-The encoding is compatible with the Bluetooth PLX standard (SFLOAT), so raw BLE
-notifications can be forwarded directly without conversion.
+The encoding is compatible with the Bluetooth PLX standard (SFLOAT), so SpO2
+and pulse fields from a PLX measurement can be copied without conversion.
 
 Packets with the wrong size or bad magic are silently dropped. Out-of-range
 values count as no reading, the same as `0xFF 0x07`.
@@ -36,6 +36,6 @@ AirCANnect listens on UDP port `8025`. Change it with
 
 Only one source feeds at a time.
 
-UDP takes ownership on the first valid packet. A BLE oximeter takes ownership
+UDP takes ownership on the first valid packet. A Bluetooth oximeter takes ownership
 when it starts notifying. The other source is ignored until the active source
 goes silent.

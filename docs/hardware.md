@@ -1,23 +1,23 @@
 # AirCANnect Hardware
 
 Build notes for supported ESP32-S3 targets. AirCANnect assumes PSRAM and
-microSD storage. CAN and BLE are independent build capabilities; a board may
-provide either or both.
+microSD storage. Depending on the board, AirCANnect connects over Bluetooth,
+CAN, or both.
 
 The microSD card provides first-boot provisioning, EDF capture, reports, file
 logging, and the ResMed firmware repository.
 
 ## Choose a hardware path
 
-Boards with onboard microSD need no wiring for BLE.
+Boards with onboard microSD need no wiring for Bluetooth.
 
 | Board | Build profile | microSD | ResMed connection | Local features |
 | --- | --- | --- | --- | --- |
-| [**Waveshare ESP32-S3-Touch-LCD-1.54**](https://docs.waveshare.com/ESP32-S3-Touch-LCD-1.54) | `waveshare-esp32s3-touch-lcd-1-54` | Onboard, 4-bit SDMMC | **BLE** | LCD, buttons, automatic rotation, speaker alerts |
-| [**Waveshare ESP32-S3-GEEK**](https://docs.waveshare.com/ESP32-S3-GEEK) | `waveshare-esp32s3-geek` | Onboard, 4-bit SDMMC | **BLE**, CAN | LCD, configurable button |
-| [**XIAO ESP32-S3 Plus**](https://wiki.seeedstudio.com/xiao_esp32s3_getting_started/) | `xiao-esp32s3-plus-sdmmc4`, `xiao-esp32s3-plus-spisd` | External, 4-bit SDMMC or SPI | BLE, **CAN** | - |
+| [**Waveshare ESP32-S3-Touch-LCD-1.54**](https://docs.waveshare.com/ESP32-S3-Touch-LCD-1.54) | `waveshare-esp32s3-touch-lcd-1-54` | Onboard, 4-bit SDMMC | **Bluetooth** | LCD, buttons, automatic rotation, speaker alerts |
+| [**Waveshare ESP32-S3-GEEK**](https://docs.waveshare.com/ESP32-S3-GEEK) | `waveshare-esp32s3-geek` | Onboard, 4-bit SDMMC | **Bluetooth**, CAN | LCD, configurable button |
+| [**XIAO ESP32-S3 Plus**](https://wiki.seeedstudio.com/xiao_esp32s3_getting_started/) | `xiao-esp32s3-plus-sdmmc4`, `xiao-esp32s3-plus-spisd` | External, 4-bit SDMMC or SPI | Bluetooth, **CAN** | - |
 
-The default connection is **bold**. BLE pairing is available in the setup
+The default connection is **bold**. Bluetooth pairing is available in the setup
 wizard. AirMini requires CAN. See [Wiring tips](#wiring-tips) for external SD
 wiring.
 
@@ -89,9 +89,8 @@ ResMed device. Never connect the ResMed 24 V supply directly to an ESP32 board.
 For the XIAO assembly shown above, 24 V from the ResMed supply feeds a
 step-down regulator that produces 3.3 V. Reference part:
 [SparkFun COM-18357 (AP63203 buck)](https://www.sparkfun.com/products/18357) -
-small, comfortable headroom for the ESP32-S3 + BLE peak draw. Any 24 V to
-3.3 V buck with >=1 A capability works; no hard requirement on the specific
-part.
+small, comfortable headroom for the ESP32-S3 + Bluetooth peak draw. Any 24 V to
+3.3 V buck with >=1 A capability works.
 
 Keep the 24 V and GND wires from the ResMed supply to the buck under 1 m,
 using 22-24 AWG wire.
@@ -101,7 +100,7 @@ using 22-24 AWG wire.
 A 3.3 V CAN transceiver sits between the ESP32 TWAI pins and the AS11 bus.
 Reference part: a generic **SN65HVD230** break-out board - the small blue
 PCBs sold everywhere as "CAN bus module" or similar. Any 3.3 V high-speed
-CAN transceiver works; no hard requirement on the specific part or board.
+CAN transceiver works.
 
 See the [signal table](#xiao-can-wiring) for transceiver connections.
 Use the CAN GPIOs listed for your board below.
@@ -143,19 +142,18 @@ microSD (4-bit SDMMC)
   D3      GPIO 14
 ```
 
-It defaults to `as11_transport=ble`, so pairing is completed from onboarding
-or the Config tab. The LCD shows time, Air11, Wi-Fi, and export status while
+It defaults to `as11_transport=ble`, so pairing is completed from the setup
+wizard or the Config tab. The LCD shows time, Air11, Wi-Fi, and export status while
 idle, with additional pages for the latest night and 30-day summary. During
-therapy it shows elapsed time, algorithm pressure, fresh oximetry when
+therapy it shows elapsed time, set pressure, fresh oximetry when
 available, and a second page of current respiratory values. BOOT and PLUS move
 between pages. PWR toggles the backlight on a short press and starts or stops
-therapy on a long press. Touch is not initialized.
+therapy on a long press. The touchscreen is not used.
 
 To add CAN, a custom environment can extend this profile, remove its
 inherited `-DAC_CAN_ENABLED=0` with `build_unflags`, then set
-`AC_CAN_ENABLED=1`, `AC_CAN_TX_GPIO`,
-`AC_CAN_RX_GPIO`, and the appropriate timing after an external transceiver
-has been wired. Choose pins not already used by the board's peripherals.
+`AC_CAN_ENABLED=1`, `AC_CAN_TX_GPIO`, and `AC_CAN_RX_GPIO` after an external
+transceiver has been wired. Choose pins not already used by the board's peripherals.
 
 ## Waveshare ESP32-S3-GEEK
 

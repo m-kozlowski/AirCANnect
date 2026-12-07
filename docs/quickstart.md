@@ -2,7 +2,7 @@
 
 From a supported ESP32-S3 board to a working web UI in a few minutes. For CAN,
 wire the [hardware](hardware.md) first; boards with onboard microSD need no
-wiring for BLE.
+wiring for Bluetooth.
 
 ## 1. Install firmware
 
@@ -28,7 +28,7 @@ PlatformIO:
 pio run -e <profile> -t upload
 ```
 
-Other storage variants are listed in [hardware.md](hardware.md).
+Profile names are listed in [hardware.md](hardware.md).
 
 ## 2. First boot
 
@@ -56,8 +56,7 @@ from SoftAP to the selected network; reopen it by hostname or its new IP.
 
 **SD provisioning.** Drop a `config.txt` on the
 card root and the device applies it at next boot, then renames the file
-to `config.ok`. The file can be empty - no key is required. A typical
-Wi-Fi-only seed:
+to `config.ok`. A typical Wi-Fi-only seed:
 
 ```ini
 ssid_0=your-network
@@ -99,10 +98,10 @@ no pairing is required.
 AirMini is detected automatically and is supported over CAN only. Keep the
 AirMini app closed while AirCANnect is recording.
 
-For BLE, pair from the setup wizard or the AS11 connection section of the
+For Bluetooth, pair from the setup wizard or the AS11 connection section of the
 Config tab:
 
-1. Select BLE transport and save it, then select **Pair**.
+1. Select the **BLE** transport and save it, then select **Pair**.
 2. On the AirSense or AirCurve, open **More > myAir App** and select
    **OK, Downloaded**.
 3. Select the machine from the scan results and select **Continue**.

@@ -2,6 +2,8 @@
 # AirCANnect
 
 ESP32 bridge for ResMed AirSense 11 / AirCurve 11 / AirMini CPAP.
+Gets every night's therapy and oximetry data into OSCAR and SleepHQ
+automatically.
 
 Using an AirSense 10? See [AirBridge](https://github.com/m-kozlowski/airbridge).
 
@@ -11,7 +13,7 @@ Using an AirSense 10? See [AirBridge](https://github.com/m-kozlowski/airbridge).
 <!-- pages:home:start -->
 ## Two ways to connect
 
-- **Bluetooth, no wiring** - AirSense 11 and AirCurve 11 pair over BLE. On a
+- **Bluetooth, no wiring** - AirSense 11 and AirCurve 11 pair over Bluetooth. On a
   board with a built-in microSD slot, install the firmware over USB and pair in
   the setup wizard.
 - **CAN** - an ESP32-S3 board with a CAN transceiver, wired in-line with the
@@ -29,31 +31,32 @@ See [hardware](docs/hardware.md) for supported boards.
   - read and change all therapy settings
   - back up and restore therapy settings and AirCANnect configuration on SD
 - **Recording and sync**
-  - record therapy to ResMed-style EDF files on SD card, ready for OSCAR
+  - record therapy and oximetry to ResMed-style EDF files on SD card
+  - automatically upload each night to an **SMB share** for **OSCAR** and to
+    **SleepHQ**
   - browse and download the recorded files in the Web UI
-  - automatically upload therapy data to an **SMB share** and **SleepHQ**
 - **Oximetry**
-  - BLE oximeters: O2Ring, O2Ring-S, SHQO2Pro, Checkme O2, Checkme O2 Max,
+  - Bluetooth oximeters: O2Ring, O2Ring-S, SHQO2Pro, Checkme O2, Checkme O2 Max,
     Nonin 3150, POD-1W, S5W, ACCARE WS20A, standard PLX/HR sensors
   - other sources over [UDP](docs/udp_oximetry.md)
-  - add SpO2 and pulse to the night's EDF files and reports
-  - download overnight recordings from O2Ring and Checkme O2 family oximeters
-  - upload oximetry to SleepHQ
+  - SpO2 and pulse reach OSCAR, SleepHQ, and night reports together with the
+    therapy data, time-synchronized
+  - download overnight recordings from O2Ring and Checkme O2 family oximeters,
+    with their timestamps corrected to match the therapy data
 - **Local display and controls**
   - optional status and therapy display with motion wake and automatic rotation
-  - configurable local buttons for common device actions
+  - assign device actions to local buttons and button combinations
 - **Scheduled actions**
   - run device actions at set times or intervals, e.g. humidifier warm-up
 - **Alerts**
-  - configurable high-leak warnings with speaker output on supported hardware
+  - configurable high-leak warnings, with sound on boards with a speaker
 - **Time sync**
   - recordings use NTP-corrected time even when the AirSense clock drifts
   - optional: set the AirSense clock from NTP while therapy is idle
 - **Raw TCP bridge**
-  - send commands to AirSense over Wi-Fi. \
-    (one JSON-RPC payload per line, compatible with `as11_config.py` and other host tooling.)
+  - control the AirSense over Wi-Fi with [airbreak-plus](https://github.com/m-kozlowski/airbreak-plus) tools
 - **Multi-profile Wi-Fi**
-  - up to four STA profiles, BSSID-targeted roaming, SoftAP auto-fallback or forced always-on
+  - remember up to four networks and roam between access points, falling back to its own access point
 - **WireGuard VPN**
   - reach a home SMB share and SleepHQ while travelling, connecting
     automatically away from home Wi-Fi
@@ -72,20 +75,20 @@ See [hardware](docs/hardware.md) for supported boards.
    `http://192.168.4.1/`, log in as `admin` / `aircannect`, and follow the
    setup wizard.
 
-See the [quickstart](docs/quickstart.md) for manual installation, SD provisioning, and BLE pairing.
+See the [quickstart](docs/quickstart.md) for manual installation, SD provisioning, and Bluetooth pairing.
 <!-- pages:home:end -->
 
 ## Related tools
 
 [airbreak-plus](https://github.com/m-kozlowski/airbreak-plus/tree/master/python/)
-provides Python tools that can use AirCANnect as their device transport:
+provides Python tools that can connect to the AirSense through AirCANnect:
 
 - `python/as11_config.py -d tcp:aircannect get _PNA` - read settings, call RPC
   methods, and follow streams or events.
 - `python/as11_flash.py flash -d tcp:aircannect -f resmed-firmware.bin` - upload
   ResMed firmware through AirCANnect.
 
-Both tools also support direct CAN and BLE connections without AirCANnect.
+Both tools also support direct CAN and Bluetooth connections without AirCANnect.
 
 ## Documentation
 

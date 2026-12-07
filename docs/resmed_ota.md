@@ -1,8 +1,8 @@
 # ResMed Firmware Installation
 
-AirCANnect can install compatible AirSense 11, AirCurve 11, and AirMini firmware
-from the Update tab or management console. This page covers the choices exposed by
-AirCANnect. The container format and device protocol are documented in
+AirCANnect can install AirSense 11, AirCurve 11, and AirMini firmware from the
+Update tab or management console. The container format and device protocol are
+documented in
 [airbreak-plus](https://github.com/m-kozlowski/airbreak-plus/blob/master/docs/as11/ota_protocol.md).
 
 Firmware installation can make the therapy device unbootable. Use an image
@@ -14,8 +14,8 @@ flash regions require particular care.
 
 | Method | AS11 connection | Requirement | Notes |
 | --- | --- | --- | --- |
-| Native RPC | CAN or BLE | Running stock or Airbreak application | The image is uploaded and verified by the running firmware before apply. |
-| Patched Bootloader | CAN only | A bootloader with the Airbreak service extension | Faster direct flash access. It cannot operate through the AS11 BLE connection. |
+| Native RPC | CAN or Bluetooth | Running stock or Airbreak application | The image is uploaded and verified by the running firmware before apply. |
+| Patched Bootloader | CAN only | A bootloader with the Airbreak service extension | Faster direct flash access. |
 
 The Update tab preselects **Patched Bootloader** on CAN when the connected
 AirSense reports the Airbreak `fgbl-service` patch. Otherwise the default is
@@ -26,14 +26,14 @@ AirMini supports Native RPC over CAN only. Patched Bootloader and
 
 ### Stock firmware, Airbreak, and the OTA key
 
-Stock firmware installs an image over BLE only with the device's OTA key. Over
-CAN, no key is needed. Airbreak can also make `ApplyUpgrade` available over
-BLE, allowing installation without an OTA key.
+Stock firmware installs an image over Bluetooth only with the device's OTA key.
+Over CAN, no key is needed. Airbreak can also make `ApplyUpgrade` available over
+Bluetooth, allowing installation without an OTA key.
 
 | Method | Stock firmware availability | OTA key |
 | --- | --- | --- |
 | `ApplyUpgrade` | CAN only | Not required |
-| `ApplyAuthenticatedUpgrade` | CAN and BLE | Required |
+| `ApplyAuthenticatedUpgrade` | CAN and Bluetooth | Required |
 
 Before uploading, AirCANnect checks which apply method the device accepts,
 preferring `ApplyUpgrade`. If neither is available, or only
@@ -68,15 +68,12 @@ The repository stores reusable images under:
 /aircannect/resmed-firmware
 ```
 
-Use **Add** to upload raw `.bin`/`.img` images or ready `.abc` containers. The
-repository recognizes supported image layouts and makes entries available for
-installation. Clicking an entry downloads it; rename and delete actions manage
-the stored file. Recognized bootloader-only images are moved into
+Use **Add** to upload raw `.bin`/`.img` images or ready `.abc` containers.
+Recognized bootloader-only images are moved into
 `bootloaders/<bootloader-version>/`: stock bootloaders become `stock.bin`, and
 bootloaders with the Airbreak service extension become `patched.bin` for
 service-mode recovery. Unrecognized images stay at their uploaded path.
-Uploading a raw 2 MiB Air11
-full image also extracts its recognized bootloader into that directory while
+Uploading a raw 2 MiB Air11 full image also extracts its recognized bootloader into that directory while
 keeping the full image unchanged. If the matching `stock.bin` or `patched.bin`
 already exists, it is left unchanged. To replace it, upload the bootloader-only
 image.
@@ -109,8 +106,7 @@ Air11's key over CAN and restarts the device. It requires a compatible patched
 bootloader, with the same confirmed installation fallback as **Dump firmware**.
 
 The result dialog shows the key and lets you copy it or save it as
-`as11_ota_key`. Reading alone does not change the configuration. Saving replaces
-an existing key; closing the dialog leaves it unchanged.
+`as11_ota_key`. Saving replaces an existing key.
 
 ## Typical installation
 

@@ -18,10 +18,10 @@ Boolean values accept `on`/`off`, `yes`/`no`, `true`/`false`, `1`/`0`, and
 
 | Key | Values | Default | Description |
 | --- | --- | --- | --- |
-| `as11_transport` | available build transports | CAN when present, otherwise BLE | Application RPC transport. Selection is explicit; there is no automatic failover. |
-| `as11_ble_addr` | Bluetooth address, or empty | empty | AS11 address learned during BLE pairing. Normally managed by the pairing flow. |
-| `as11_ble_id` | ASCII string, max 64 chars, or empty | empty | Client ID issued during BLE pairing. Normally managed by the pairing flow. |
-| `as11_ble_key` | 64 hexadecimal characters, or empty | empty | Secret master key issued during BLE pairing. Normally managed by the pairing flow. |
+| `as11_transport` | `can`, `ble` (as supported by the board) | CAN when present, otherwise Bluetooth | Connection to the ResMed device. Selection is explicit; there is no automatic failover. |
+| `as11_ble_addr` | Bluetooth address, or empty | empty | AS11 address learned during Bluetooth pairing. |
+| `as11_ble_id` | ASCII string, max 64 chars, or empty | empty | Client ID issued during Bluetooth pairing. |
+| `as11_ble_key` | 64 hexadecimal characters, or empty | empty | Secret master key issued during Bluetooth pairing. |
 | `as11_ota_key` | 64 hexadecimal characters, or empty | empty | Device-specific OTA authentication key. |
 | `psu_90w` | boolean, CAN builds only | `off` | Emulate 90 W AC power-supply identification over CAN. |
 
@@ -39,7 +39,7 @@ Boolean values accept `on`/`off`, `yes`/`no`, `true`/`false`, `1`/`0`, and
 | `wifi_ctry` | `01`, or two-letter ISO country code | `01` | Wi-Fi regulatory country. `01` is the worldwide-safe setting. |
 | `softap_mode` | `auto`, `forced` | `auto` | `auto` uses SoftAP as fallback/recovery. `forced` keeps SoftAP running alongside STA. |
 
-Roaming is implicit when more than one Wi-Fi profile exists.
+AirCANnect roams automatically when more than one profile is stored.
 
 ## Network Services
 
@@ -109,7 +109,7 @@ These keys are available on builds with a local display.
 | Key | Values | Default | Description |
 | --- | --- | --- | --- |
 | `display_orient` | `default`, `0`, `90`, `180`, `270` | `default` | Initial and fixed display orientation. |
-| `display_autorot` | boolean | on when a motion sensor is present | Adapt display orientation to stable device movement. Motion wake remains available when this is off. |
+| `display_autorot` | boolean | on when a motion sensor is present | Rotate the display with the device. Motion wake remains available when this is off. |
 | `display_timeout` | seconds `0` to `65535` | `0` | Backlight inactivity timeout; `0` disables automatic blanking. Local button gestures and detected movement restart the timer. |
 
 ## Oximetry
@@ -120,7 +120,7 @@ These keys are available on builds with a local display.
 | `oxi_udp` | UDP port `1` to `65535` | `8025` | UDP source port for [AirBridge-compatible packets](udp_oximetry.md). |
 | `oxi_adv` | `auto`, `manual` | `auto` | `auto` advertises to AirSense while a source is available. `manual` uses explicit `oxi advertise start` / `stop`. |
 
-Known BLE oximeters are stored separately and managed from the Web UI or
+Known Bluetooth oximeters are stored separately and managed from the Web UI or
 `oxi sensor` console commands, not from `config.txt`.
 
 ## Alerts
@@ -157,14 +157,13 @@ Known BLE oximeters are stored separately and managed from the Web UI or
 | `wg_dns` | IPv4 address, or empty | empty | `[Interface] DNS`, used while the peer is connected. Empty keeps the Wi-Fi network's DNS. |
 
 The Web UI's VPN section can import a wg-quick `.conf` file. It fills these
-fields in the browser for review; nothing is sent until Save. Only the first
+fields in the browser for review. Only the first
 IPv4 `DNS` server is kept; IPv6 addresses and routes, `MTU`, and hook commands
 are ignored. The WiFi page's profile list can also mark a network as home.
 
 The tunnel waits for NTP time before its first handshake. Once the peer
 answers, destinations in `wg_allowed` use the tunnel; other destinations use
-Wi-Fi. Local subnets and connections bound to an interface retain their routes,
-including with `0.0.0.0/0`. If the peer stops answering, the device falls back
+Wi-Fi. The local network stays reachable, even with `0.0.0.0/0`. If the peer stops answering, the device falls back
 to the Wi-Fi gateway and retries with backoff.
 
 ## SleepHQ Sync
@@ -189,7 +188,7 @@ to the Wi-Fi gateway and retries with backoff.
 | `file_log_en` | boolean | on when the build has SD storage | Enable persistent SD-card log files when storage is available. |
 | `log_general` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | General log category level. |
 | `log_can` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | CAN log category level. |
-| `log_ble` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | AS11 BLE transport log category level. |
+| `log_ble` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | AS11 Bluetooth connection log category level. |
 | `log_rpc` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | RPC log category level. |
 | `log_tcp` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | TCP bridge log category level. |
 | `log_cli` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | CLI log category level. |
@@ -203,10 +202,5 @@ to the Wi-Fi gateway and retries with backoff.
 | `log_edf` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | EDF capture/report log category level. |
 | `log_config` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | Configuration log category level. |
 
-The management console also has a separate convenience command for interactive
-logging changes:
-
-```text
-log level LEVEL
-log level CATEGORY LEVEL
-```
+In the management console, `log level LEVEL` sets every category and
+`log level CATEGORY LEVEL` sets one.
