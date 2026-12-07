@@ -1085,6 +1085,7 @@
   "report.backfilling": "backfilling...",
   "report.badge.loading": "loading",
   "report.badge.unavailable": "unavailable",
+  "report.retry_chart": "Retry chart",
   "report.block_unavailable": "report signal block unavailable",
   "report.browser_copy": "Browser copy; freshness not verified",
   "report.cache_revalidation_failed": "report cache revalidation failed",

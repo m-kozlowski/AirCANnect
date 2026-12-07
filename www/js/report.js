@@ -2017,11 +2017,17 @@
       return reportSeriesExtent(series);
     }
 
-    function reportStatusBadge(text, title) {
-      const badge = document.createElement("span");
+    function reportStatusBadge(text, title, key) {
+      const retry = text === "unavailable";
+      const badge = document.createElement(retry ? "button" : "span");
       badge.className = "report-res-badge";
       badge.dataset.state = text;
-      i18n.text(badge, i18n.message("report.badge." + text, {}, text));
+      if (retry) {
+        badge.type = "button";
+        badge.dataset.action = "report.retry-chart";
+        badge.dataset.chart = key;
+      }
+      i18n.text(badge, i18n.message(retry ? "report.retry_chart" : "report.badge." + text));
       if (title) i18n.text(badge, title, "title");
       return badge;
     }
@@ -2049,7 +2055,7 @@
         item.loadingBadge = null;
       }
       if (!text || item.loadingBadge) return;
-      item.loadingBadge = reportStatusBadge(text, title);
+      item.loadingBadge = reportStatusBadge(text, title, item.key);
       item.name.appendChild(item.loadingBadge);
     }
 
@@ -2157,7 +2163,7 @@
           (pending || failure)) {
         loadingBadge = reportStatusBadge(
           failure ? "unavailable" : "loading",
-          failure ? i18n.error(failure) : "");
+          failure ? i18n.error(failure) : "", definition.key);
         name.appendChild(loadingBadge);
       }
       title.appendChild(name);
@@ -2279,7 +2285,7 @@
           cnote.className = "report-chart-note";
           if (!collapsed && failure) {
             cname.appendChild(reportStatusBadge(
-              "unavailable", i18n.error(failure)));
+              "unavailable", i18n.error(failure), def.key));
           } else if (!collapsed && availableParts.length &&
               !reportBaseLoadedCharts.has(def.key)) {
             i18n.text(cnote, i18n.message("report.badge.loading"));
@@ -2317,7 +2323,7 @@
         if (basePending || rangePending || (!collapsed && failure)) {
           loadingBadge = reportStatusBadge(
             failure ? "unavailable" : "loading",
-            failure ? i18n.error(failure) : "");
+            failure ? i18n.error(failure) : "", def.key);
           name.appendChild(loadingBadge);
         }
         if (!oximetryView.tracks?.[key] && seriesDefs.some((sd) => lowResByName[sd.key])) {
@@ -3682,6 +3688,33 @@
       return options.timeoutValue === undefined ? null : options.timeoutValue;
     }
 
+    async function pollReportPlot(url, signal, active, decode) {
+      let lastError;
+      const result = await pollReportFetch({
+        active,
+        maxAttempts: REPORT_SIGNAL_POLL_MAX_ATTEMPTS,
+        delayMs: REPORT_POLL_DELAY_MS,
+        request: async () => {
+          try { return await AirCANnect.http.requestBody(url, {signal}); }
+          catch (error) { lastError = error; throw error; }
+        },
+        handle: reply => {
+          lastError = null;
+          if (reply.response.status === 202) return {done: false, waitForReport: true};
+          if (reply.response.status === 503) {
+            const text = new TextDecoder().decode(reply.body);
+            if (isTransientReportError(text)) {
+              lastError = i18n.failure(reportFailureMessage(text));
+              return {done: false};
+            }
+          }
+          return decode(reply);
+        },
+      });
+      if (!result && active() && lastError) throw lastError;
+      return result;
+    }
+
     function conditionalRequestOptions(cached, signal) {
       const headers = {};
       if (cached && cached.etag) headers["If-None-Match"] = cached.etag;
@@ -4426,22 +4459,10 @@
         }
         return false;
       };
-      const loaded = await shareReportBlock(url, context.signal, needed, signal => pollReportFetch({
-        active: () => !signal.aborted,
-        maxAttempts: REPORT_SIGNAL_POLL_MAX_ATTEMPTS,
-        delayMs: REPORT_POLL_DELAY_MS,
-        request: () => AirCANnect.http.requestBody(url, {
-          signal,
-        }),
-        handle: async ({response, body}) => {
-          if (response.status === 202) {
-            return {done: false, waitForReport: true};
-          }
+      const loaded = await shareReportBlock(url, context.signal, needed, signal =>
+        pollReportPlot(url, signal, () => !signal.aborted, ({response, body}) => {
           if (response.status !== 200 && response.status !== 204) {
             const text = new TextDecoder().decode(body);
-            if (response.status === 503 && isTransientReportError(text)) {
-              return {done: false};
-            }
             throw i18n.failure(reportFailureMessage(text || i18n.message("report.signal_failed")));
           }
 
@@ -4513,8 +4534,7 @@
           void writeReportCache(saved);
           trimSignalStoreBlockCache();
           return {done: true, value: true};
-        },
-      }));
+        }));
       if (!loaded && context.active()) {
         throw i18n.failure("report.signal_not_ready");
       }
@@ -4742,29 +4762,16 @@
       const url = "/api/report/plot?night=" +
         encodeURIComponent(context.nightId) + "&part=events&v=" +
         context.generation + "." + encodeURIComponent(context.revision);
-      const events = await pollReportFetch({
-        active: context.active,
-        maxAttempts: REPORT_SIGNAL_POLL_MAX_ATTEMPTS,
-        delayMs: REPORT_POLL_DELAY_MS,
-        request: () => AirCANnect.http.requestBody(url, {
-          signal: context.signal,
-        }),
-        handle: async ({response, body}) => {
-          if (response.status === 202) {
-            return {done: false, waitForReport: true};
-          }
+      const events = await pollReportPlot(url, context.signal, context.active,
+        ({response, body}) => {
           if (response.status !== 200) {
             const text = new TextDecoder().decode(body);
-            if (response.status === 503 && isTransientReportError(text)) {
-              return {done: false};
-            }
             throw i18n.failure(reportFailureMessage(text || i18n.message("report.events_failed")));
           }
           const decoded = decodeSignalStoreEvents(body, context);
           void writeReportCache([{key, value: body, bytes: body.byteLength}]);
           return {done: true, value: decoded};
-        },
-      });
+        });
       if (!context.active()) return [];
       if (!events) throw i18n.failure("report.events_not_ready");
 
@@ -4894,7 +4901,7 @@
       return token === reportLoadToken;
     }
 
-    async function ensureSignalStoreChartLoaded(key) {
+    async function ensureSignalStoreChartLoaded(key, loadDetail = true) {
       if (!reportSignalStore || !reportCurrentNightId) return;
       const token = reportLoadToken;
       let controller = reportLoadAbortController;
@@ -4909,12 +4916,13 @@
         await runReportFetchJobs(keys.map((chartKey) =>
           () => loadSignalStoreBaseChart(
             chartKey, token, controller.signal)), 1);
-        if (reportZoom && token === reportLoadToken) {
+        if (loadDetail && reportZoom && token === reportLoadToken) {
           ensureSignalStoreRangeLoaded(
             reportZoom.start, reportZoom.end, [key]);
         }
       } catch (error) {
-        if (token === reportLoadToken && !controller.signal.aborted) {
+        if (token === reportLoadToken && !controller.signal.aborted &&
+            !Array.from(reportBaseChartFailures.values()).includes(error)) {
           AirCANnect.ui.message("reportMsg", i18n.error(error), false, true);
         }
       } finally {
@@ -5005,7 +5013,6 @@
             } catch (error) {
               if (!context.active()) return;
               entry.failedCharts.set(key, error);
-              AirCANnect.ui.message("reportMsg", i18n.error(error), false, true);
               if (!updateRenderedReportChart(key)) renderReportCharts();
             }
           }), 4);
@@ -5169,6 +5176,11 @@
         if (reportSummaryScope === "sessions") void loadReportPeriod();
       } catch (error) {
         if (token !== reportLoadToken) return;
+        // A plot read has its own localized error badge. The night itself is usable.
+        if (Array.from(reportBaseChartFailures.values()).includes(error)) {
+          AirCANnect.ui.clearMessage("reportMsg");
+          return;
+        }
         AirCANnect.ui.message("reportMsg", reportOffline
           ? i18n.message("report.offline_error", {error: i18n.error(error)})
           : i18n.error(error), false, true);
@@ -5292,6 +5304,17 @@
       }
     }
 
+    function retryFailedReportCharts(keys) {
+      const token = reportLoadToken;
+      const failed = keys.filter(key => reportBaseChartFailures.has(key));
+      void runReportFetchJobs(failed.map(key => () =>
+        token === reportLoadToken && ensureSignalStoreChartLoaded(key, false)), 4);
+
+      const detail = keys.filter(key => reportRangeView?.failedCharts.has(key));
+      if (reportZoom && detail.length)
+        ensureSignalStoreRangeLoaded(reportZoom.start, reportZoom.end, detail);
+    }
+
     function handleReportCompletion(data) {
       if (!data) return;
       const active = AirCANnect.pages.isActive("report");
@@ -5343,10 +5366,12 @@
         reportResultClientCache.get(
           "/api/report/result?night=" + encodeURIComponent(nightId))?.decoded;
       const generation = Number(data.generation) || 0;
-      if (cached && generation &&
-          (cached.generation > generation ||
-           (cached.generation === generation && data.source_revision &&
-            cached.source_revision === String(data.source_revision)))) {
+      if (cached && generation && cached.generation > generation) return;
+      if (cached && generation && cached.generation === generation && data.source_revision &&
+          cached.source_revision === String(data.source_revision)) {
+        if (active && current && nightId === selectedNightId && reportViewMode === "night") {
+          retryFailedReportCharts(signalStoreExpandedChartKeys());
+        }
         return;
       }
 
@@ -5363,7 +5388,8 @@
       if (reload) loadSelectedReportNight(current && !!reportResult);
       if (active) {
         loadReportSummary(false).then(() => {
-          if (!reload && !reportResult && selectedReportNight()?.id === nightId) {
+          if (!reload && !reportResult && AirCANnect.pages.isActive("report") &&
+              selectedReportNight()?.id === nightId) {
             loadSelectedReportNight();
           }
         });
@@ -5379,6 +5405,8 @@
     });
 
     AirCANnect.events.subscribe("report", handleReportCompletion);
+    AirCANnect.actions.register("report.retry-chart", (_event, element) =>
+      retryFailedReportCharts([element.dataset.chart]));
     AirCANnect.actions.register("report.view", (_event, element) => {
       const mode = element.dataset.value;
       if (mode === reportViewMode || !["night", "period"].includes(mode)) return;
@@ -5484,6 +5512,7 @@
       resetReportChartPreferences());
     AirCANnect.pages.onLoad("report", (refresh) => {
       ensureReportChartPreferences().then(() => {
+        if (!AirCANnect.pages.isActive("report")) return;
         if (refresh) {
           refreshReportSummary(true);
         } else {
@@ -5492,7 +5521,15 @@
         }
       });
     });
-    AirCANnect.pages.onLeave("report", () => cancelReportRequests());
+    AirCANnect.pages.onLeave("report", () => {
+      cancelReportRequests();
+      ++reportIndexRequest;
+      ++reportCalendarRequest;
+      ++reportTrendRequest;
+      clearTimeout(reportPollTimer);
+      reportPollTimer = null;
+      AirCANnect.ui.clearMessage("reportMsg");
+    });
     window.addEventListener("resize", () => scheduleReportDraw());
     window.addEventListener("resize", renderReportHistory);
     window.addEventListener("resize", renderReportPeriodCharts);

@@ -1091,6 +1091,7 @@
   "report.backfilling": "uzupełnianie...",
   "report.badge.loading": "wczytywanie",
   "report.badge.unavailable": "niedostępne",
+  "report.retry_chart": "Ponów pobieranie wykresu",
   "report.block_unavailable": "Blok sygnału raportu niedostępny",
   "report.browser_copy": "Kopia z przeglądarki; aktualność niezweryfikowana",
   "report.cache_revalidation_failed": "Nie udało się sprawdzić aktualności pamięci podręcznej raportu",

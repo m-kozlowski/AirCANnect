@@ -460,6 +460,10 @@ bool StorageStreamService::produce_locked(StorageByteStream &stream) {
         bytes_read = stream.input.read(span, wanted);
     }
     if (wanted > 0 && bytes_read != wanted) {
+        Log::logf(CAT_STORAGE, LOG_WARN,
+                  "stream short read path=%s offset=%llu expected=%u read=%u\n",
+                  stream.path, static_cast<unsigned long long>(stream.source_offset + stream.produced),
+                  static_cast<unsigned>(wanted), static_cast<unsigned>(bytes_read));
         fail_locked(stream, "stream_read_short");
         return true;
     }

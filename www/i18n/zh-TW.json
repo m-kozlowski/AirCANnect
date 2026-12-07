@@ -1050,6 +1050,7 @@
   "report.backfilling": "正在回填...",
   "report.badge.loading": "載入中",
   "report.badge.unavailable": "無法使用",
+  "report.retry_chart": "重試載入圖表",
   "report.block_unavailable": "報告訊號區塊無法使用",
   "report.browser_copy": "瀏覽器複本；未驗證新鮮度",
   "report.cache_revalidation_failed": "報告快取重新驗證失敗",
