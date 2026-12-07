@@ -210,11 +210,15 @@
 
     function renderOximetryRuntime(data) {
       const oxi = data && data.oximetry ? data.oximetry : {};
-      const sourceValid = !!(oxi.source_fresh && oxi.valid);
-      AirCANnect.ui.text("oxiSpo2", sourceValid ? oxi.spo2 : "--");
-      AirCANnect.ui.text("oxiPulse", sourceValid ? oxi.pulse_bpm : "--");
-      AirCANnect.ui.text("oxiTabSpo2", sourceValid ? oxi.spo2 : "--");
-      AirCANnect.ui.text("oxiTabPulse", sourceValid ? oxi.pulse_bpm : "--");
+      const hasSpo2 = oxi.source_fresh && Number.isFinite(oxi.spo2);
+      const hasPulse = oxi.source_fresh && Number.isFinite(oxi.pulse_bpm);
+      const spo2 = hasSpo2 ? oxi.spo2 : "--";
+      const pulse = hasPulse ? oxi.pulse_bpm : "--";
+
+      AirCANnect.ui.text("oxiSpo2", spo2);
+      AirCANnect.ui.text("oxiPulse", pulse);
+      AirCANnect.ui.text("oxiTabSpo2", spo2);
+      AirCANnect.ui.text("oxiTabPulse", pulse);
 
       const pi = oxi.source_fresh && Number.isFinite(oxi.pi_percent)
         ? AirCANnect.i18n.numberMessage(oxi.pi_percent, 3) : null;
@@ -242,7 +246,7 @@
       } else if (oxi.advertising) {
         badgeLabel = AirCANnect.i18n.message("ui.advertising");
         badgeStyle = "warn";
-      } else if (sourceValid) {
+      } else if (hasSpo2 || hasPulse) {
         badgeLabel = AirCANnect.i18n.message("status.ready");
         badgeStyle = "good";
       } else {
@@ -263,7 +267,7 @@
       let sourceStatus = AirCANnect.i18n.message("status.no_source");
       if (!oxi.enabled) {
         sourceStatus = AirCANnect.i18n.message("ui.off");
-      } else if (oxi.source_present && oxi.source_fresh && oxi.valid) {
+      } else if (oxi.source_present && (hasSpo2 || hasPulse)) {
         sourceStatus = AirCANnect.i18n.message("state.fresh");
       } else if (oxi.source_present && oxi.source_fresh &&
           oxi.contact_known && !oxi.contact_present) {

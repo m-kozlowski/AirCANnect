@@ -798,8 +798,10 @@ void DisplayManager::render_therapy_metrics(const DisplaySnapshot &snapshot) {
 
     char spo2[12] = "--";
     char pulse[12] = "--";
-    if (snapshot.oximetry_valid) {
+    if (snapshot.oximetry_valid && snapshot.spo2 >= 0) {
         snprintf(spo2, sizeof(spo2), "%d%%", snapshot.spo2);
+    }
+    if (snapshot.oximetry_valid && snapshot.pulse_bpm >= 0) {
         snprintf(pulse, sizeof(pulse), "%d", snapshot.pulse_bpm);
     }
     draw_metric(2, "SPO2", spo2);

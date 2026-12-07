@@ -156,9 +156,9 @@ void LiveChartService::update_local_oximetry(
         return;
     }
 
-    append_live_sample(status_.spo2, reading.valid,
+    append_live_sample(status_.spo2, reading.spo2 >= 0,
                        static_cast<float>(reading.spo2), status_.drops);
-    append_live_sample(status_.pulse, reading.valid,
+    append_live_sample(status_.pulse, reading.pulse_bpm >= 0,
                        static_cast<float>(reading.pulse_bpm),
                        status_.drops);
 }

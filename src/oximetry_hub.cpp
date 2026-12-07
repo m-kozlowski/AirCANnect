@@ -34,8 +34,8 @@ bool OximetryHub::ingest(const OximetrySample &sample,
     if (archive_observer_) archive_observer_(archive_context_, sample);
 
     if (source_present_ && source_ != sample.source) return false;
-    if (!source_present_ && !sample.valid &&
-        sample.source != OximetrySource::Ble) {
+    if (!source_present_ && sample.source != OximetrySource::Ble &&
+        !sample.valid && sample.spo2 < 0 && sample.pulse_bpm < 0) {
         return false;
     }
 
@@ -48,8 +48,8 @@ bool OximetryHub::ingest(const OximetrySample &sample,
     strncpy(source_detail_, sample.detail, sizeof(source_detail_) - 1);
     source_detail_[sizeof(source_detail_) - 1] = 0;
 
-    reading_.spo2 = sample.valid ? sample.spo2 : -1;
-    reading_.pulse_bpm = sample.valid ? sample.pulse_bpm : -1;
+    reading_.spo2 = sample.spo2;
+    reading_.pulse_bpm = sample.pulse_bpm;
     reading_.pi_percent = sample.contact_known && !sample.contact_present ? -1 : sample.pi_percent;
     reading_.valid = sample.valid;
     reading_.contact_known = sample.contact_known;
