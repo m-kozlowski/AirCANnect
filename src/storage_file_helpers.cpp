@@ -173,6 +173,15 @@ uint64_t file_modified(const char *path) {
         ? static_cast<uint64_t>(info.st_mtime) : 0;
 }
 
+void observe_short_read(FILE *file, const char *path, size_t actual,
+                        size_t requested, ShortReadStatus *status) {
+    const int read_errno = errno;
+    const bool file_error = ferror(file) != 0;
+    if (status) *status = {read_errno, feof(file) != 0, file_error};
+
+    if (file_error) log_io_error("read", path, read_errno, actual, requested);
+}
+
 DmaStagingBuffer::~DmaStagingBuffer() {
     reset();
 }

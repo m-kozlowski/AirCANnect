@@ -622,7 +622,7 @@ bool rename(const char *from, const char *to, StoragePathChange change) {
 }
 
 static File open_file(const char *path, const char *mode, struct stat *opened_stat,
-                      bool sequential) {
+                      bool sequential, ShortReadStatus *short_read = nullptr) {
     if (opened_stat) *opened_stat = {};
 
     if (!initialized || !path || !*path || !mode || !*mode) return File();
@@ -635,11 +635,11 @@ static File open_file(const char *path, const char *mode, struct stat *opened_st
     } else release_write_handle(path);
 
     File file = open_observed_file(AC_STORAGE_MOUNT_POINT, path, mode,
-                                   opened_stat, sequential);
+                                   opened_stat, sequential, short_read);
     if (!file && (errno == ENFILE || errno == EMFILE || errno == ENOMEM) &&
         (release_read_handle() | release_write_handles())) {
         file = open_observed_file(AC_STORAGE_MOUNT_POINT, path, mode,
-                                  opened_stat, sequential);
+                                  opened_stat, sequential, short_read);
     }
 
     if (!file) log_io_error("open", path, errno);
@@ -654,8 +654,8 @@ File open(const char *path, const char *mode, struct stat *opened_stat) {
     return open_file(path, mode, opened_stat, false);
 }
 
-File open_sequential(const char *path) {
-    return open_file(path, "r", nullptr, true);
+File open_sequential(const char *path, ShortReadStatus *short_read) {
+    return open_file(path, "r", nullptr, true, short_read);
 }
 
 const char *type_name(StorageType type) {

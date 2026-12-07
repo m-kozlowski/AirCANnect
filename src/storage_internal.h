@@ -30,13 +30,22 @@ bool remove(const char *path, StoragePathChange change = StoragePathChange::Remo
 bool rmdir(const char *path, StoragePathChange change = StoragePathChange::Removal);
 bool rename(const char *from, const char *to, StoragePathChange change = StoragePathChange::InternalMove);
 File open(const char *path, const char *mode);
-File open_sequential(const char *path);
+struct ShortReadStatus {
+    int error_number = 0;
+    bool eof = false;
+    bool file_error = false;
+};
+
+// Optional output for a short read. Its owner must outlive the open file.
+File open_sequential(const char *path, ShortReadStatus *short_read = nullptr);
+void observe_short_read(FILE *file, const char *path, size_t actual,
+                        size_t requested, ShortReadStatus *status = nullptr);
 // Optional output is the VFS constructor's path-stat snapshot. Request it
 // only for read-only opens; writes do not refresh it.
 File open(const char *path, const char *mode, struct stat *opened_stat);
 File open_observed_file(const char *mount_point, const char *path,
                          const char *mode, struct stat *opened_stat = nullptr,
-                         bool sequential = false);
+                         bool sequential = false, ShortReadStatus *short_read = nullptr);
 int open_descriptor(const char *path, int flags);
 int close_descriptor(const char *path, int descriptor);
 

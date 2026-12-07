@@ -74,6 +74,7 @@ struct StorageByteStream {
 
     uint8_t *ring_storage = nullptr;
     PreparedByteTransfer transfer;
+    Storage::ShortReadStatus short_read;
     File input;
     std::atomic<StorageStreamState> state{StorageStreamState::Preparing};
 
@@ -378,7 +379,7 @@ bool StorageStreamService::open_locked(StorageByteStream &stream) {
 
     {
         errno = 0;
-        stream.input = Storage::open_sequential(stream.path);
+        stream.input = Storage::open_sequential(stream.path, &stream.short_read);
         const int open_error = errno;
         if (!stream.input &&
             !(stream.missing_ok && open_error == ENOENT)) {
@@ -461,9 +462,11 @@ bool StorageStreamService::produce_locked(StorageByteStream &stream) {
     }
     if (wanted > 0 && bytes_read != wanted) {
         Log::logf(CAT_STORAGE, LOG_WARN,
-                  "stream short read path=%s offset=%llu expected=%u read=%u\n",
-                  stream.path, static_cast<unsigned long long>(stream.source_offset + stream.produced),
-                  static_cast<unsigned>(wanted), static_cast<unsigned>(bytes_read));
+                  "stream short read offset=%llu expected=%u read=%u errno=%d eof=%u ferror=%u path=%s\n",
+                  static_cast<unsigned long long>(stream.source_offset + stream.produced),
+                  static_cast<unsigned>(wanted), static_cast<unsigned>(bytes_read),
+                  stream.short_read.error_number, static_cast<unsigned>(stream.short_read.eof),
+                  static_cast<unsigned>(stream.short_read.file_error), stream.path);
         fail_locked(stream, "stream_read_short");
         return true;
     }

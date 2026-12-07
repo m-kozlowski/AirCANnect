@@ -75,8 +75,8 @@ size_t StorageReadFile::read(uint8_t *data, size_t length) {
 
     errno = 0;
     const size_t actual = fread(data, 1, length, file_);
-    if (actual < length && ferror(file_)) {
-        Storage::log_io_error("read", path_, errno, actual, length);
+    if (actual < length) {
+        Storage::observe_short_read(file_, path_, actual, length);
     }
     return actual;
 }
