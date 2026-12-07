@@ -421,7 +421,13 @@ bool sleephq_parse_machine_date_json(const char *json,
         return false;
     }
 
-    JsonObjectConst data = doc["data"].as<JsonObjectConst>();
+    JsonVariantConst resource = doc["data"];
+    if (!resource.isUnbound() && resource.isNull()) {
+        set_error(error, error_size, "");
+        return true;
+    }
+
+    JsonObjectConst data = resource.as<JsonObjectConst>();
     if (data.isNull()) {
         set_error(error, error_size, "machine_date_missing");
         return false;

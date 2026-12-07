@@ -3176,7 +3176,7 @@ void SleepHqSyncEngine::execute_blocking_phase(WorkPhase phase,
                                          remote_date,
                                          &operation)) {
                 result.ok = true;
-                result.remote_date_exists = true;
+                result.remote_date_exists = remote_date.id != 0;
                 return;
             }
 

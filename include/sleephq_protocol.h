@@ -120,6 +120,7 @@ bool sleephq_parse_machine_list_json(const char *json,
                                      char *error,
                                      size_t error_size);
 
+// An explicit null resource is a successful lookup with id zero.
 bool sleephq_parse_machine_date_json(const char *json,
                                      SleepHqMachineDate &out,
                                      char *error,
