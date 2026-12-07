@@ -788,10 +788,21 @@ bool StorageSyncEngine::request_sync_with_kind(RunKind kind, const char *label,
         unlock();
         return false;
     }
-    if (source && status_.state == StorageSyncState::Working) {
+        // The coordinator scheduled from a snapshot. Preserve the live retry
+    // deadline if a broader run claimed the engine in the meantime.
+    if (source && status_.state != StorageSyncState::Idle) {
+        const bool waiting = status_.pending ||
+            (status_.state == StorageSyncState::Error && retry_due_ms_ != 0);
+
+        const bool covered = waiting && pending_run_kind_ != RunKind::StartupCheck &&
+            pending_run_kind_ != RunKind::ScheduledReconcile &&
+            pending_run_kind_ != RunKind::PostTherapy &&
+            (pending_run_kind_ != RunKind::IdleBackfill || !publication_source_[0]);
+
         unlock();
-        return false;
+        return covered;
     }
+
     if (status_.state != StorageSyncState::Working) {
         copy_cstr(publication_source_, sizeof(publication_source_), source ? source : "");
         copy_cstr(publication_day_, sizeof(publication_day_), day ? day : "");
