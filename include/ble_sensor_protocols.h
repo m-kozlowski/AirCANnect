@@ -52,6 +52,7 @@ private:
         Viatom,
         Oxyii,
         Pc60fw,
+        Ws20a,
     };
 
     void emit_sample(uint16_t spo2_raw,
@@ -109,6 +110,13 @@ private:
     void pc60fw_notify(const uint8_t *data, size_t len);
     uint8_t pc60fw_rx_[4 + UINT8_MAX];
     size_t pc60fw_used_ = 0;
+
+    // Experimental WS20A live notifications. LEN includes the whole frame.
+    static bool ws20a_name(const char *name);
+    bool subscribe_ws20a();
+    void ws20a_notify(const uint8_t *data, size_t len);
+    uint8_t ws20a_rx_[UINT8_MAX];
+    size_t ws20a_used_ = 0;
 
     // Live queries share one cadence; only one sensor protocol is active.
     struct LivePoll {

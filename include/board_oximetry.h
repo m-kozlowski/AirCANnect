@@ -22,6 +22,10 @@
 #define AC_OXIMETRY_BLE_ENABLED 1
 #endif
 
+#ifndef AC_WS20A_DISCOVERY_ENABLED
+#define AC_WS20A_DISCOVERY_ENABLED 0
+#endif
+
 static constexpr uint32_t AC_OXIMETRY_SAMPLE_STALE_MS = 1200;
 static constexpr uint32_t AC_OXIMETRY_SOURCE_TIMEOUT_MS = 30000;
 static constexpr uint32_t AC_OXIMETRY_NOTIFY_INTERVAL_MS = 1000;
