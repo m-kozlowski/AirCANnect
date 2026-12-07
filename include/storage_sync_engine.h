@@ -126,7 +126,7 @@ public:
     // sync requests
     bool request_manual_sync();
     bool request_startup_check();
-    bool request_idle_backfill();
+    bool request_idle_backfill(const char *source = nullptr, const char *day = nullptr);
     bool request_manual_reconcile();
     bool request_scheduled_reconcile();
     bool request_post_therapy_sync();
@@ -209,7 +209,8 @@ private:
     static bool run_kind_is_verify(RunKind kind);
     static bool run_kind_is_reconcile(RunKind kind);
     static bool run_kind_is_scheduled_reconcile(RunKind kind);
-    bool request_sync_with_kind(RunKind kind, const char *label);
+    bool request_sync_with_kind(RunKind kind, const char *label,
+                                const char *source = nullptr, const char *day = nullptr);
 
     // run scheduling
     bool queue_post_therapy_locked(uint32_t now_ms);
@@ -264,6 +265,7 @@ private:
     bool queue_result_metadata_save_locked();
     bool service_result_metadata_save_locked(ExportStep &result);
     // export planning
+    bool select_oximetry_source_locked(const char *source);
     bool begin_export_planner_locked(char *error_out,
                                      size_t error_out_size);
     bool queue_datalog_day_load_locked(const char *day,
@@ -332,6 +334,7 @@ private:
     StorageExportInventorySession inventory_session_;
     std::shared_ptr<const StorageExportInventory> source_catalog_;
     size_t source_cursor_ = 0;
+    char publication_source_[33]{}, publication_day_[9]{};
     const char *oximetry_source_ = nullptr;
     char source_state_dir_[AC_STORAGE_SYNC_STATE_PATH_MAX] = {};
     StorageStreamPort *stream_port_ = nullptr;

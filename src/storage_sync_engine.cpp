@@ -582,6 +582,12 @@ bool StorageSyncEngine::begin_run_locked() {
         fail_locked("state_path_too_long");
         return false;
     }
+    if (kind != RunKind::IdleBackfill) {
+        publication_source_[0] = 0;
+        publication_day_[0] = 0;
+    }
+    if (publication_source_[0] && !select_oximetry_source_locked(publication_source_)) return false;
+
     if (!metadata_loaded_) {
         phase_ = WorkPhase::LoadMetadata;
     } else {
@@ -591,9 +597,10 @@ bool StorageSyncEngine::begin_run_locked() {
     }
     Log::logf(CAT_EXPORT,
               LOG_INFO,
-              "[SMB] started reason=%s endpoint=%s\n",
+              "[SMB] started reason=%s endpoint=%s source=%s day=%s\n",
               status_.pending_reason[0] ? status_.pending_reason : "manual",
-              config_.endpoint);
+              config_.endpoint, publication_source_[0] ? publication_source_ : "*",
+              publication_day_[0] ? publication_day_ : "*");
     return true;
 }
 
@@ -696,7 +703,7 @@ ExportStep StorageSyncEngine::step_load_inventory_locked() {
     char error[AC_STORAGE_ERROR_MAX] = {};
     const StorageExportInventoryLoadResult result =
         inventory_session_.poll_catalog(inventory_state_dir(), error, sizeof(error),
-                                        oximetry_source_, !oximetry_source_);
+                                        oximetry_source_, !oximetry_source_, publication_day_);
     if (result == StorageExportInventoryLoadResult::Waiting) {
         return ExportStep::Waiting;
     }
@@ -712,7 +719,7 @@ ExportStep StorageSyncEngine::step_load_inventory_locked() {
     }
 
     if (!oximetry_source_) source_catalog_ = inventory_session_.catalog();
-    phase_ = oximetry_source_ ? WorkPhase::NextFile : WorkPhase::ResolveHost;
+    phase_ = source_catalog_ && oximetry_source_ ? WorkPhase::NextFile : WorkPhase::ResolveHost;
     return ExportStep::Working;
 }
 
@@ -763,7 +770,8 @@ ExportStep StorageSyncEngine::step_load_datalog_day_locked() {
     return ExportStep::Working;
 }
 
-bool StorageSyncEngine::request_sync_with_kind(RunKind kind, const char *label) {
+bool StorageSyncEngine::request_sync_with_kind(RunKind kind, const char *label,
+                                               const char *source, const char *day) {
     if (!lock(0)) {
         Log::logf(CAT_EXPORT, LOG_WARN,
                   "[SMB] %s request rejected reason=lock_timeout\n",
@@ -780,7 +788,13 @@ bool StorageSyncEngine::request_sync_with_kind(RunKind kind, const char *label) 
         unlock();
         return false;
     }
+    if (source && status_.state == StorageSyncState::Working) {
+        unlock();
+        return false;
+    }
     if (status_.state != StorageSyncState::Working) {
+        copy_cstr(publication_source_, sizeof(publication_source_), source ? source : "");
+        copy_cstr(publication_day_, sizeof(publication_day_), day ? day : "");
         status_.pending = true;
         status_.state = StorageSyncState::Pending;
         pending_run_kind_ = kind;
@@ -808,9 +822,11 @@ bool StorageSyncEngine::request_startup_check() {
     return request_sync_with_kind(RunKind::StartupCheck, "startup_check");
 }
 
-bool StorageSyncEngine::request_idle_backfill() {
+bool StorageSyncEngine::request_idle_backfill(const char *source, const char *day) {
+    if ((source || day) && (!source || !oximetry_source_valid(source) ||
+                            !day || !storage_export_is_datalog_day_name(day))) return false;
     return request_sync_with_kind(RunKind::IdleBackfill,
-                                  SYNC_REASON_IDLE_BACKFILL);
+                                  SYNC_REASON_IDLE_BACKFILL, source, day);
 }
 
 bool StorageSyncEngine::request_manual_reconcile() {
@@ -981,13 +997,8 @@ bool StorageSyncEngine::next_file_locked() {
             return false;
         case StorageExportPlannerResult::Done:
             state_batch_.clear();
-            if (source_catalog_ && (oximetry_source_ = source_catalog_->next_oximetry_source(source_cursor_))) {
-                const int n = snprintf(source_state_dir_, sizeof(source_state_dir_), "%s/ox/%s",
-                                       state_dir_, oximetry_source_);
-                if (n < 0 || size_t(n) >= sizeof(source_state_dir_)) {
-                    fail_locked("state_path_too_long");
-                    return false;
-                }
+            if (const char *source = source_catalog_ ? source_catalog_->next_oximetry_source(source_cursor_) : nullptr) {
+                if (!select_oximetry_source_locked(source)) return false;
                 inventory_session_.reset();
                 export_planner_.reset();
                 phase_ = WorkPhase::LoadInventory;
@@ -999,6 +1010,16 @@ bool StorageSyncEngine::next_file_locked() {
             fail_locked(error[0] ? error : "planner_failed");
             return false;
     }
+    return true;
+}
+
+bool StorageSyncEngine::select_oximetry_source_locked(const char *source) {
+    const int n = snprintf(source_state_dir_, sizeof(source_state_dir_), "%s/ox/%s", state_dir_, source);
+    if (n < 0 || size_t(n) >= sizeof(source_state_dir_)) {
+        fail_locked("state_path_too_long");
+        return false;
+    }
+    oximetry_source_ = source;
     return true;
 }
 

@@ -199,7 +199,8 @@ bool ExportTask::request(const ExportRequest &request) {
             queued.endpoint == request.endpoint &&
             queued.operation == request.operation &&
             queued.reason == request.reason &&
-            strcmp(queued.day, request.day) == 0;
+            strcmp(queued.day, request.day) == 0 &&
+            strcmp(queued.oximetry_source, request.oximetry_source) == 0;
         unlock_inputs();
 
         if (already_queued) return true;

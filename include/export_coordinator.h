@@ -42,7 +42,6 @@ public:
     bool request(const ExportRequest &request, const char **error = nullptr);
     bool request_sync();
     void storage_returned();
-    void rearm_idle_backfill(ExportEndpoint endpoint);
     void oximetry_published(const ReportOximetryChange &change);
 
 private:
@@ -121,7 +120,7 @@ private:
     bool startup_idle_grace_complete_ = false;
     uint32_t idle_backfill_due_ms_ = 0;
     uint32_t oximetry_generation_ = 0;
-    ReportOximetryChange oximetry_inbox_, pending_oximetry_;
+    ReportOximetryChange oximetry_inbox_, pending_oximetry_, pending_smb_oximetry_;
     std::mutex oximetry_mutex_;
     std::atomic<bool> oximetry_changed_{false};
     ExportTaskControlSnapshot status_snapshot_;
