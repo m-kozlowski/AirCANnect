@@ -92,15 +92,15 @@ public:
                      const BackgroundOperationControl *operation = nullptr);
     bool upload_file(const SleepHqUploadRequest &request,
                      SleepHqUploadResult &out);
-    bool list_team_files(uint32_t team_id,
-                         const char *path_prefix,
-                         uint32_t page,
-                         uint32_t per_page,
-                         SleepHqRemoteFileCallback callback,
-                         void *ctx,
-                         size_t &count,
-                         bool &has_more,
-                         const BackgroundOperationControl *operation = nullptr);
+    bool list_processed_day_files(uint32_t team_id,
+                                  const char *day_path,
+                                  uint32_t page,
+                                  uint32_t per_page,
+                                  SleepHqRemoteFileCallback callback,
+                                  void *ctx,
+                                  size_t &count,
+                                  bool &has_more,
+                                  const BackgroundOperationControl *operation = nullptr);
     bool list_import_files(uint32_t import_id,
                            uint32_t page,
                            uint32_t per_page,

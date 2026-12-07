@@ -16,6 +16,7 @@ struct StorageExportInventoryEntryView {
     size_t source_index = 0;
     uint8_t root_index = 0;
     bool local_state_complete = false;
+    bool local_state_stale = false;
 };
 
 enum class StorageExportInventoryKind : uint8_t {
@@ -116,7 +117,8 @@ private:
     std::shared_ptr<const StorageScanSnapshot> scan_;
     uint32_t *source_indices_ = nullptr;
     PathIndexEntry *path_index_ = nullptr;
-    uint8_t *complete_ = nullptr;
+    enum class Receipt : uint8_t { Missing, Current, Stale };
+    Receipt *receipts_ = nullptr;
     DatalogDay *datalog_days_ = nullptr;
     size_t source_count_ = 0;
     size_t datalog_day_count_ = 0;

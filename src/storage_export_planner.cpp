@@ -341,13 +341,14 @@ bool StorageExportPlanner::pending_datalog_day_decision(
     return true;
 }
 
-void StorageExportPlanner::skip_pending_datalog_day() {
+void StorageExportPlanner::skip_pending_datalog_day(bool verified) {
     if (!day_decision_pending_) return;
 
     day_decision_pending_ = false;
     pending_day_local_complete_ = false;
     pending_day_has_files_ = false;
     ++datalog_day_index_;
+    if (verified) ++datalog_days_started_;
     release_datalog_day_inventory();
 }
 
@@ -441,6 +442,14 @@ StorageExportPlanner::select_next_datalog_day(char *error_out,
         return DatalogDaySelection::Selected;
     }
     return DatalogDaySelection::Done;
+}
+
+bool StorageExportPlanner::sleep_hq_root_changed() const {
+    for (const char *path : SLEEPHQ_ROOT_METADATA_FILES) {
+        StorageExportInventoryEntryView entry;
+        if (catalog_ && catalog_->find_file(path, entry) && entry.local_state_stale) return true;
+    }
+    return false;
 }
 
 StorageExportPlannerResult StorageExportPlanner::next_sleep_hq_root_file(

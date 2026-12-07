@@ -68,7 +68,7 @@ private:
 StorageExportInventory::~StorageExportInventory() {
     Memory::free(source_indices_);
     Memory::free(path_index_);
-    Memory::free(complete_);
+    Memory::free(receipts_);
     Memory::free(datalog_days_);
 }
 
@@ -97,7 +97,8 @@ bool StorageExportInventory::entry(
     out.info.mtime = source.modified;
     out.source_index = source_index;
     out.root_index = source.root_index;
-    out.local_state_complete = complete_ && complete_[source_index] != 0;
+    out.local_state_complete = receipts_ && receipts_[source_index] == Receipt::Current;
+    out.local_state_stale = receipts_ && receipts_[source_index] == Receipt::Stale;
     return true;
 }
 
@@ -245,9 +246,9 @@ bool StorageExportInventory::build_sources() {
         Memory::calloc_large(source_count_, sizeof(uint32_t), false));
     path_index_ = static_cast<PathIndexEntry *>(
         Memory::calloc_large(source_count_, sizeof(PathIndexEntry), false));
-    complete_ = static_cast<uint8_t *>(
-        Memory::calloc_large(source_count_, sizeof(uint8_t), false));
-    if (!source_indices_ || !path_index_ || !complete_) return false;
+    receipts_ = static_cast<Receipt *>(
+        Memory::calloc_large(source_count_, sizeof(Receipt), false));
+    if (!source_indices_ || !path_index_ || !receipts_) return false;
 
     size_t source_index = 0;
     for (size_t i = 0; i < scan_->size(); ++i) {
@@ -450,13 +451,12 @@ bool StorageExportInventory::mark_complete(const char *state_path,
                                            const char *local_path,
                                            uint64_t size,
                                            uint64_t mtime) {
-    if (!state_path || !local_path || !complete_) return false;
+    if (!state_path || !local_path || !receipts_) return false;
 
     size_t source_index = 0;
     StorageExportInventoryEntryView candidate;
     if (!find_source_index(local_path, source_index) ||
-        !entry(source_index, candidate) || candidate.info.size != size ||
-        candidate.info.mtime != mtime) {
+        !entry(source_index, candidate)) {
         return false;
     }
 
@@ -470,9 +470,14 @@ bool StorageExportInventory::mark_complete(const char *state_path,
         strcmp(physical, state_path) != 0) {
         return false;
     }
-    if (complete_[source_index] != 0) return true;
+    if (candidate.local_state_complete) return true;
 
-    complete_[source_index] = 1;
+    if (candidate.info.size != size || candidate.info.mtime != mtime) {
+        receipts_[source_index] = Receipt::Stale;
+        return false;
+    }
+
+    receipts_[source_index] = Receipt::Current;
     if (kind_ == StorageExportInventoryKind::DatalogDay && datalog_days_[0].pending_count) {
         datalog_days_[0].pending_count--;
     }

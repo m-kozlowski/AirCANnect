@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include <array>
 #include <atomic>
 #include <memory>
 #include <stdint.h>
@@ -141,6 +142,7 @@ private:
         LoadInflight,
         NextFile,
         ResolveDatalogDay,
+        VerifyDayFiles,
         ReadRebuildMarker,
         CreateImport,
         OpenLocal,
@@ -340,6 +342,8 @@ private:
     BackgroundOperationControl operation_control(uint32_t timeout_ms) const;
     void request_operation_abort();
 
+    ExportStep step_verify_day_files_locked();
+    ExportStep import_partial_day_locked();
     ExportStep step_resolve_remote_file_locked();
     ExportStep step_wait_import_locked();
     ExportStep step_work_phase_locked();
@@ -405,6 +409,10 @@ private:
     size_t staged_capacity_ = 0;
     SleepHqRemoteFileCache remote_files_;
     char remote_file_prefix_[AC_STORAGE_PATH_MAX] = {};
+    // Hashes are indexed by the immutable inventory used for this probe.
+    using FileHash = std::array<char, AC_SLEEPHQ_CONTENT_HASH_MAX>;
+    std::weak_ptr<const StorageExportInventory> probed_inventory_;
+    std::vector<FileHash, LargeAllocator<FileHash>> probed_hashes_;
     uint32_t remote_file_next_page_ = 1;
     bool remote_file_cache_complete_ = false;
     bool remote_file_lookup_failed_ = false;
