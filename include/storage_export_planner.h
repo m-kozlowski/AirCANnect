@@ -66,6 +66,7 @@ public:
 
     // Root metadata shared by normal day batches and recovery follow-ups.
     bool sleep_hq_root_changed() const;
+    uint32_t sleep_hq_root_file_mask() const;
     StorageExportPlannerResult next_sleep_hq_root_file(
         StorageExportPlannerItem &out,
         char *error_out,

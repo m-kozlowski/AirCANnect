@@ -452,6 +452,16 @@ StorageExportPlanner::select_next_datalog_day(char *error_out,
     return DatalogDaySelection::Done;
 }
 
+uint32_t StorageExportPlanner::sleep_hq_root_file_mask() const {
+    uint32_t mask = 0;
+    for (const char *path : SLEEPHQ_ROOT_METADATA_FILES) {
+        StorageExportInventoryEntryView entry;
+        mask <<= 1;
+        if (catalog_ && catalog_->find_file(path, entry)) mask |= 1;
+    }
+    return mask;
+}
+
 bool StorageExportPlanner::sleep_hq_root_changed() const {
     for (const char *path : SLEEPHQ_ROOT_METADATA_FILES) {
         StorageExportInventoryEntryView entry;

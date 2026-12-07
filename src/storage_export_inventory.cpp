@@ -689,7 +689,6 @@ bool StorageExportInventoryLoader::finish_state_read() {
     if (completion.outcome.disposition != OperationDisposition::Succeeded ||
         !completion.prepared.valid() || completion.prepared.length != state_file_size_) {
         if (completion.prepared.valid()) read_port_->release_prepared(completion.prepared);
-        inventory_->day_state_read_failed_ = true;
         phase_ = Phase::SelectStateFile;
         return true;
     }
@@ -727,7 +726,7 @@ void StorageExportInventoryLoader::parse_state_line() {
                 copy_cstr(inventory_->rejected_submission_, sizeof(inventory_->rejected_submission_),
                           state_line_ + 7);
             } else {
-                inventory_->day_state_read_failed_ = true;
+                inventory_->rejected_submission_[0] = 0;
             }
         }
 
@@ -756,7 +755,8 @@ bool StorageExportInventoryLoader::parse_state_bytes() {
             prepared_, prepared_offset_, bytes, wanted);
         if (read.state == PreparedByteReadState::Retry) return false;
         if (read.state != PreparedByteReadState::Data || !read.bytes || read.bytes > wanted) {
-            inventory_->day_state_read_failed_ = true;
+            // A partial receipt cannot suppress a new submission.
+            inventory_->rejected_submission_[0] = 0;
             read_port_->release_prepared(prepared_);
             prepared_ = {};
             phase_ = Phase::SelectStateFile;

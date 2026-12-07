@@ -685,10 +685,6 @@ ExportStep SleepHqSyncEngine::step_load_datalog_day_locked() {
         fail_locked(error[0] ? error : "export_day_inventory_failed");
         return ExportStep::Idle;
     }
-    if (!oximetry_source_ && inventory_session_.datalog_day()->day_state_read_failed()) {
-        fail_locked("day_state_read_failed");
-        return ExportStep::Idle;
-    }
 
     phase_ = day_load_resume_phase_;
     day_load_resume_phase_ = WorkPhase::NextFile;
@@ -1554,7 +1550,8 @@ ExportStep SleepHqSyncEngine::step_fingerprint_day_locked() {
     }
 
     const int n = snprintf(submission_key_, sizeof(submission_key_), "%016llx/%s",
-                           static_cast<unsigned long long>(fingerprint_), aircannect_version());
+                           static_cast<unsigned long long>(fingerprint_ ^ export_planner_.sleep_hq_root_file_mask()),
+                           aircannect_version());
     if (n <= 0 || size_t(n) >= sizeof(submission_key_)) {
         fail_locked("submission_key_invalid");
         return ExportStep::Idle;
