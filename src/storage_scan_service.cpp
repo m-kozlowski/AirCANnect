@@ -1,6 +1,7 @@
 #include "storage_scan_service.h"
 #include "storage_access.h"
 
+#include <algorithm>
 #include <new>
 #include <string.h>
 #include <utility>
@@ -56,10 +57,41 @@ struct StorageScanService::Job {
     bool reject_path(const char *&error, const char *reason, const char *parent, const char *child) {
         failure = OperationOutcome::failed();
         error = reason;
+        const auto generation = static_cast<unsigned long>(ticket.generation);
+        const size_t lengths[] = {strlen(parent), strlen(child)};
+
+        // Leave room for the category, reason, generation and field labels.
+        constexpr size_t inline_bytes = 96;
+        if (lengths[0] + lengths[1] <= inline_bytes) {
+            Log::logf(CAT_STORAGE, LOG_WARN,
+                      "[SCAN] %s generation=%lu parent='%s' child='%s'\n",
+                      reason, generation, parent, child);
+            return false;
+        }
+
+        const auto id = static_cast<unsigned long>(ticket.id);
         Log::logf(CAT_STORAGE, LOG_WARN,
-                  "[SCAN] %s generation=%lu parent='%s' child='%.*s'\n",
-                  reason, static_cast<unsigned long>(ticket.generation),
-                  parent, static_cast<int>(AC_STORAGE_PATH_MAX), child);
+                  "[SCAN] %s generation=%lu id=%lu parent_bytes=%zu child_bytes=%zu\n",
+                  reason, generation, id, lengths[0], lengths[1]);
+
+        constexpr size_t chunk_bytes = 120;
+        const char *parts[] = {parent, child};
+        for (size_t i = 0; i < 2; ++i) {
+            const char *part = parts[i];
+            for (size_t offset = 0; offset < lengths[i];) {
+                size_t count = std::min(chunk_bytes, lengths[i] - offset);
+
+                // Keep UTF-8 characters intact across log records.
+                while (count > 1 && (static_cast<unsigned char>(part[offset + count]) & 0xc0) == 0x80)
+                    --count;
+
+                Log::logf(CAT_STORAGE, LOG_WARN,
+                          "[SCAN] id=%lu %s[%zu]='%.*s'\n",
+                          id, i == 0 ? "parent" : "child", offset,
+                          static_cast<int>(count), part + offset);
+                offset += count;
+            }
+        }
         return false;
     }
 };
