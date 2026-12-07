@@ -79,6 +79,7 @@ public:
     bool pending_datalog_day_decision(char *day_out,
                                       size_t day_out_size,
                                       bool &local_complete_out) const;
+    void skip_pending_datalog_day();
     bool resolve_datalog_day_decision(bool force_export,
                                       char *error_out,
                                       size_t error_out_size);

@@ -61,6 +61,8 @@ struct SleepHqSyncStatus {
     uint32_t last_sync_files_uploaded = 0;
     uint32_t last_sync_files_failed = 0;
     uint64_t last_sync_bytes_uploaded = 0;
+    uint32_t rejected_days = 0;
+    uint32_t first_rejected_day = 0;
     uint64_t last_failure_epoch = 0;
     uint32_t retry_due_ms = 0;
     uint8_t retry_attempt = 0;
@@ -258,6 +260,7 @@ private:
                                      size_t error_out_size);
     bool queue_datalog_day_load_locked(const char *day,
                                        WorkPhase resume_phase);
+    bool remember_rejected_day_locked();
     void reset_import_batch_locked();
     void complete_import_batch_reset_locked();
     ExportStep finish_import_or_sync_locked();
@@ -426,6 +429,9 @@ private:
     bool remote_reconcile_enabled_ = false;
     bool remote_reconcile_all_missing_ = false;
     char remote_serial_[AC_SLEEPHQ_SERIAL_MAX] = {};
+
+    // Rejected CPAP dates in the current or last pass.
+    std::vector<uint32_t, LargeAllocator<uint32_t>> rejected_days_;
 
     // day/state tracking
     char pending_rebuild_day_[9] = {};

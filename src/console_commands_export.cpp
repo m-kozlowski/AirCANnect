@@ -126,6 +126,10 @@ void handle_sleephq(Print &out,
         print_uint64(out, status.last_failure_epoch);
         out.print(" error=");
         out.print(status.last_error[0] ? status.last_error : "--");
+        out.print(" rejected_days=");
+        out.print(status.rejected_days);
+        out.print(" first_rejected_day=");
+        out.print(status.first_rejected_day);
         out.print(" import=");
         if (status.import_id) {
             out.print(static_cast<unsigned long>(status.import_id));

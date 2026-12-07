@@ -1294,6 +1294,7 @@
     "one": "{count} file",
     "other": "{count} files"
   },
+  "storage.rejected_days": "Rejected CPAP nights: {count} (first: {day})",
   "storage.finished_failed": "Last sync finished{when}; failed files: {count}",
   "storage.host_not_found": "Host not found",
   "storage.import_status": "Processing import: {status}",

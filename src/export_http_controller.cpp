@@ -104,6 +104,8 @@ void append_sleephq_sync_json(LargeTextBuffer &json,
     json_add_int(json, "team_id", static_cast<long>(status.team_id));
     json_add_int(json, "import_id", static_cast<long>(status.import_id));
     json_add_string(json, "import_status", status.import_status);
+    json_add_int(json, "rejected_days", status.rejected_days);
+    json_add_int(json, "first_rejected_day", status.first_rejected_day);
     json_add_int(json, "files_seen", static_cast<long>(status.files_seen));
     json_add_int(json, "files_uploaded",
                  static_cast<long>(status.files_uploaded));

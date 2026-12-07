@@ -545,6 +545,9 @@
       const when = AirCANnect.format.modified(data.last_sync_epoch);
       if (!when && !seen) return "--";
       const parts = [when || i18n.message("storage.completed")];
+      if (data.rejected_days) {
+        parts.push(i18n.message("storage.rejected_days", {count: data.rejected_days, day: String(data.first_rejected_day)}));
+      }
       if (failed) {
         parts.push(i18n.message("storage.failed_files", {count: failed}));
       } else if (uploaded) {

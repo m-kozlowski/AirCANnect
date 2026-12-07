@@ -1,6 +1,7 @@
 #include "sleephq_sync_engine.h"
 #include "oximetry_archive.h"
 
+#include <algorithm>
 #include <new>
 #include <stdio.h>
 #include <stdlib.h>
@@ -322,6 +323,7 @@ void SleepHqSyncEngine::apply_config_locked(const SleepHqExportConfig &config) {
     config_ = config;
     ++oximetry_generation_;
     oximetry_deadline_.store(0);
+    rejected_days_.clear();
     status_.config_generation++;
     status_.configured = snapshot_configured(config_);
     status_.team_id = 0;
@@ -549,6 +551,8 @@ bool SleepHqSyncEngine::begin_run_locked(uint32_t now_ms) {
 
     reset_run_locked(false);
     current_run_kind_ = kind;
+    if (kind == RunKind::Sync || kind == RunKind::PostTherapySync) rejected_days_.clear();
+
     copy_cstr(current_datalog_day_filter_,
               sizeof(current_datalog_day_filter_),
               datalog_day);
@@ -1178,6 +1182,35 @@ bool SleepHqSyncEngine::begin_export_planner_locked(char *error_out,
                                  error_out_size);
 }
 
+bool SleepHqSyncEngine::remember_rejected_day_locked() {
+    if (current_run_kind_ != RunKind::Sync && current_run_kind_ != RunKind::PostTherapySync) {
+        return false;
+    }
+
+    char day[9]{};
+    copy_cstr(day, sizeof(day), pending_done_day_);
+    for (size_t i = 0; i < staged_count_; ++i) {
+        char file_day[9]{};
+        if (!storage_export_datalog_day_from_descendant(staged_[i].path, file_day, sizeof(file_day))) continue;
+        if (*day && strcmp(day, file_day)) return false;
+        copy_cstr(day, sizeof(day), file_day);
+    }
+    if (!*day) return false;
+
+    try {
+        rejected_days_.push_back(strtoul(day, nullptr, 10));
+    } catch (const std::bad_alloc &) {
+        return false;
+    }
+
+    Log::logf(CAT_EXPORT, LOG_WARN, "[SLEEPHQ] import %lu rejected day=%s reason=%s\n",
+              static_cast<unsigned long>(status_.import_id), day, status_.import_status);
+    status_.last_failure_epoch = storage_export_current_epoch_seconds_or_zero();
+    resuming_import_ = false;
+    deferred_files_.clear();
+    return true;
+}
+
 void SleepHqSyncEngine::reset_import_batch_locked() {
     if (!begin_inflight_remove_locked(InflightRemoveAction::ResetBatch)) {
         fail_locked("inflight_remove_prepare_failed");
@@ -1793,6 +1826,10 @@ ExportStep SleepHqSyncEngine::step_remove_inflight_locked() {
                 complete_import_batch_reset_locked();
                 return ExportStep::Working;
             case InflightRemoveAction::Fail:
+                if (remember_rejected_day_locked()) {
+                    complete_import_batch_reset_locked();
+                    return ExportStep::Working;
+                }
                 fail_locked(failure[0] ? failure : "failed");
                 return ExportStep::Idle;
             case InflightRemoveAction::None:
@@ -2527,6 +2564,16 @@ bool SleepHqSyncEngine::resolve_pending_datalog_day_locked(
     if (!pending_remote_day_[0]) {
         copy_cstr(error, error_size, "bad_datalog_day");
         return false;
+    }
+
+    const uint32_t date = strtoul(pending_remote_day_, nullptr, 10);
+    if (!oximetry_source_ && std::find(rejected_days_.begin(), rejected_days_.end(),
+                                       date) != rejected_days_.end()) {
+        export_planner_.skip_pending_datalog_day();
+        pending_remote_day_[0] = 0;
+        pending_remote_day_local_complete_ = false;
+        phase_ = WorkPhase::NextFile;
+        return true;
     }
 
     if (!remote_reconcile_enabled_) {
@@ -3529,6 +3576,8 @@ SleepHqSyncStatus SleepHqSyncEngine::status() const {
     SleepHqSyncStatus out;
     if (lock(20)) {
         out = status_;
+        out.rejected_days = rejected_days_.size();
+        out.first_rejected_day = rejected_days_.empty() ? 0 : rejected_days_.front();
         out.retry_due_ms = retry_due_ms_;
         out.retry_attempt = retry_attempt_;
         out.network_available = network_available_.load();

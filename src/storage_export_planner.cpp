@@ -341,6 +341,16 @@ bool StorageExportPlanner::pending_datalog_day_decision(
     return true;
 }
 
+void StorageExportPlanner::skip_pending_datalog_day() {
+    if (!day_decision_pending_) return;
+
+    day_decision_pending_ = false;
+    pending_day_local_complete_ = false;
+    pending_day_has_files_ = false;
+    ++datalog_day_index_;
+    release_datalog_day_inventory();
+}
+
 bool StorageExportPlanner::resolve_datalog_day_decision(
     bool force_export,
     char *error_out,
@@ -352,17 +362,14 @@ bool StorageExportPlanner::resolve_datalog_day_decision(
     }
 
     const char *day = catalog_->datalog_day_at(datalog_day_index_);
-    day_decision_pending_ = false;
-    pending_day_local_complete_ = false;
-
     if (config_.require_pending_datalog_file && !force_export &&
         !pending_day_has_files_) {
-        pending_day_has_files_ = false;
-        datalog_day_index_++;
-        release_datalog_day_inventory();
+        skip_pending_datalog_day();
         return true;
     }
 
+    day_decision_pending_ = false;
+    pending_day_local_complete_ = false;
     pending_day_has_files_ = false;
     activate_datalog_day(day, force_export);
     return true;

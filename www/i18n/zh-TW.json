@@ -1253,6 +1253,7 @@
     "one": "{count} 個檔案",
     "other": "{count} 個檔案"
   },
+  "storage.rejected_days": "遭拒的 CPAP 夜晚：{count}（第一晚：{day}）",
   "storage.finished_failed": "上次同步完成於{when}；失敗檔案數：{count}",
   "storage.host_not_found": "找不到主機",
   "storage.import_status": "正在處理匯入：{status}",
