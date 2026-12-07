@@ -361,9 +361,11 @@ void ExportCoordinator::storage_returned() {
     for (auto &state : endpoints_) state.check_requested_generation = 0;
 }
 
-void ExportCoordinator::oximetry_published(const ReportOximetryChange &change) {
+void ExportCoordinator::oximetry_published(
+    const ReportOximetryChange &change, const OximetryPublicationDays &days) {
     std::lock_guard<std::mutex> lock(oximetry_mutex_);
     oximetry_inbox_.merge(change);
+    smb_oximetry_inbox_.merge(days);
     oximetry_changed_.store(true);
 }
 
@@ -373,9 +375,11 @@ void ExportCoordinator::poll_idle_backfill(
     if (oximetry_changed_.exchange(false)) {
         std::lock_guard<std::mutex> lock(oximetry_mutex_);
         if (oximetry_inbox_.file_published && status.endpoint(ExportEndpoint::Smb).configured) {
-            pending_smb_oximetry_.merge(oximetry_inbox_);
+            pending_smb_oximetry_.merge(smb_oximetry_inbox_);
             idle_backfill_due_ms_ = 0;
         }
+        smb_oximetry_inbox_ = {};
+
         const auto &shq = status.endpoint(ExportEndpoint::SleepHq);
         if (shq.oximetry_generation && (oximetry_inbox_.csv_published ||
             (shq.prefer_oximetry_bin && oximetry_inbox_.file_published))) {
@@ -415,7 +419,7 @@ void ExportCoordinator::poll_idle_backfill(
         const bool supplement = !ready && current.oximetry_generation &&
             current.ready() && current.backfill_ready() && (reconcile || pending_oximetry_.pending);
         const bool smb_publication = id == ExportEndpoint::Smb && current.configured &&
-            pending_smb_oximetry_.pending && current.ready() && current.backfill_ready();
+            pending_smb_oximetry_.pending() && current.ready() && current.backfill_ready();
         if ((!ready && !supplement && !smb_publication) || busy) continue;
 
         if (idle_backfill_due_ms_ == 0) {
@@ -430,15 +434,18 @@ void ExportCoordinator::poll_idle_backfill(
         // source. The directory day bounds discovery, not export reconciliation.
         if (supplement && !reconcile && !pending_oximetry_.clock_file[0])
             copy_cstr(work.day, sizeof(work.day), pending_oximetry_.directory_day);
-        if (!ready && smb_publication && pending_smb_oximetry_.source[0] &&
-            pending_smb_oximetry_.directory_day[0]) {
+        if (!ready && smb_publication && pending_smb_oximetry_.count) {
+            const auto &first = pending_smb_oximetry_.entries[0];
             work.reason = ExportReason::Oximetry;
-            copy_cstr(work.oximetry_source, sizeof(work.oximetry_source), pending_smb_oximetry_.source);
-            copy_cstr(work.day, sizeof(work.day), pending_smb_oximetry_.directory_day);
+            copy_cstr(work.oximetry_source, sizeof(work.oximetry_source), first.source);
+            copy_cstr(work.day, sizeof(work.day), first.day);
         }
 
         if (task_->request(work)) {
-            if (id == ExportEndpoint::Smb) pending_smb_oximetry_ = {};
+            if (id == ExportEndpoint::Smb) {
+                if (work.reason == ExportReason::Oximetry) pending_smb_oximetry_.pop_front();
+                else pending_smb_oximetry_ = {};
+            }
             if (supplement) {
                 oximetry_generation_ = current.oximetry_generation;
                 pending_oximetry_ = {};
@@ -457,7 +464,7 @@ bool ExportCoordinator::idle_backfill_pending(const ExportTaskControlSnapshot &s
         if (current.configured && current.backfill_ready() &&
             current.definition->rule(ExportOperation::Sync, ExportReason::IdleBackfill) &&
             (schedule(id).backfill_queued_generation != current.config_generation ||
-             (id == ExportEndpoint::Smb && pending_smb_oximetry_.pending))) return true;
+             (id == ExportEndpoint::Smb && pending_smb_oximetry_.pending()))) return true;
     }
     return false;
 }

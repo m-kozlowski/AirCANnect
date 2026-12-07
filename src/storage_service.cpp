@@ -232,10 +232,11 @@ std::shared_ptr<const EdfStorageProgress> published_edf_progress;
 ReportSourceChange pending_report_source_changes[
     AC_REPORT_SOURCE_CHANGE_CAPACITY] = {};
 size_t pending_report_source_change_count = 0;
-ReportSourceChangeCallback report_source_change_callback = nullptr;
+StorageSourceChangeCallback report_source_change_callback = nullptr;
 void *report_source_change_context = nullptr;
 portMUX_TYPE oximetry_change_lock = portMUX_INITIALIZER_UNLOCKED;
 ReportOximetryChange pending_oximetry_change;
+OximetryPublicationDays pending_publication_days;
 ReportSourceChange pending_removed_files;
 std::atomic<void (*)()> completion_callback{nullptr};
 
@@ -552,6 +553,8 @@ bool deliver_report_source_change() {
     const bool deleting = delete_service.active();
     portENTER_CRITICAL(&oximetry_change_lock);
     const auto publication = pending_oximetry_change;
+    const auto days = pending_publication_days;
+    pending_publication_days = {};
     pending_oximetry_change = {};
     const auto removed = deleting ? ReportSourceChange{} : pending_removed_files;
     if (!deleting) pending_removed_files = {};
@@ -562,7 +565,7 @@ bool deliver_report_source_change() {
     if (!notice.removals.owners && !notice.oximetry.pending &&
         (deleting || !pending_report_source_change_count)) return false;
 
-    ReportSourceChangeCallback callback = nullptr;
+    StorageSourceChangeCallback callback = nullptr;
     void *context = nullptr;
     if (lock_queue(0)) {
         callback = report_source_change_callback;
@@ -571,17 +574,18 @@ bool deliver_report_source_change() {
     }
 
     if (notice.removals.owners || notice.oximetry.pending) {
-        if (callback && callback(context, notice) == OperationAdmission::Accepted) return true;
+        if (callback && callback(context, notice, days) == OperationAdmission::Accepted) return true;
 
         portENTER_CRITICAL(&oximetry_change_lock);
         pending_oximetry_change.merge(publication);
+        pending_publication_days.merge(days);
         pending_removed_files.removals.merge(removed.removals);
         pending_removed_files.oximetry.merge(removed.oximetry);
         portEXIT_CRITICAL(&oximetry_change_lock);
         return false;
     }
 
-    if (!callback || callback(context, pending_report_source_changes[0]) !=
+    if (!callback || callback(context, pending_report_source_changes[0], days) !=
                          OperationAdmission::Accepted) {
         return false;
     }
@@ -3222,11 +3226,12 @@ void begin() {
 void notify_oximetry_publication(const ReportOximetryChange &change) {
     portENTER_CRITICAL(&oximetry_change_lock);
     pending_oximetry_change.merge(change);
+    if (change.file_published) pending_publication_days.add(change.source, change.directory_day);
     portEXIT_CRITICAL(&oximetry_change_lock);
     wake_service_task();
 }
 
-bool set_report_source_change_callback(ReportSourceChangeCallback callback,
+bool set_report_source_change_callback(StorageSourceChangeCallback callback,
                                        void *context) {
     if (!service_state.initialized) begin();
     if (!service_state.initialized || !lock_queue(50)) return false;

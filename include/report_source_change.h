@@ -9,6 +9,7 @@
 #include "oximetry_archive.h"
 #include "sleep_day_id.h"
 #include "storage_path.h"
+#include "string_util.h"
 
 namespace aircannect {
 
@@ -61,6 +62,57 @@ struct ReportOximetryChange {
             if (other.directory_day[0]) strcpy(directory_day, other.directory_day);
             if (other.clock_file[0]) strcpy(clock_file, other.clock_file);
         }
+    }
+};
+
+// Exact directory days of durably published files, independent of the wider
+// invalidation range used by reports. A full scan covers any further additions.
+struct OximetryPublicationDays {
+    struct Entry {
+        char source[33]{};
+        char day[9]{};
+    };
+    static constexpr size_t Capacity = 4;
+    Entry entries[Capacity]{};
+    size_t count = 0;
+    bool full = false;
+
+    bool pending() const { return full || count != 0; }
+
+    void add(const char *source, const char *day) {
+        if (full) return;
+
+        if (source[0] && day[0]) {
+            for (size_t i = 0; i < count; ++i) {
+                if (!strcmp(entries[i].source, source) && !strcmp(entries[i].day, day)) return;
+            }
+
+            if (count < Capacity) {
+                auto &entry = entries[count++];
+                copy_cstr(entry.source, sizeof(entry.source), source);
+                copy_cstr(entry.day, sizeof(entry.day), day);
+                return;
+            }
+        }
+
+        count = 0;
+        full = true;
+    }
+
+    void merge(const OximetryPublicationDays &other) {
+        if (other.full) {
+            count = 0;
+            full = true;
+            return;
+        }
+
+        for (size_t i = 0; i < other.count; ++i)
+            add(other.entries[i].source, other.entries[i].day);
+    }
+
+    void pop_front() {
+        for (size_t i = 1; i < count; ++i) entries[i - 1] = entries[i];
+        --count;
     }
 };
 

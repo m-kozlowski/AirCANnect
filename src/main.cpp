@@ -599,10 +599,17 @@ static OperationAdmission route_report_source_change(
     const OperationAdmission admission = task->publish_source_change(change);
     if (admission == OperationAdmission::Accepted && (change.removals.owners & RemovedStorageFiles::Firmware))
         resmed_firmware_repository.notify_removal();
-    if (admission == OperationAdmission::Accepted && change.oximetry.file_published)
-        export_coordinator.oximetry_published(change.oximetry);
     return admission == OperationAdmission::Rejected
         ? OperationAdmission::Busy : admission;
+}
+
+static OperationAdmission route_storage_source_change(
+    void *context, const ReportSourceChange &change, const OximetryPublicationDays &days) {
+    const auto admission = route_report_source_change(context, change);
+    if (admission == OperationAdmission::Accepted && days.pending())
+        export_coordinator.oximetry_published(change.oximetry, days);
+
+    return admission;
 }
 
 static bool history_transfer_active(void *context) {
@@ -1674,7 +1681,7 @@ void setup() {
     }
     report_spool_service.set_summary_observer(observe_summary_transfer, nullptr);
     if (!StorageService::set_report_source_change_callback(
-            route_report_source_change, &report_task)) {
+            route_storage_source_change, &report_task)) {
         Log::logf(CAT_REPORT, LOG_ERROR,
                   "report source change callback registration failed\n");
     }
