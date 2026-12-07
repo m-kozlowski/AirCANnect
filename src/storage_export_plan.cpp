@@ -183,6 +183,12 @@ bool storage_export_datalog_day_from_descendant(const char *path,
     return storage_export_is_datalog_day_name(out);
 }
 
+bool StorageDayReceipt::valid_submission_key(const char *key) {
+    if (!key || strlen(key) >= SubmissionKeySize ||
+        strspn(key, "0123456789abcdef") != 16 || key[16] != '/' || !key[17]) return false;
+    return !strpbrk(key + 17, "\t\r\n");
+}
+
 bool StorageDayReceipt::tree(const char *root, char *out, size_t capacity) {
     if (!root || !out || !*root) return false;
     const char *ox = strstr(root, "/ox/");

@@ -1339,9 +1339,12 @@ bool SleepHqClient::parse_import(const SleepHqHttpResponse &response,
     }
     copy_cstr(out.status, sizeof(out.status),
               json_string_or_empty(doc["data"]["attributes"]["status"]));
-    copy_cstr(out.failed_reason, sizeof(out.failed_reason),
-              json_string_or_empty(
-                  doc["data"]["attributes"]["failed_reason"]));
+    try {
+        out.failed_reason = json_string_or_empty(doc["data"]["attributes"]["failed_reason"]);
+    } catch (const std::bad_alloc &) {
+        set_error("import_reason_alloc_failed");
+        return false;
+    }
 
     JsonObjectConst attributes =
         doc["data"]["attributes"].as<JsonObjectConst>();

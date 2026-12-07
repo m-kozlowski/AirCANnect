@@ -10,6 +10,7 @@
 #include <ArduinoJson.h>
 
 #include "crc32.h"
+#include "version.h"
 #include "debug_log.h"
 #include "memory_manager.h"
 #include "runtime_clock.h"
@@ -20,6 +21,19 @@
 
 namespace aircannect {
 namespace {
+
+// Sum per-file digests so listing order cannot change the night fingerprint.
+uint64_t night_file_digest(const char *path, const char *content_hash) {
+    uint64_t digest = UINT64_C(14695981039346656037);
+    for (const char *field : {path, content_hash}) {
+        const size_t length = strlen(field) + 1;
+        for (size_t i = 0; i < length; ++i) {
+            digest ^= static_cast<unsigned char>(field[i]);
+            digest *= UINT64_C(1099511628211);
+        }
+    }
+    return digest;
+}
 
 static constexpr uint32_t SLEEPHQ_IMPORT_POLL_INTERVAL_MS = 2000;
 // SleepHQ import processing is asynchronous server-side work. Per-day EDF
@@ -239,6 +253,8 @@ const char *SleepHqSyncEngine::work_phase_name(WorkPhase phase) {
         case WorkPhase::FindRemoteMachine: return "find_remote_machine";
         case WorkPhase::LoadInflight: return "load_inflight";
         case WorkPhase::NextFile: return "next_file";
+        case WorkPhase::FingerprintDay: return "fingerprint_day";
+        case WorkPhase::WriteRejection: return "write_rejection";
         case WorkPhase::VerifyDayFiles: return "verify_day_files";
         case WorkPhase::ResolveDatalogDay: return "resolve_datalog_day";
         case WorkPhase::ReadRebuildMarker: return "read_rebuild_marker";
@@ -669,6 +685,11 @@ ExportStep SleepHqSyncEngine::step_load_datalog_day_locked() {
         fail_locked(error[0] ? error : "export_day_inventory_failed");
         return ExportStep::Idle;
     }
+    if (!oximetry_source_ && inventory_session_.datalog_day()->day_state_read_failed()) {
+        fail_locked("day_state_read_failed");
+        return ExportStep::Idle;
+    }
+
     phase_ = day_load_resume_phase_;
     day_load_resume_phase_ = WorkPhase::NextFile;
     return ExportStep::Working;
@@ -693,8 +714,6 @@ void SleepHqSyncEngine::clear_staged_locked() {
 
 void SleepHqSyncEngine::clear_remote_files_locked() {
     remote_files_.clear();
-    probed_inventory_.reset();
-    decltype(probed_hashes_)().swap(probed_hashes_);
     remote_file_prefix_[0] = '\0';
     remote_file_next_page_ = 1;
     remote_file_cache_complete_ = false;
@@ -884,6 +903,8 @@ void SleepHqSyncEngine::reset_run_locked(bool keep_status) {
     clear_current_file_locked();
     clear_staged_locked();
     clear_remote_files_locked();
+    probed_inventory_.reset();
+    decltype(probed_hashes_)().swap(probed_hashes_);
     reset_remote_reconcile_locked();
     state_batch_.clear();
     state_io_.reset();
@@ -910,7 +931,11 @@ void SleepHqSyncEngine::reset_run_locked(bool keep_status) {
     storage_next_phase_ = WorkPhase::Idle;
     storage_failure_[0] = '\0';
     pending_rebuild_day_[0] = '\0';
-    pending_done_day_[0] = '\0';
+    submission_key_[0] = submission_day_[0] = 0;
+    first_submission_file_ = {};
+    SleepHqImportInfo::Text().swap(rejection_reason_);
+    discarded_done_ = check_rejected_receipt_ = false;
+    pending_done_day_[0] = 0;
     pending_remote_day_[0] = '\0';
     pending_remote_day_local_complete_ = false;
     pending_datalog_day_[0] = '\0';
@@ -1185,30 +1210,41 @@ bool SleepHqSyncEngine::begin_export_planner_locked(char *error_out,
                                  error_out_size);
 }
 
-bool SleepHqSyncEngine::remember_rejected_day_locked() {
-    if (current_run_kind_ != RunKind::Sync && current_run_kind_ != RunKind::PostTherapySync) {
-        return false;
-    }
-
+bool SleepHqSyncEngine::identify_submission_day_locked() {
+    if (*submission_day_) return true;
     char day[9]{};
     copy_cstr(day, sizeof(day), pending_done_day_);
+
     for (size_t i = 0; i < staged_count_; ++i) {
         char file_day[9]{};
-        if (!storage_export_datalog_day_from_descendant(staged_[i].path, file_day, sizeof(file_day))) continue;
+        if (!storage_export_datalog_day_from_descendant(staged_[i].path, file_day, sizeof(file_day)))
+            continue;
         if (*day && strcmp(day, file_day)) return false;
         copy_cstr(day, sizeof(day), file_day);
     }
-    if (!*day) return false;
+
+    copy_cstr(submission_day_, sizeof(submission_day_), day);
+    return *submission_day_;
+}
+
+bool SleepHqSyncEngine::remember_rejected_day_locked() {
+    if (current_run_kind_ != RunKind::Sync && current_run_kind_ != RunKind::PostTherapySync)
+        return false;
+    if (!identify_submission_day_locked()) return false;
 
     try {
-        rejected_days_.push_back(strtoul(day, nullptr, 10));
+        const uint32_t date = strtoul(submission_day_, nullptr, 10);
+        if (std::find(rejected_days_.begin(), rejected_days_.end(), date) == rejected_days_.end())
+            rejected_days_.push_back(date);
     } catch (const std::bad_alloc &) {
         return false;
     }
 
-    Log::logf(CAT_EXPORT, LOG_WARN, "[SLEEPHQ] import %lu rejected day=%s reason=%s\n",
-              static_cast<unsigned long>(status_.import_id), day, status_.import_status);
-    status_.last_failure_epoch = storage_export_current_epoch_seconds_or_zero();
+    if (status_.import_id) {
+        Log::logf(CAT_EXPORT, LOG_WARN, "[SLEEPHQ] import %lu rejected day=%s reason=%s\n",
+                  static_cast<unsigned long>(status_.import_id), submission_day_, rejection_reason_.c_str());
+        status_.last_failure_epoch = storage_export_current_epoch_seconds_or_zero();
+    }
     resuming_import_ = false;
     deferred_files_.clear();
     return true;
@@ -1221,6 +1257,12 @@ void SleepHqSyncEngine::reset_import_batch_locked() {
 }
 
 void SleepHqSyncEngine::complete_import_batch_reset_locked() {
+    if (deferred_files_.empty()) submission_day_[0] = 0;
+    else if (!oximetry_source_) identify_submission_day_locked();
+    submission_key_[0] = 0;
+    first_submission_file_ = {};
+    SleepHqImportInfo::Text().swap(rejection_reason_);
+    discarded_done_ = check_rejected_receipt_ = false;
     clear_current_file_locked();
     clear_staged_locked();
     state_batch_.clear();
@@ -1404,6 +1446,16 @@ void SleepHqSyncEngine::next_oximetry_source_locked() {
 
 bool SleepHqSyncEngine::plan_file_locked(const StorageExportPlannerItem &item) {
     const char *path = item.path;
+    if (!oximetry_source_ && !status_.import_id && *item.datalog_day && !*submission_key_ &&
+        (item.force_export || !item.local_state_complete)) {
+        first_submission_file_ = item;
+        copy_cstr(submission_day_, sizeof(submission_day_), item.datalog_day);
+        fingerprint_index_ = 0;
+        fingerprint_ = 0;
+        phase_ = WorkPhase::FingerprintDay;
+        return true;
+    }
+
     clear_current_file_locked();
     copy_cstr(status_.current_path, sizeof(status_.current_path), path);
     status_.files_seen++;
@@ -1467,6 +1519,160 @@ bool SleepHqSyncEngine::plan_file_locked(const StorageExportPlannerItem &item) {
                                     : WorkPhase::OpenLocal;
     import_batch_active_ = true;
     return true;
+}
+
+ExportStep SleepHqSyncEngine::step_fingerprint_day_locked() {
+    const auto &day = inventory_session_.datalog_day();
+    if (!day || strcmp(day->loaded_datalog_day(), submission_day_)) {
+        fail_locked("fingerprint_inventory_missing");
+        return ExportStep::Idle;
+    }
+
+    if (fingerprint_index_ < day->source_size()) {
+        StorageExportInventoryEntryView entry;
+        char directory[AC_STORAGE_PATH_MAX]{}, name[AC_STORAGE_NAME_MAX]{};
+        if (!stream_port_ || !day->entry(fingerprint_index_, entry) ||
+            !upload_location(false, entry.path, "", directory, name)) {
+            fail_locked("fingerprint_file_missing");
+            return ExportStep::Idle;
+        }
+
+        if (probed_inventory_.lock() != day) {
+            probed_hashes_.clear();
+            probed_inventory_ = day;
+        }
+        if (fingerprint_index_ < probed_hashes_.size()) {
+            fingerprint_ += night_file_digest(entry.path, probed_hashes_[fingerprint_index_].data());
+            ++fingerprint_index_;
+            return ExportStep::Working;
+        }
+
+        current_file_.configure(*stream_port_, entry.path, directory, name, "",
+                                entry.info.size, entry.info.mtime, StorageExportStateWriteMode::Replace, false);
+        phase_ = WorkPhase::OpenLocal;
+        return ExportStep::Working;
+    }
+
+    const int n = snprintf(submission_key_, sizeof(submission_key_), "%016llx/%s",
+                           static_cast<unsigned long long>(fingerprint_), aircannect_version());
+    if (n <= 0 || size_t(n) >= sizeof(submission_key_)) {
+        fail_locked("submission_key_invalid");
+        return ExportStep::Idle;
+    }
+
+    if (!strcmp(day->rejected_submission(), submission_key_)) {
+        if (!followup_active_) export_planner_.skip_active_datalog_day();
+        if (!remember_rejected_day_locked()) {
+            fail_locked("rejection_day_missing");
+            return ExportStep::Idle;
+        }
+        first_submission_file_ = {};
+        submission_day_[0] = submission_key_[0] = pending_rebuild_day_[0] = 0;
+        if (followup_active_) reset_import_batch_locked();
+        else phase_ = WorkPhase::NextFile;
+        return ExportStep::Working;
+    }
+
+    const auto first = first_submission_file_;
+    first_submission_file_ = {};
+    if (!*first.path) {
+        phase_ = WorkPhase::NextFile;
+        return ExportStep::Working;
+    }
+    return plan_file_locked(first) ? ExportStep::Working : ExportStep::Idle;
+}
+
+ExportStep SleepHqSyncEngine::step_write_rejection_locked() {
+    const auto io = state_io_.poll();
+    if (io == StorageFileClientResult::Waiting) return ExportStep::Waiting;
+    if (io == StorageFileClientResult::Error) {
+        fail_locked(state_io_.error());
+        return ExportStep::Idle;
+    }
+    if (io == StorageFileClientResult::Ready && !pending_state_bytes_) {
+        // The former success marker must no longer hide this day's state.
+        state_io_.reset();
+        discarded_done_ = true;
+    } else if (io == StorageFileClientResult::Ready) {
+        if (!begin_inflight_remove_locked(InflightRemoveAction::Fail, "import_failed")) {
+            fail_locked("inflight_remove_prepare_failed");
+            return ExportStep::Idle;
+        }
+        return ExportStep::Working;
+    }
+
+    StorageDayReceipt receipt;
+    copy_cstr(receipt.day, sizeof(receipt.day), submission_day_);
+    receipt.part = ReceiptPart::State;
+    receipt.flat = true;
+    const auto &day = inventory_session_.datalog_day();
+    if (!day || strcmp(day->loaded_datalog_day(), submission_day_) ||
+        !receipt.path(state_dir_, pending_state_path_, sizeof(pending_state_path_))) {
+        fail_locked("rejection_path_invalid");
+        return ExportStep::Idle;
+    }
+
+    if (!discarded_done_ && day->datalog_day_done(submission_day_)) {
+        receipt.part = ReceiptPart::Done;
+        char key[AC_STORAGE_PATH_MAX], path[AC_STORAGE_PATH_MAX];
+        if (!receipt.path(state_dir_, key, sizeof(key)) || !day->receipt_path(key, path, sizeof(path))) {
+            fail_locked("rejection_path_invalid");
+            return ExportStep::Idle;
+        }
+
+        const auto admission = state_io_.request_remove(path, next_storage_generation_locked());
+        if (admission == OperationAdmission::Busy) return ExportStep::Waiting;
+        if (admission != OperationAdmission::Accepted) {
+            fail_locked("done_remove_failed");
+            return ExportStep::Idle;
+        }
+        return ExportStep::Waiting;
+    }
+
+    JsonDocument details;
+    details["date"] = submission_day_;
+    details["import_id"] = status_.import_id;
+    details["status"] = status_.import_status;
+    details["failed_reason"] = JsonString(rejection_reason_.c_str(), true);
+    const char *separator = strchr(submission_key_, '/');
+    if (!separator) {
+        fail_locked("submission_key_invalid");
+        return ExportStep::Idle;
+    }
+    details["fingerprint"] = JsonString(submission_key_, size_t(separator - submission_key_));
+    details["firmware"] = separator + 1;
+
+    const size_t json_size = measureJson(details);
+    const size_t prefix_size = strlen("failed\t") + strlen(submission_key_) + 1;
+    auto header = LargeByteBuffer::allocate(prefix_size + json_size + 2);
+    if (!header || details.overflowed()) {
+        fail_locked("rejection_alloc");
+        return ExportStep::Idle;
+    }
+
+    auto *text = reinterpret_cast<char *>(header->data());
+    snprintf(text, prefix_size + 1, "failed\t%s\n", submission_key_);
+    if (serializeJson(details, text + prefix_size, json_size) != json_size) {
+        fail_locked("rejection_encode_failed");
+        return ExportStep::Idle;
+    }
+    text[prefix_size + json_size] = '\n';
+    text[prefix_size + json_size + 1] = 0;
+
+    StorageExportStateBatch confirmed;
+    pending_state_bytes_ = confirmed.build_file(*day, pending_state_path_, text);
+    if (!pending_state_bytes_) {
+        fail_locked("rejection_alloc");
+        return ExportStep::Idle;
+    }
+    const auto admission = inventory_session_.replace_receipt(
+        state_io_, pending_state_path_, pending_state_bytes_, next_storage_generation_locked());
+    if (admission == OperationAdmission::Busy) return ExportStep::Waiting;
+    if (admission != OperationAdmission::Accepted) {
+        fail_locked("rejection_write_failed");
+        return ExportStep::Idle;
+    }
+    return ExportStep::Waiting;
 }
 
 bool SleepHqSyncEngine::build_inflight_path_locked(char *out,
@@ -1588,6 +1794,18 @@ bool SleepHqSyncEngine::defer_current_file_locked() {
 }
 
 bool SleepHqSyncEngine::next_deferred_file_locked() {
+    if (!oximetry_source_ && !status_.import_id && *submission_day_ && !*submission_key_) {
+        copy_cstr(first_submission_file_.datalog_day, sizeof(first_submission_file_.datalog_day),
+                  submission_day_);
+        fingerprint_index_ = 0;
+        fingerprint_ = 0;
+        if (!queue_datalog_day_load_locked(submission_day_, WorkPhase::FingerprintDay)) {
+            fail_locked("fingerprint_inventory_missing");
+            return false;
+        }
+        return true;
+    }
+
     StorageExportPlannerItem item;
     char error[AC_SLEEPHQ_ERROR_MAX] = {};
     const StorageExportPlannerResult metadata = oximetry_source_ ? StorageExportPlannerResult::Done
@@ -1670,12 +1888,17 @@ bool SleepHqSyncEngine::build_inflight_bytes_locked(InflightPhase phase) {
         ? pending_rebuild_day_
         : "-";
     const char *done_day = pending_done_day_[0] ? pending_done_day_ : "-";
-    char header[128] = {};
+    const bool with_submission = !oximetry_source_ && *submission_key_;
+    char submission[sizeof(submission_day_) + sizeof(submission_key_) + 2]{};
+    if (with_submission) snprintf(submission, sizeof(submission), "\t%s\t%s", submission_day_, submission_key_);
+
+    char header[256] = {};
     const int header_length = snprintf(
-        header, sizeof(header), "%s\t%lu\t%lu\t%s\t%s\t%s\n", oximetry_source_ ? "v3" : "v2",
+        header, sizeof(header), "%s\t%lu\t%lu\t%s\t%s\t%s%s\n",
+        oximetry_source_ ? "v3" : with_submission ? "v4" : "v2",
         static_cast<unsigned long>(status_.team_id),
         static_cast<unsigned long>(status_.import_id),
-        inflight_phase_name(phase), rebuild_day, done_day);
+        inflight_phase_name(phase), rebuild_day, done_day, submission);
     if (header_length <= 0 ||
         static_cast<size_t>(header_length) >= sizeof(header)) {
         return false;
@@ -1879,9 +2102,18 @@ bool SleepHqSyncEngine::parse_inflight_line_locked(char *line) {
         char *phase_text = strtok_r(nullptr, "\t", &save);
         char *rebuild_day = strtok_r(nullptr, "\t", &save);
         char *done_day = strtok_r(nullptr, "\t", &save);
+        const bool has_submission = version && !strcmp(version, "v4") && !oximetry_source_;
+        if (has_submission) {
+            const char *day = strtok_r(nullptr, "\t", &save);
+            const char *key = strtok_r(nullptr, "\t", &save);
+            if (!storage_export_is_datalog_day_name(day) || !StorageDayReceipt::valid_submission_key(key))
+                return false;
+            copy_cstr(submission_day_, sizeof(submission_day_), day);
+            copy_cstr(submission_key_, sizeof(submission_key_), key);
+        }
         if (!version || !team_text || !import_text || !phase_text ||
             !rebuild_day || !done_day || strtok_r(nullptr, "\t", &save) ||
-            (strcmp(version, "v2") && (!oximetry_source_ || strcmp(version, "v3")))) {
+            (!has_submission && strcmp(version, "v2") && (!oximetry_source_ || strcmp(version, "v3")))) {
             return false;
         }
 
@@ -1994,7 +2226,8 @@ ExportStep SleepHqSyncEngine::step_load_inflight_locked() {
         }
         if (read.state != PreparedByteReadState::Data ||
             read.bytes != wanted) {
-            inflight_parse_failed_ = true;
+            fail_locked("inflight_read_failed");
+            return ExportStep::Idle;
         }
 
         for (size_t i = 0; i < read.bytes && !inflight_parse_failed_; ++i) {
@@ -2037,6 +2270,7 @@ ExportStep SleepHqSyncEngine::step_load_inflight_locked() {
         Log::logf(CAT_EXPORT, LOG_WARN,
                   "[SLEEPHQ] discarded incompatible inflight state\n");
         clear_staged_locked();
+        submission_day_[0] = submission_key_[0] = 0;
         status_.import_id = 0;
         pending_rebuild_day_[0] = '\0';
         pending_done_day_[0] = '\0';
@@ -2145,6 +2379,7 @@ ExportStep SleepHqSyncEngine::step_validate_staged_locked() {
             fail_locked("state_batch_failed");
             return ExportStep::Idle;
         }
+        check_rejected_receipt_ = *submission_day_;
         phase_ = WorkPhase::FlushState;
         return ExportStep::Working;
     }
@@ -2242,7 +2477,7 @@ void SleepHqSyncEngine::continue_after_state_flush_locked() {
 }
 
 ExportStep SleepHqSyncEngine::step_flush_state_locked() {
-    if (state_batch_.empty()) {
+    if (state_batch_.empty() && !check_rejected_receipt_ && !pending_state_bytes_) {
         continue_after_state_flush_locked();
         return phase_ == WorkPhase::RemoveInflight ? ExportStep::Waiting
                                                    : ExportStep::Working;
@@ -2262,12 +2497,22 @@ ExportStep SleepHqSyncEngine::step_flush_state_locked() {
         state_batch_.erase_state_path(pending_state_path_);
         pending_state_path_[0] = '\0';
         pending_state_bytes_.reset();
-        if (state_batch_.empty()) continue_after_state_flush_locked();
+        if (state_batch_.empty() && !check_rejected_receipt_) continue_after_state_flush_locked();
         return phase_ == WorkPhase::RemoveInflight ? ExportStep::Waiting
                                                    : ExportStep::Working;
     }
 
-    const char *state_path = state_batch_.first_state_path();
+    StorageDayReceipt day_receipt;
+    copy_cstr(day_receipt.day, sizeof(day_receipt.day), submission_day_);
+    day_receipt.part = ReceiptPart::State;
+    day_receipt.flat = true;
+    char day_key[AC_STORAGE_PATH_MAX]{};
+    if (check_rejected_receipt_ && !day_receipt.path(state_dir_, day_key, sizeof(day_key))) {
+        fail_locked("state_path_missing");
+        return ExportStep::Idle;
+    }
+
+    const char *state_path = state_batch_.empty() ? day_key : state_batch_.first_state_path();
     if (!state_path || !state_path[0]) {
         fail_locked("state_path_missing");
         return ExportStep::Idle;
@@ -2287,8 +2532,17 @@ ExportStep SleepHqSyncEngine::step_flush_state_locked() {
         return ExportStep::Working;
     }
 
+    const bool clear_result_only = state_batch_.empty();
+    if (clear_result_only && !*inventory_session_.datalog_day()->rejected_submission()) {
+        check_rejected_receipt_ = false;
+        continue_after_state_flush_locked();
+        return ExportStep::Working;
+    }
+
     copy_cstr(pending_state_path_, sizeof(pending_state_path_), state_path);
-    pending_state_bytes_ = state_batch_.build_file(*inventory, state_path);
+    // A changed night can now be empty. Clear the old rejection even when the
+    // successful import has only root files and contributed no detail receipts.
+    pending_state_bytes_ = state_batch_.build_file(*inventory, state_path, clear_result_only ? "# complete\n" : "");
     if (!pending_state_bytes_) {
         fail_locked("state_file_build_failed");
         return ExportStep::Idle;
@@ -2302,6 +2556,7 @@ ExportStep SleepHqSyncEngine::step_flush_state_locked() {
         fail_locked("state_write_rejected");
         return ExportStep::Idle;
     }
+    if (!strcmp(day_key, state_path)) check_rejected_receipt_ = false;
     return ExportStep::Waiting;
 }
 
@@ -2586,14 +2841,13 @@ bool SleepHqSyncEngine::resolve_pending_datalog_day_locked(
         return false;
     }
 
-    const uint32_t date = strtoul(pending_remote_day_, nullptr, 10);
-    if (!oximetry_source_ && std::find(rejected_days_.begin(), rejected_days_.end(),
-                                       date) != rejected_days_.end()) {
-        export_planner_.skip_pending_datalog_day();
+    const auto &inventory = inventory_session_.datalog_day();
+    if (!oximetry_source_ && inventory && !strcmp(inventory->loaded_datalog_day(), pending_remote_day_) &&
+        *inventory->rejected_submission()) {
         pending_remote_day_[0] = 0;
         pending_remote_day_local_complete_ = false;
         phase_ = WorkPhase::NextFile;
-        return true;
+        return export_planner_.resolve_datalog_day_decision(true, error, error_size);
     }
 
     if (!remote_reconcile_enabled_) {
@@ -2801,6 +3055,8 @@ bool SleepHqSyncEngine::phase_has_blocking_io(WorkPhase phase) {
         case WorkPhase::LoadInventory:
         case WorkPhase::LoadDatalogDay:
         case WorkPhase::LoadInflight:
+        case WorkPhase::FingerprintDay:
+        case WorkPhase::WriteRejection:
         case WorkPhase::VerifyDayFiles:
         case WorkPhase::NextFile:
         case WorkPhase::ReadRebuildMarker:
@@ -3135,6 +3391,8 @@ void SleepHqSyncEngine::execute_blocking_phase(WorkPhase phase,
         case WorkPhase::LoadInventory:
         case WorkPhase::LoadDatalogDay:
         case WorkPhase::LoadInflight:
+        case WorkPhase::FingerprintDay:
+        case WorkPhase::WriteRejection:
         case WorkPhase::VerifyDayFiles:
         case WorkPhase::NextFile:
         case WorkPhase::ReadRebuildMarker:
@@ -3340,6 +3598,7 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
                 (!pending_remote_day_local_complete_ || *current_datalog_day_filter_)) {
                 clear_remote_files_locked();
                 snprintf(remote_file_prefix_, sizeof(remote_file_prefix_), "./DATALOG/%s/", pending_remote_day_);
+                probed_hashes_.clear();
                 probed_inventory_ = inventory_session_.datalog_day();
                 phase_ = WorkPhase::FetchRemoteFiles;
                 return ExportStep::Working;
@@ -3376,11 +3635,26 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
                 phase_ = WorkPhase::NextFile;
                 return ExportStep::Working;
             }
-            phase_ = (validating_staged_hash_ || *pending_remote_day_) ? WorkPhase::HashLocalFile
-                                             : WorkPhase::ResolveRemoteFile;
+            phase_ = validating_staged_hash_ || *pending_remote_day_ || *first_submission_file_.datalog_day
+                ? WorkPhase::HashLocalFile : WorkPhase::ResolveRemoteFile;
             return ExportStep::Working;
 
         case WorkPhase::HashLocalFile:
+            if (*first_submission_file_.datalog_day) {
+                FileHash hash{};
+                copy_cstr(hash.data(), hash.size(), result.content_hash);
+                try {
+                    probed_hashes_.push_back(hash);
+                } catch (const std::bad_alloc &) {
+                    fail_locked("fingerprint_alloc");
+                    return ExportStep::Idle;
+                }
+                fingerprint_ += night_file_digest(current_file_.state().path, result.content_hash);
+                ++fingerprint_index_;
+                clear_current_file_locked();
+                phase_ = WorkPhase::FingerprintDay;
+                return ExportStep::Working;
+            }
             if (validating_staged_hash_) {
                 accept_staged_hash_locked(result.content_hash);
                 return ExportStep::Working;
@@ -3521,10 +3795,31 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
                     phase_ = WorkPhase::ValidateStaged;
                     return ExportStep::Working;
                 case SleepHqImportStatusKind::Failure:
+                    if (!oximetry_source_ && !*submission_key_ && identify_submission_day_locked()) {
+                        // A v2 journal identifies submitted files but did not record firmware.
+                        uint64_t digest = 0;
+                        for (size_t i = 0; i < staged_count_; ++i) {
+                            char day[9]{};
+                            if (storage_export_datalog_day_from_descendant(staged_[i].path, day, sizeof(day)))
+                                digest += night_file_digest(staged_[i].path, staged_[i].content_hash);
+                        }
+                        snprintf(submission_key_, sizeof(submission_key_), "%016llx/unknown-v2",
+                                 static_cast<unsigned long long>(digest));
+                    }
+
+                    if (*submission_key_) {
+                        pending_state_bytes_.reset();
+                        rejection_reason_ = std::move(result.import.failed_reason);
+                        if (!queue_datalog_day_load_locked(submission_day_, WorkPhase::WriteRejection)) {
+                            fail_locked("rejection_inventory_missing");
+                            return ExportStep::Idle;
+                        }
+                        return ExportStep::Working;
+                    }
                     if (!begin_inflight_remove_locked(
                             InflightRemoveAction::Fail,
-                            result.import.failed_reason[0]
-                                ? result.import.failed_reason
+                            !result.import.failed_reason.empty()
+                                ? result.import.failed_reason.c_str()
                                 : "import_failed")) {
                         fail_locked("inflight_remove_prepare_failed");
                         return ExportStep::Idle;
@@ -3560,6 +3855,8 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
         case WorkPhase::LoadInventory:
         case WorkPhase::LoadDatalogDay:
         case WorkPhase::LoadInflight:
+        case WorkPhase::FingerprintDay:
+        case WorkPhase::WriteRejection:
         case WorkPhase::VerifyDayFiles:
         case WorkPhase::NextFile:
         case WorkPhase::ReadRebuildMarker:
@@ -3606,6 +3903,10 @@ ExportStep SleepHqSyncEngine::step_work_phase_locked() {
         case WorkPhase::ProcessImport:
         case WorkPhase::FetchImport:
             return ExportStep::Waiting;
+        case WorkPhase::FingerprintDay:
+            return step_fingerprint_day_locked();
+        case WorkPhase::WriteRejection:
+            return step_write_rejection_locked();
         case WorkPhase::VerifyDayFiles:
             return step_verify_day_files_locked();
         case WorkPhase::NextFile:

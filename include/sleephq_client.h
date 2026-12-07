@@ -4,8 +4,10 @@
 #include <esp_http_client.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string>
 
 #include "background_operation_control.h"
+#include "large_allocator.h"
 #include "large_text_buffer.h"
 #include "sleephq_protocol.h"
 #if AC_STACK_PROFILE_ENABLED
@@ -28,9 +30,11 @@ struct SleepHqConfig {
 };
 
 struct SleepHqImportInfo {
+    using Text = std::basic_string<char, std::char_traits<char>, LargeAllocator<char>>;
+
     uint32_t id = 0;
     char status[AC_SLEEPHQ_STATUS_MAX] = {};
-    char failed_reason[AC_SLEEPHQ_ERROR_MAX] = {};
+    Text failed_reason;
     bool accepts_files = false;
 };
 

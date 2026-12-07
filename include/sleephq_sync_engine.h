@@ -143,6 +143,8 @@ private:
         NextFile,
         ResolveDatalogDay,
         VerifyDayFiles,
+        FingerprintDay,
+        WriteRejection,
         ReadRebuildMarker,
         CreateImport,
         OpenLocal,
@@ -262,7 +264,10 @@ private:
                                      size_t error_out_size);
     bool queue_datalog_day_load_locked(const char *day,
                                        WorkPhase resume_phase);
+    bool identify_submission_day_locked();
     bool remember_rejected_day_locked();
+    ExportStep step_fingerprint_day_locked();
+    ExportStep step_write_rejection_locked();
     void reset_import_batch_locked();
     void complete_import_batch_reset_locked();
     ExportStep finish_import_or_sync_locked();
@@ -443,6 +448,14 @@ private:
 
     // day/state tracking
     char pending_rebuild_day_[9] = {};
+    StorageExportPlannerItem first_submission_file_{};
+    size_t fingerprint_index_ = 0;
+    uint64_t fingerprint_ = 0;
+    char submission_day_[9]{};
+    char submission_key_[StorageDayReceipt::SubmissionKeySize]{};
+    SleepHqImportInfo::Text rejection_reason_;
+    bool discarded_done_ = false;
+    bool check_rejected_receipt_ = false;
     char pending_done_day_[9] = {};
     char pending_remote_day_[9] = {};
     bool pending_remote_day_local_complete_ = false;

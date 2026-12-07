@@ -128,11 +128,12 @@ const char *StorageExportStateBatch::first_state_path() const {
 
 std::shared_ptr<const LargeByteBuffer> StorageExportStateBatch::build_file(
     const StorageExportInventoryView &inventory,
-    const char *state_path) const {
+    const char *state_path, const char *header) const {
     if (!state_path || !state_path[0]) return {};
 
     char line[AC_STORAGE_PATH_MAX + 64] = {};
-    size_t total = 0;
+    const size_t header_size = strlen(header);
+    size_t total = header_size;
     size_t line_length = 0;
     for (size_t i = 0; i < inventory.source_size(); ++i) {
         StorageExportInventoryEntryView entry;
@@ -176,7 +177,8 @@ std::shared_ptr<const LargeByteBuffer> StorageExportStateBatch::build_file(
     std::unique_ptr<LargeByteBuffer> bytes = LargeByteBuffer::allocate(total);
     if (!bytes) return {};
 
-    size_t offset = 0;
+    memcpy(bytes->data(), header, header_size);
+    size_t offset = header_size;
     for (size_t i = 0; i < inventory.source_size(); ++i) {
         StorageExportInventoryEntryView entry;
         if (!inventory.entry(i, entry)) continue;

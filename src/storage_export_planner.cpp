@@ -341,6 +341,14 @@ bool StorageExportPlanner::pending_datalog_day_decision(
     return true;
 }
 
+void StorageExportPlanner::skip_active_datalog_day() {
+    if (!day_active_) return;
+    day_active_ = false;
+    day_name_[0] = 0;
+    --datalog_days_started_;
+    release_datalog_day_inventory();
+}
+
 void StorageExportPlanner::skip_pending_datalog_day(bool verified) {
     if (!day_decision_pending_) return;
 

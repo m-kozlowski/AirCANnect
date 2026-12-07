@@ -70,6 +70,8 @@ public:
     const char *state_dir() const override { return state_dir_; }
     const char *next_oximetry_source(size_t &cursor) const;
     uint64_t day_revision(const char *day) const;
+    bool day_state_read_failed() const { return day_state_read_failed_; }
+    const char *rejected_submission() const { return rejected_submission_; }
     bool receipt_path(const char *logical, char *out, size_t capacity) const;
 
 private:
@@ -127,6 +129,8 @@ private:
     uint32_t generation_ = 0;
     StorageExportInventoryKind kind_ = StorageExportInventoryKind::Catalog;
     bool oximetry_ = false;
+    bool day_state_read_failed_ = false;
+    char rejected_submission_[StorageDayReceipt::SubmissionKeySize] = {};
     char loaded_datalog_day_[9] = {};
     char state_dir_[AC_STORAGE_PATH_MAX] = {};
 };

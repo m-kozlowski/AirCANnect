@@ -56,6 +56,9 @@ bool storage_export_datalog_day_from_descendant(const char *path,
 enum class ReceiptPart : uint8_t { Directory, State, Done };
 
 struct StorageDayReceipt {
+    static constexpr size_t SubmissionKeySize = 96;
+    static bool valid_submission_key(const char *key);
+
     char day[9]{};
     ReceiptPart part = ReceiptPart::Directory;
     bool flat = false;

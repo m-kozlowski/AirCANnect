@@ -546,7 +546,8 @@
       if (!when && !seen) return "--";
       const parts = [when || i18n.message("storage.completed")];
       if (data.rejected_days) {
-        parts.push(i18n.message("storage.rejected_days", {count: data.rejected_days, day: String(data.first_rejected_day)}));
+        const day = String(data.first_rejected_day).replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3");
+        parts.push(i18n.message("storage.rejected_days", {count: data.rejected_days, day}));
       }
       if (failed) {
         parts.push(i18n.message("storage.failed_files", {count: failed}));
