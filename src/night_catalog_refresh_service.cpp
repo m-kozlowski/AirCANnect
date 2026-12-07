@@ -1336,7 +1336,8 @@ void include_night_directories(StorageScanRoot *roots, const NightCatalog &catal
     const auto *files = night ? catalog.files(*night, count) : nullptr;
     for (size_t i = 0; files && i < count; ++i) {
         EdfInventoryEntry source;
-        if (!edf_inventory_describe_path(catalog.path(files[i]), source)) continue;
+        if (!edf_inventory_describe_path(catalog.path(files[i]), source) || !source.sleep_day[0]) continue;
+
         auto pos = std::lower_bound(days->begin(), days->end(), source.sleep_day);
         if (pos == days->end() || *pos != source.sleep_day) days->emplace(pos, source.sleep_day);
     }
