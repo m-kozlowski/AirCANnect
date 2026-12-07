@@ -1,4 +1,7 @@
 {
+  "config.search.label": "搜尋設定",
+  "config.search.hint": "群組、標籤或設定鍵",
+  "config.search.empty": "沒有符合的設定",
   "clinical.catalog_changed": "重新整理期間設定目錄已變更",
   "clinical.catalog_unavailable": "設定目錄無法使用",
   "clinical.group.Circuit": "管路",

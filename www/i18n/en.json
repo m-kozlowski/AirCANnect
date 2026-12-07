@@ -1,4 +1,7 @@
 {
+  "config.search.label": "Search settings",
+  "config.search.hint": "Group, label or configuration key",
+  "config.search.empty": "No matching settings",
   "ui.warm.up": "Warm up",
   "ui.warm.up.humidifier": "Warm up the humidifier",
   "ui.stop.warm.up": "Stop humidifier warm-up",
