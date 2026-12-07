@@ -61,7 +61,7 @@ bool file_log_requested_value = false;
 bool file_log_enabled_value = false;
 char syslog_hostname[64] = "aircannect";
 
-void format_file_log_timestamp(int64_t epoch_ms, char *out, size_t out_size);
+bool format_event_timestamp(int64_t epoch_ms, char *out, size_t out_size);
 
 int syslog_severity(log_level_t level) {
     switch (level) {
@@ -207,7 +207,16 @@ void enqueue_file_log_record(const LogRecord &record) {
     if (!file_log_enabled_value) return;
 
     char timestamp[FILE_LOG_TIMESTAMP_BYTES + 1] = {};
-    format_file_log_timestamp(record.epoch_ms, timestamp, sizeof(timestamp));
+    if (!format_event_timestamp(record.epoch_ms, timestamp, sizeof(timestamp))) {
+        const uint64_t uptime_ms =
+            static_cast<uint64_t>(esp_timer_get_time()) / 1000;
+        char relative[FILE_LOG_TIMESTAMP_BYTES + 1] = {};
+        snprintf(relative, sizeof(relative), "[boot +%03llu.%03us]",
+                 static_cast<unsigned long long>(uptime_ms / 1000),
+                 static_cast<unsigned>(uptime_ms % 1000));
+        snprintf(timestamp, sizeof(timestamp), "%-*s",
+                 static_cast<int>(FILE_LOG_TIMESTAMP_BYTES), relative);
+    }
 
     char line[FILE_LOG_LINE_MAX] = {};
     const int line_length = snprintf(line,
@@ -265,12 +274,15 @@ void unlock_log() {
 
 bool send_syslog_record(const LogRecord &record, IPAddress address,
                         uint16_t port, const char *hostname) {
-    char payload[AC_LOG_LINE_MAX + 96];
+    char timestamp[FILE_LOG_TIMESTAMP_BYTES + 1] = {};
+    const bool dated = format_event_timestamp(record.epoch_ms, timestamp, sizeof(timestamp));
+
+    char payload[AC_LOG_LINE_MAX + sizeof(syslog_hostname) + sizeof(timestamp) + 32];
     const int facility_local0 = 16;
     const int pri = facility_local0 * 8 + syslog_severity(record.level);
     snprintf(payload, sizeof(payload),
-             "<%d>1 - %s aircannect - - - - %s",
-             pri,
+             "<%d>1 %s %s aircannect - - - - %s",
+             pri, dated ? timestamp : "-",
              hostname,
              record.text);
 
@@ -289,8 +301,7 @@ bool send_syslog_record(const LogRecord &record, IPAddress address,
     return true;
 }
 
-void format_file_log_timestamp(int64_t epoch_ms, char *out, size_t out_size) {
-    if (!out || out_size == 0) return;
+bool format_event_timestamp(int64_t epoch_ms, char *out, size_t out_size) {
     out[0] = 0;
 
     const int64_t seconds_part = epoch_ms / 1000;
@@ -302,15 +313,7 @@ void format_file_log_timestamp(int64_t epoch_ms, char *out, size_t out_size) {
     // Use the same valid-clock floor as TimeSyncService, regardless of source.
     if (seconds_part < 1609459200LL ||
         !localtime_r(&seconds, &local) || !gmtime_r(&seconds, &utc)) {
-        const uint64_t uptime_ms =
-            static_cast<uint64_t>(esp_timer_get_time()) / 1000;
-        char relative[FILE_LOG_TIMESTAMP_BYTES + 1] = {};
-        snprintf(relative, sizeof(relative), "[boot +%03llu.%03us]",
-                 static_cast<unsigned long long>(uptime_ms / 1000),
-                 static_cast<unsigned>(uptime_ms % 1000));
-        snprintf(out, out_size, "%-*s",
-                 static_cast<int>(FILE_LOG_TIMESTAMP_BYTES), relative);
-        return;
+        return false;
     }
 
     const int64_t local_seconds =
@@ -345,6 +348,7 @@ void format_file_log_timestamp(int64_t epoch_ms, char *out, size_t out_size) {
              offset_sign,
              offset_abs / 60,
              offset_abs % 60);
+    return true;
 }
 
 }  // namespace
