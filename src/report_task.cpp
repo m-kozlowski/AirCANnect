@@ -3456,6 +3456,10 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
 
         const ReportEngineStatus engine_status = engine.status();
         next.foreground_active = engine_status.foreground_active || period_running;
+
+        const bool refresh_work_ready = (pending_refresh.valid() || source_change_count != 0) &&
+            (!pending_refresh.valid() || deadline_due(last_step_ms, catalog_refresh_retry_at_ms));
+
         next.background_active =
             date_repair.active() || period_running || rebuild_started || engine_status.queued > 0 ||
             catalog_store.active() ||
@@ -3463,10 +3467,10 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
             store_catalog_loader.status().active() ||
             catalog_refresh.active() || summary_acquisition.active() ||
             spool_availability_probe.status().active() ||
-            pending_catalog_save != nullptr || pending_refresh.valid() ||
+            pending_catalog_save != nullptr || refresh_work_ready ||
             post_therapy_build.valid() ||
             rollover_session.raw_segment_start_ms != 0 ||
-            source_change_count != 0 || pending_source_changes ||
+            pending_source_changes ||
             pending_catalog_save_source_change;
 
         if (!initialized) {
@@ -5370,6 +5374,13 @@ bool ReportTask::step(uint32_t now_ms, size_t record_budget) {
                         runtime.refresh_conflict_attempt = 0;
                     }
                 }
+            } else if (status.scan_rejected) {
+                if (runtime.refresh_source_change) {
+                    runtime.consume_source_change_coverage(runtime.refresh_source_change_covered);
+                    runtime.refresh_source_change_covered = {};
+                }
+                runtime.catalog_refresh_retry_at_ms = 0;
+                runtime.catalog_refresh_retry_attempt = 0;
             } else if (runtime.refresh_source_change) {
                 if (!runtime.pending_refresh.valid()) {
                     runtime.pending_refresh.generation = runtime.refresh_generation;

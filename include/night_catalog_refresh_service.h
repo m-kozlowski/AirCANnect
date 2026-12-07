@@ -48,6 +48,7 @@ struct NightCatalogRefreshStatus {
     uint32_t preserved_nights = 0;
     uint32_t warnings = 0;
     bool retryable = false;
+    bool scan_rejected = false;
     char current_path[AC_STORAGE_PATH_MAX] = {};
     char warning[AC_STORAGE_ERROR_MAX] = {};
     char error[AC_STORAGE_ERROR_MAX] = {};
@@ -131,6 +132,7 @@ private:
     void reset_transient();
     bool poll_cancel();
     void fail(const char *error, bool retryable = false);
+    bool accept_scan(const StorageScanCompletion &completion);
 
     StorageScanPort *scan_port_ = nullptr;
     StorageReadPort *read_port_ = nullptr;

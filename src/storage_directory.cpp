@@ -4,6 +4,7 @@
 #include <cstring>
 #include <ff.h>
 
+#include "debug_log.h"
 #include "large_object.h"
 #include "storage_internal.h"
 
@@ -99,6 +100,8 @@ DirectoryRead StorageDirectory::next(StorageDirChild *out) {
     } while (!strcmp(entry.fname, ".") || !strcmp(entry.fname, ".."));
 
     if (strlen(entry.fname) >= sizeof(StorageDirChild::name)) {
+        Log::logf(CAT_STORAGE, LOG_WARN, "directory name too long parent='%s' child='%s'\n",
+                  state_->path + 2, entry.fname);
         Storage::log_io_error("readdir", state_->path + 2, ENAMETOOLONG);
         errno = ENAMETOOLONG;
         return DirectoryRead::Error;

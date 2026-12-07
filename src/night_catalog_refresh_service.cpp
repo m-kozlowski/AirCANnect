@@ -1312,6 +1312,16 @@ bool NightCatalogRefreshService::poll_cancel() {
     return true;
 }
 
+bool NightCatalogRefreshService::accept_scan(const StorageScanCompletion &completion) {
+    if (completion.outcome.disposition == OperationDisposition::Succeeded &&
+        completion.snapshot && completion.snapshot->generation() == status_.generation) return true;
+
+    const bool rejected = completion.outcome.disposition == OperationDisposition::Failed;
+    fail(completion.error[0] ? completion.error : "night_catalog_scan_failed", !rejected);
+    status_.scan_rejected = rejected;
+    return false;
+}
+
 void NightCatalogRefreshService::fail(const char *error, bool retryable) {
     if (!runtime_) return;
 
@@ -2973,11 +2983,7 @@ bool NightCatalogRefreshService::poll() {
                 if (!scan_port_->take_completion(runtime_->scan_ticket, completion)) return false;
 
                 runtime_->scan_ticket = {};
-                if (completion.outcome.disposition != OperationDisposition::Succeeded ||
-                    !completion.snapshot || completion.snapshot->generation() != status_.generation) {
-                    fail(completion.error[0] ? completion.error : "night_catalog_scan_failed", true);
-                    return true;
-                }
+                if (!accept_scan(completion)) return true;
                 runtime_->archive_listing = std::move(completion.snapshot);
             } else if (!runtime_->archive_listing && (!runtime_->replay_listing || !runtime_->disk_listing)) {
                 fail("night_catalog_listing_invalidated", true);
@@ -3303,11 +3309,7 @@ bool NightCatalogRefreshService::poll() {
                 StorageScanCompletion completion;
                 if (!scan_port_->take_completion(runtime_->scan_ticket, completion)) return false;
                 runtime_->scan_ticket = {};
-                if (completion.outcome.disposition != OperationDisposition::Succeeded ||
-                    !completion.snapshot || completion.snapshot->generation() != status_.generation) {
-                    fail(completion.error[0] ? completion.error : "night_catalog_scan_failed", true);
-                    return true;
-                }
+                if (!accept_scan(completion)) return true;
                 runtime_->scan = std::move(completion.snapshot);
             }
             try {

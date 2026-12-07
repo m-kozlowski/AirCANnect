@@ -7,6 +7,7 @@
 
 #include <FS.h>
 
+#include "debug_log.h"
 #include "large_object.h"
 #include "memory_manager.h"
 #include "storage_directory.h"
@@ -39,6 +40,7 @@ struct StorageScanService::Job {
 
     bool active = false;
     bool abandoned = false;
+    OperationOutcome failure = OperationOutcome::retry();
     bool include_directories = false;
     StorageScanCommand::Filter filter = nullptr;
     std::shared_ptr<StorageScanVisitor> visitor;
@@ -50,6 +52,16 @@ struct StorageScanService::Job {
     WalkFrame walk[SCAN_MAX_DEPTH];
     size_t walk_depth = 0;
     std::shared_ptr<StorageScanSnapshot> snapshot;
+
+    bool reject_path(const char *&error, const char *reason, const char *parent, const char *child) {
+        failure = OperationOutcome::failed();
+        error = reason;
+        Log::logf(CAT_STORAGE, LOG_WARN,
+                  "[SCAN] %s generation=%lu parent='%s' child='%.*s'\n",
+                  reason, static_cast<unsigned long>(ticket.generation),
+                  parent, static_cast<int>(AC_STORAGE_PATH_MAX), child);
+        return false;
+    }
 };
 
 StorageScanService::~StorageScanService() {
@@ -135,6 +147,9 @@ OperationSubmission StorageScanService::request_scan(
         if (!command.roots[i].path ||
             strlen(command.roots[i].path) >= AC_STORAGE_PATH_MAX ||
             !storage_user_path_valid(command.roots[i].path)) {
+            Log::logf(CAT_STORAGE, LOG_WARN, "[SCAN] invalid root[%u]='%.*s'\n",
+                      static_cast<unsigned>(i), static_cast<int>(AC_STORAGE_PATH_MAX),
+                      command.roots[i].path ? command.roots[i].path : "(null)");
             return OperationSubmission::rejected();
         }
     }
@@ -310,8 +325,7 @@ bool StorageScanService::push_directory_locked(const char *path,
                                                uint8_t root_index,
                                                const char *&error) {
     if (job_->walk_depth >= SCAN_MAX_DEPTH) {
-        error = "scan_depth_exceeded";
-        return false;
+        return job_->reject_path(error, "scan_depth_exceeded", path, "");
     }
 
     Job::WalkFrame &frame = job_->walk[job_->walk_depth];
@@ -344,8 +358,7 @@ bool StorageScanService::start_next_root_locked(const char *&error) {
             if (!*name || *name == '/' || name[strlen(name) - 1] == '/' ||
                 !storage_append_child_path(path, name, child_path, sizeof(child_path)) ||
                 !storage_user_path_valid(child_path)) {
-                error = "scan_child_path_invalid";
-                return false;
+                return job_->reject_path(error, "scan_child_path_invalid", path, name);
             }
             path = child_path;
         } else {
@@ -401,6 +414,7 @@ bool StorageScanService::scan_next_entry_locked(const char *&error) {
     StorageDirChild child;
     const auto result = frame.directory.next(&child);
     if (result == DirectoryRead::Error) {
+        if (errno == ENAMETOOLONG) job_->failure = OperationOutcome::failed();
         error = "scan_directory_read_failed";
         return false;
     }
@@ -421,8 +435,7 @@ bool StorageScanService::scan_next_entry_locked(const char *&error) {
                                    child_path,
                                    sizeof(child_path)) ||
         !storage_user_path_valid(child_path)) {
-        error = "scan_child_path_invalid";
-        return false;
+        return job_->reject_path(error, "scan_child_path_invalid", frame.path, child.name);
     }
 
     const uint64_t modified = child.last_write > 0
@@ -522,7 +535,7 @@ bool StorageScanService::step() {
         return false;
     }
     if (!Storage::mounted()) {
-        finish_locked(OperationOutcome::failed(), "storage_unavailable");
+        finish_locked(OperationOutcome::retry(), "storage_unavailable");
         unlock();
         return true;
     }
@@ -533,7 +546,7 @@ bool StorageScanService::step() {
         const char *error = nullptr;
         if (!scan_next_entry_locked(error)) {
             if (error) {
-                finish_locked(OperationOutcome::failed(), error);
+                finish_locked(job_->failure, error);
             } else {
                 finish_locked(OperationOutcome::succeeded());
             }
