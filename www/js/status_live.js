@@ -558,8 +558,13 @@
       if (statusLoadPromise) return statusLoadPromise;
 
       statusLoadPromise = (async () => {
+        const startSerial = AirCANnect.snapshots.read("status").serial;
         const response = await AirCANnect.http.requestOk("/api/status");
         const data = await response.json();
+
+        const current = AirCANnect.snapshots.read("status");
+        if (current.serial !== startSerial) return current.data;
+
         AirCANnect.snapshots.publish("status", data);
         return data;
       })();
