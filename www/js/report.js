@@ -278,7 +278,8 @@
         if (reportChartIsHidden(key)) return false;
         const definition = definitions.get(key);
         if (!definition) return false;
-        if (reportResult?.oximetryOnly || (oximetryView.source && oximetryChannels.includes(key)))
+        if (onlyOximetryPlots() && !oximetryChannels.includes(key)) return false;
+        if (onlyOximetryPlots() || (oximetryView.source && oximetryChannels.includes(key)))
           return reportSignalTracks(key).length > 0;
         if (definition.type === "events") {
           return !!((reportResult && reportResult.events_available) ||
@@ -531,13 +532,21 @@
         [...reportTrendByDay.values(), ...(reportSummary?.nights || [])];
       const byDay = {};
       for (const night of rows) {
-        if (night.id.startsWith(prefix)) byDay[Number(night.id.slice(-2))] = night;
+        if (!night.id.startsWith(prefix)) continue;
+        const day = Number(night.id.slice(-2));
+        byDay[day] = {
+          id: night.id,
+          duration: night.duration_min,
+          cpap: night.has_sessions ?? (night.sessions ? night.sessions.length > 0 : night.duration_min > 0),
+          oxi: night.has_oximetry ?? Boolean(night.oximetryOnly ||
+            reportSummary?.oximetry?.some(file => file.day === night.id)),
+        };
       }
       const selected = selectedReportNight();
       const selId = selected ? String(selected.id) : "";
 
       const key = JSON.stringify([prefix, i18n.language(), selId,
-        Object.entries(byDay).map(([day, night]) => [day, night.duration_min])]);
+        byDay]);
       if (key === reportCalendarRenderKey) return;
       reportCalendarRenderKey = key;
 
@@ -566,7 +575,13 @@
         if (night) {
           cell.className = "np-day has" +
             (String(night.id) === selId ? " sel" : "");
-          i18n.text(cell, fmtMinutes(night.duration_min), "title");
+          cell.classList.toggle("cpap", night.cpap);
+          cell.classList.toggle("oximetry", night.oxi);
+          const details = [];
+          if (night.cpap) details.push("CPAP");
+          if (night.oxi) details.push(i18n.message("ui.oximetry"));
+          if (night.duration > 0) details.push(fmtMinutes(night.duration));
+          i18n.text(cell, i18n.join(details, " · "), "title");
           cell.onclick = () => pickReportNight(night.id);
         } else {
           cell.className = "np-day";
@@ -604,18 +619,23 @@
     }
 
     function reportSessionPreferences(id) {
-      let scope = "night", hidden = new Set();
+      let scope = "night", hidden = new Set(), oxi = new Set(), hiddenOxi = new Set();
       try {
         if (id && localStorage.getItem(REPORT_SCOPE_KEY + id) === "sessions") scope = "sessions";
         const saved = id && JSON.parse(localStorage.getItem(REPORT_HIDDEN_KEY + id));
         if (Array.isArray(saved)) hidden = new Set(saved);
+        else if (saved) {
+          if (Array.isArray(saved.hidden)) hidden = new Set(saved.hidden);
+          if (Array.isArray(saved.oxi)) oxi = new Set(saved.oxi);
+          if (Array.isArray(saved.hiddenOxi)) hiddenOxi = new Set(saved.hiddenOxi);
+        }
       } catch (_) { /* Browser storage is optional. */ }
-      return {scope, hidden};
+      return {scope, hidden, oxi, hiddenOxi};
     }
 
-    function effectiveHiddenSessions(sessions, saved) {
+    function effectiveHiddenSessions(sessions, saved, allowOxiOnly) {
       const hidden = new Set(sessions.map(s => Number(s.start)).filter(start => saved.has(start)));
-      if (sessions.every(s => hidden.has(Number(s.start)))) hidden.clear();
+      if (!allowOxiOnly && sessions.every(s => hidden.has(Number(s.start)))) hidden.clear();
       return hidden;
     }
 
@@ -623,18 +643,21 @@
       const key = nightId ? REPORT_HIDDEN_KEY + nightId : "";
       if (key !== reportSessionPreferenceKey) {
         reportSessionPreferenceKey = key;
-        ({scope: reportSavedScope, hidden: reportSavedHiddenStarts} = reportSessionPreferences(nightId));
+        ({scope: reportSavedScope, hidden: reportSavedHiddenStarts, oxi: reportSelectedOxi,
+          hiddenOxi: reportHiddenOxi} = reportSessionPreferences(nightId));
       }
       reportSummaryScope = canSelectReportSessions(night) ? reportSavedScope : "night";
-      reportHiddenSessions = effectiveHiddenSessions(night?.sessions || [], reportSavedHiddenStarts);
+      reportHiddenSessions = effectiveHiddenSessions(night?.sessions || [], reportSavedHiddenStarts,
+        selectedOxiRecordings().length > 0);
     }
 
     function saveReportSessionVisibility() {
-      reportSavedHiddenStarts = new Set(reportHiddenSessions);
       try {
-        if (reportHiddenSessions.size) {
-          localStorage.setItem(reportSessionPreferenceKey,
-            JSON.stringify([...reportHiddenSessions]));
+        if (reportSavedHiddenStarts.size || reportSelectedOxi.size || reportHiddenOxi.size) {
+          const hidden = [...reportSavedHiddenStarts];
+          const saved = reportSelectedOxi.size || reportHiddenOxi.size
+            ? {hidden, oxi: [...reportSelectedOxi], hiddenOxi: [...reportHiddenOxi]} : hidden;
+          localStorage.setItem(reportSessionPreferenceKey, JSON.stringify(saved));
         } else {
           localStorage.removeItem(reportSessionPreferenceKey);
         }
@@ -647,42 +670,65 @@
       const container = document.getElementById("reportSessions");
       if (!container) return;
       i18n.text(container, "");
-      if (!Array.isArray(sessions) || !sessions.length) return;
-      const toggleable = sessions.length > 1;
-      sessions.forEach((session) => {
-        const item = document.createElement(toggleable ? "button" : "span");
-        item.className = "report-session";
-        const start = Number(session.start || 0);
+      const recordings = oximetryView.selectors || [];
+      const selectedOxi = new Set(selectedOxiRecordings().map(r => r.key));
+      const choices = sessions.map(session => {
+        const start = Number(session.start);
         const minutes = Number(session.duration_min || 0);
-        const explicitEnd = Number(session.end || 0);
-        const end = explicitEnd > start ? explicitEnd : start + minutes * 60000;
-        i18n.text(item, fmtReportTime(start) + "-" + fmtReportTime(end) +
-          " " + fmtMinutes(minutes));
+        const end = session.end > start ? Number(session.end) : start + minutes * 60000;
+        return {start, end, minutes, selected: !reportHiddenSessions.has(start)};
+      });
+      for (const recording of recordings) {
+        choices.push({...recording, selected: selectedOxi.has(recording.key)});
+      }
+
+      const toggleable = choices.length > 1;
+      for (const choice of choices) {
+        const item = document.createElement(toggleable ? "button" : "span");
+        item.className = "report-session " + (choice.key ? "oximetry" : "cpap");
+        const source = choice.key ? i18n.message("ui.oximetry") : "CPAP";
+        const caption = fmtReportTime(choice.start) + "-" +
+          fmtReportTime(choice.end) + " " + (choice.key
+            ? AirCANnect.format.duration((choice.end - choice.start) / 1000)
+            : fmtMinutes(choice.minutes));
+        i18n.text(item, caption);
+        i18n.text(item, source, "title");
+        i18n.text(item, i18n.join([source, caption], " · "), "aria-label");
+
         if (toggleable) {
           item.type = "button";
-          item.setAttribute("aria-pressed", String(!reportHiddenSessions.has(start)));
+          item.setAttribute("aria-pressed", String(choice.selected));
           item.classList.add("toggle");
-          if (reportHiddenSessions.has(start)) item.classList.add("hidden");
+          item.classList.toggle("hidden", !choice.selected);
           item.onclick = () => {
-            if (reportHiddenSessions.has(start)) {
-              reportHiddenSessions.delete(start);
+            if (choice.selected && choices.filter(c => c.selected).length === 1) return;
+            reportSavedHiddenStarts = new Set(reportHiddenSessions);
+            if (choice.key && reportSummaryScope === "night") {
+              if (choice.selected) reportHiddenOxi.add(choice.key);
+              else reportHiddenOxi.delete(choice.key);
+            } else if (choice.key) {
+              // Materialize the default selection on an oximetry-only night.
+              for (const key of selectedOxi) reportSelectedOxi.add(key);
+              if (choice.selected) reportSelectedOxi.delete(choice.key);
+              else reportSelectedOxi.add(choice.key);
             } else {
-              if (sessions.filter((s) => !reportHiddenSessions.has(Number(s.start))).length <= 1) return;
-              reportHiddenSessions.add(start);
+              if (choice.selected) reportSavedHiddenStarts.add(choice.start);
+              else reportSavedHiddenStarts.delete(choice.start);
             }
+
             saveReportSessionVisibility();
-            renderReportSessions(sessions);
-            renderReportCharts();
-            if (reportSummaryScope === "sessions") {
+            if (!choice.key) {
               cancelReportPeriodRequest();
               reportSelectionResult = null;
-              renderReportSummary();
-              loadReportPeriod(true);
             }
+            if (choice.key || selectedOxi.size) resetReportZoom();
+            renderReportSummary();
+            renderReportCharts();
+            if (!choice.key && reportSummaryScope === "sessions") loadReportPeriod(true);
           };
         }
         container.appendChild(item);
-      });
+      }
     }
 
     function renderReportEventCounts(result) {
@@ -937,9 +983,7 @@
     }
 
     function reportRange() {
-      const ranges = reportVisibleSessionRanges();
-      const showRecordings = !reportHiddenSessions.size && reportSummaryScope !== "sessions";
-      return reportTimeBounds(ranges, showRecordings ? oximetryView.records : null);
+      return reportTimeBounds(selectedSignalRanges());
     }
 
     function reportTimeBounds(sessions, recordings) {
@@ -975,14 +1019,11 @@
         .sort((a, b) => a.start - b.start);
     }
 
-    // Session ranges minus any toggled-off sessions. If every session is
-    // hidden, fall back to all of them so the view is never stranded blank.
+    // An Oxi-only selection has no visible therapy ranges.
     function reportVisibleSessionRanges() {
       const all = reportSessionRanges();
       if (!reportHiddenSessions.size) return all;
-      const visible = all.filter(
-        (range) => !reportHiddenSessions.has(range.start));
-      return visible.length ? visible : all;
+      return all.filter(range => !reportHiddenSessions.has(range.start));
     }
 
     function reportPointRangeIndex(t, ranges) {
@@ -1420,8 +1461,9 @@
         }));
       });
 
-      drawReportEventMarkers(svg, events, start, end, ranges,
-        pad, graphW, graphH);
+      if (events.length && !onlyOximetryPlots()) {
+        drawReportEventMarkers(svg, events, start, end, reportVisibleSessionRanges(), pad, graphW, graphH);
+      }
 
       svg._geom = {pad, graphW, width, height};
       attachReportCursor(svg, pad, graphH);
@@ -2255,7 +2297,7 @@
         if (reportChartIsHidden(key)) return;
         const def = chartByKey.get(key);
         if (!def) return;
-        if (reportResult.oximetryOnly && !reportSignalTracks(key).length) return;
+        if (onlyOximetryPlots() && (!oximetryChannels.includes(key) || !reportSignalTracks(key).length)) return;
         if (def.type === "events") {
           renderReportEventFlags(container, range, sessionRanges, def);
           return;
@@ -2438,10 +2480,46 @@
       oximetryView = {source:"", files:[], options:[], series:{}, night:null};
     }
 
+    function oximetryRecordingKey(file) {
+      return JSON.stringify([file.device, file.source, file.id, file.start]);
+    }
+
+    function selectedOxiRecordings() {
+      const records = oximetryView.selectors || [];
+      const chosen = reportSummaryScope === "night"
+        ? records.filter(r => !reportHiddenOxi.has(r.key))
+        : records.filter(r => reportSelectedOxi.has(r.key));
+      return !chosen.length && reportResult?.oximetryOnly ? records : chosen;
+    }
+
+    function mergeReportRanges(ranges) {
+      const merged = [];
+      for (const range of ranges.sort((a, b) => a.start - b.start)) {
+        const prev = merged.at(-1);
+        if (prev && prev.end >= range.start) prev.end = Math.max(prev.end, range.end);
+        else merged.push({start: range.start, end: range.end});
+      }
+      return merged;
+    }
+
+    function selectedSignalRanges() {
+      return mergeReportRanges([...reportVisibleSessionRanges(), ...selectedOxiRecordings()]);
+    }
+
+    function showingOnlyOximetry() {
+      return reportResult?.oximetryOnly || (reportSummaryScope === "sessions" && onlyOximetryPlots());
+    }
+
+    function onlyOximetryPlots() {
+      return reportResult?.oximetryOnly || (reportResult?.sessions?.length > 0 &&
+        reportHiddenSessions.size === reportResult.sessions.length);
+    }
+
     function sourceRanges(key) {
-      return oximetryView.source && oximetryChannels.includes(key) &&
-        !reportHiddenSessions.size && reportSummaryScope !== "sessions"
-        ? [oximetryView.night] : reportVisibleSessionRanges();
+      if (oximetryView.source && oximetryChannels.includes(key)) {
+        return selectedSignalRanges();
+      }
+      return reportVisibleSessionRanges();
     }
 
     function oximetryFileEnd(file) {
@@ -2630,7 +2708,7 @@
 
     function refreshSourceStatistics(view) {
       if (!view.ready) return;
-      const ranges = reportSummaryScope === "sessions" ? reportVisibleSessionRanges() : [view.night];
+      const ranges = reportSummaryScope === "sessions" ? selectedSignalRanges() : [view.night];
       const key = ranges.map(r => r.start+":"+r.end).join(",");
       if (view.statsKey === key) return;
       view.statsKey = key;
@@ -2788,7 +2866,8 @@
       }
       if (signal.aborted || token !== reportLoadToken) return;
       const options = sa2 && sources.length ? ["",...sources] : sources;
-      const preferred = requested ?? oximetryPreference.get(night.id);
+      const preferred = requested ?? oximetryPreference.get(night.id) ??
+        files.find(f => reportSelectedOxi.has(oximetryRecordingKey(f)))?.device;
       const source = options.includes(preferred) ? preferred : options[0] || "";
       const previous = oximetryView.source;
       const view = {night,source,sa2,files:files.filter(f=>f.device===source),options,records:[],
@@ -2813,14 +2892,27 @@
         reportBaseChartPromises.delete(key);
       }
 
+      const therapy = mergeReportRanges(reportSessionRanges());
+      const recordings = new Map();
       const covered = new Map();
       for (const f of view.files) {
-        const from = Math.max(covered.get(!!f.step) || night.start,f.start,f.noon), to = Math.min(night.end,oximetryFileEnd(f),f.next_noon);
+        const start = Math.max(night.start, f.start, f.noon);
+        const end = Math.min(night.end, oximetryFileEnd(f), f.next_noon);
+        if (start >= end) continue;
+        const key = oximetryRecordingKey(f);
+        const previous = recordings.get(key);
+        recordings.set(key, {key, start: Math.min(start, previous?.start ?? start),
+          end: Math.max(end, previous?.end ?? end)});
+
+        const from = Math.max(covered.get(!!f.step) ?? start, start), to = end;
         if (to<=from) continue;
         covered.set(!!f.step,to);
         const record = {file:f,view,from,to};
         view.records.push(record);
       }
+      view.selectors = [...recordings.values()].filter(r =>
+        !therapy.some(t => t.start <= r.start && t.end >= r.end));
+
       try { await runReportFetchJobs(view.records.map(record => async () => {
         const bytes = await sourcePlane(record,{level:"index"},signal);
         record.index = JSON.parse(new TextDecoder().decode(bytes));
@@ -3098,7 +3190,7 @@
         button.setAttribute("aria-expanded", String(button.dataset.value === reportHistoryMetric));
       });
       const metric = reportMetricTiles.find((item) => item.key === reportHistoryMetric);
-      panel.hidden = !metric || reportViewMode === "period";
+      panel.hidden = !metric || reportViewMode === "period" || showingOnlyOximetry();
       if (panel.hidden) return;
 
       const selected = selectedReportNight();
@@ -3139,7 +3231,7 @@
         ["spo2", "SpO2", "%", 1], ["pulse", "Pulse", "bpm", 1],
         ["pi", "PI", "%", 1], ["movement", i18n.message("report.movement"), "", 1]];
       rows.forEach(([key, label, unit, scale]) => {
-        if (!period && reportResult?.oximetryOnly && !oximetryChannels.includes(key)) return;
+        if (!period && showingOnlyOximetry() && !oximetryChannels.includes(key)) return;
         if (oximetryChannels.includes(key) &&
             (!stats[key] || (period && !stats[key].nights))) return;
         const row = body.insertRow();
@@ -3235,12 +3327,12 @@
     }
 
     function canSelectReportSessions(night) {
-      return !!(night?.sessions?.length || night?.has_sessions) && !night.active;
+      return !!(night?.sessions?.length || night?.has_sessions || night?.oximetryOnly) && !night.active;
     }
 
     function renderReportViewMode(night) {
       const period = reportViewMode === "period";
-      const oximetryOnly = !period && !!(reportResult || night)?.oximetryOnly;
+      const oximetryOnly = !period && (showingOnlyOximetry() || night?.oximetryOnly);
       document.getElementById("reportOximetryPartial").hidden = period || !night?.oximetry_partial;
       const picker = document.getElementById("reportOximetryPicker");
       if (picker) {
@@ -3252,9 +3344,8 @@
         const element = document.getElementById(id);
         if (element) element.hidden = period;
       }
-      for (const id of ["reportTherapySettings", "reportSessions"]) {
-        document.getElementById(id).hidden = period || oximetryOnly;
-      }
+      document.getElementById("reportTherapySettings").hidden = period || oximetryOnly;
+      document.getElementById("reportSessions").hidden = period;
       document.getElementById("reportMetricTiles").hidden = oximetryOnly;
       document.querySelector(".report-event-strip").hidden = oximetryOnly;
       document.querySelector(".report-stat-strip").hidden = oximetryOnly;
@@ -3267,7 +3358,7 @@
       AirCANnect.ui.text("reportSummaryCaption", period ? i18n.message("report.period_summary") : i18n.message("ui.night.summary"));
       AirCANnect.ui.text("reportStatisticsScope", period ? i18n.message("report.full_period") : i18n.message("ui.full.night"));
       const scope = document.getElementById("reportSummaryScope");
-      if (scope) scope.hidden = period || oximetryOnly;
+      if (scope) scope.hidden = period;
       document.querySelectorAll('[data-action="report.scope"]').forEach((button) => {
         button.setAttribute("aria-pressed", String(button.dataset.value === reportSummaryScope));
         button.disabled = !reportResult || (button.dataset.value === "sessions" && !canSelectReportSessions(reportResult));
@@ -3380,8 +3471,9 @@
       if (!result || result.active || signal.aborted) return null;
       if (prefs.scope !== "sessions" || !result.sessions.length) return result;
 
-      const {key, url} = reportSelectionRequest(night.id, result,
-        effectiveHiddenSessions(result.sessions, prefs.hidden));
+      const hidden = effectiveHiddenSessions(result.sessions, prefs.hidden, prefs.oxi.size > 0);
+      if (hidden.size === result.sessions.length) return null;
+      const {key, url} = reportSelectionRequest(night.id, result, hidden);
       const saved = (await readReportCache([key])).get(key);
       if (saved) return saved.body;
       return pollReportFetch({
@@ -3426,7 +3518,7 @@
     async function loadReportPeriod(retryFailed = false) {
       const selection = reportViewMode === "night" && reportSummaryScope === "sessions";
       if (reportViewMode !== "period" && !selection) return;
-      if (selection && !reportResult) return;
+      if (selection && (!reportResult || showingOnlyOximetry())) return;
       if (reportPeriodController) { reportPeriodReload = true; return; }
       if (!reportPeriodEnd) reportPeriodEnd = selectedReportNight()?.id || "";
       if (!reportPeriodEnd) return;
@@ -5452,10 +5544,20 @@
       oximetryController?.abort();
       const controller = new AbortController();
       oximetryController = controller;
+      const previousHiddenCount = reportHiddenSessions.size;
       oximetryPreference.set(night.id, element.value);
       try {
         await selectOximetrySource(night, reportLoadToken, controller.signal, element.value);
-        if (!controller.signal.aborted) { renderReportSummary(); renderReportCharts(); }
+        if (!controller.signal.aborted) {
+          renderReportSummary();
+          renderReportCharts();
+          if (reportSummaryScope === "sessions" && previousHiddenCount !== reportHiddenSessions.size) {
+            cancelReportPeriodRequest();
+            reportSelectionResult = null;
+            renderReportSummary();
+            loadReportPeriod();
+          }
+        }
       } catch (error) {
         if (!controller.signal.aborted) AirCANnect.ui.message("reportMsg", i18n.error(error), false, true);
       }
@@ -5573,6 +5675,8 @@
     const REPORT_SCOPE_KEY = "aircannect.report.summaryScope.v1.";
     let reportSavedScope = "night";
     let reportSavedHiddenStarts = new Set();
+    let reportSelectedOxi = new Set();
+    let reportHiddenOxi = new Set();
     let reportDrawItems = [];
     let reportDrawPending = false;
     let reportDrawRetryCount = 0;

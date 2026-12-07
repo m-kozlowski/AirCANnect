@@ -247,7 +247,9 @@ std::shared_ptr<const ReportSummaryPage> ReportCatalogJson::page(SleepDayId anch
             if (!therapy_days->contains(day)) continue;
             const auto [owner, night] = find_visible_row(day);
             if (!night) return {};
-            write_night(trend.add<JsonObject>(), *this, *owner, *night, false);
+            auto row = trend.add<JsonObject>();
+            write_night(row, *this, *owner, *night, false);
+            row["has_oximetry"] = ox.contains(day);
         }
     } else if (view == ReportSummaryView::Month) {
         auto rows = doc["calendar"].to<JsonArray>();
@@ -261,12 +263,15 @@ std::shared_ptr<const ReportSummaryPage> ReportCatalogJson::page(SleepDayId anch
             char id[9]{};
             if (!day.format_yyyymmdd(id, sizeof(id)) || strncmp(month, id, 6)) break;
             const bool therapy = therapy_days->contains(day);
-            if (!therapy && !ox.contains(day)) continue;
+            const bool has_oximetry = ox.contains(day);
+            if (!therapy && !has_oximetry) continue;
             auto row = rows.add<JsonObject>();
             row["id"] = id;
+            row["has_oximetry"] = has_oximetry;
             if (therapy) {
                 const auto [owner, night] = find_visible_row(day);
                 if (!night) return {};
+                row["has_sessions"] = night->session_count != 0;
                 row["duration_min"] = night_catalog_duration_minutes(*owner, *night);
             }
         }
@@ -297,6 +302,7 @@ std::shared_ptr<const ReportSummaryPage> ReportCatalogJson::page(SleepDayId anch
             if (night) {
                 auto row = nights.add<JsonObject>();
                 write_night(row, *this, *owner, *night, true);
+                row["has_oximetry"] = ox.contains(anchor);
                 if (read_days.partial || loaded_oximetry.partial || (wanted && wanted->first <= wanted->last))
                     row["oximetry_partial"] = true;
             }
