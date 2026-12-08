@@ -1183,10 +1183,7 @@ void ReportHttpController::send_summary(
                 return;
             }
             const auto night = report_task_->query_night(end);
-            if (night.state != ReportStoreQueryState::Ready) {
-                send_json_error(request, 409, "session_statistics_report_unavailable");
-                return;
-            }
+            if (!handle_query_state(request, *report_task_, end, night.state, next_generation())) return;
             if (!plot_version_matches(request, night.source_revision, night.generation)) return;
 
             key.days = 1;

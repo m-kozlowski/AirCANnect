@@ -1368,6 +1368,12 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         std::atomic_store_explicit(
             &published, std::move(next), std::memory_order_release);
 #pragma GCC diagnostic pop
+        // A request waiting for the directory or a month has no engine ticket.
+        if (catalog && (!previous || !previous->catalog ||
+                        (resident_months[0] && resident_months[0] != previous->months[0]))) {
+            catalog_page_completed = true;
+            status_pending = true;
+        }
         presentation_pending = catalog && !json;
         return !presentation_pending;
     }
@@ -3528,7 +3534,9 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
         published_diagnostic = next_diagnostic;
         published_date_preview = date_repair.preview();
         const auto &night = engine_status.last_completion;
-        if (night.valid() && night.request.ticket != published_completion.request.ticket) {
+        const bool night_completed = night.valid() && night.request.ticket != published_completion.request.ticket;
+        if (catalog_page_completed || night_completed) {
+            catalog_page_completed = false;
             completion_serial = increment_generation(completion_serial);
         }
         published_completion = night;
@@ -3778,6 +3786,7 @@ struct ReportTask::Runtime : NightCatalogCommitObserver {
     bool presentation_pending = false;
     bool settled = false;
     bool status_pending = true;
+    bool catalog_page_completed = false;
     uint32_t pending_inputs = 0;
     uint32_t last_full_ms = 0;
     Continuation continuation = Continuation::None;
