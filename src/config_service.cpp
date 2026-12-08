@@ -132,6 +132,12 @@ ConfigService::PreparedUpdate ConfigService::prepare_transaction() {
             transaction_store_->data().wireguard);
     }
 
+    if (!result.error && (result.dirty & AC_CONFIG_DIRTY_SYSLOG)) {
+        const auto &candidate = transaction_store_->data();
+        if (candidate.syslog_enabled && candidate.syslog_host.isEmpty())
+            result.error = "syslog_host_required";
+    }
+
     if (result.error) {
         Log::logf(CAT_CONFIG, LOG_WARN,
                   "config transaction rejected reason=%s\n", result.error);

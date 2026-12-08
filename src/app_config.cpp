@@ -1212,20 +1212,26 @@ bool AppConfig::set_log_level(log_cat_t cat, log_level_t level) {
     return mark_dirty(AC_CONFIG_DIRTY_LOG_LEVELS);
 }
 
-bool AppConfig::set_syslog(bool enabled, const String &host, uint16_t port) {
+bool AppConfig::set_syslog_enabled(bool enabled) {
+    if (data_.syslog_enabled == enabled) return true;
+
+    data_.syslog_enabled = enabled;
+    return mark_dirty(AC_CONFIG_DIRTY_SYSLOG);
+}
+
+bool AppConfig::set_syslog_host(const String &host) {
     String value = host;
     value.trim();
-    if (!enabled) value = "";
-    if (port == 0) return false;
-    if (enabled && (!value.length() || !valid_syslog_host(value))) {
-        return false;
-    }
-    if (data_.syslog_enabled == enabled && data_.syslog_host == value &&
-        data_.syslog_port == port) {
-        return true;
-    }
-    data_.syslog_enabled = enabled;
+    if (!valid_syslog_host(value)) return false;
+    if (data_.syslog_host == value) return true;
+
     data_.syslog_host = value;
+    return mark_dirty(AC_CONFIG_DIRTY_SYSLOG);
+}
+
+bool AppConfig::set_syslog_port(uint16_t port) {
+    if (data_.syslog_port == port) return true;
+
     data_.syslog_port = port;
     return mark_dirty(AC_CONFIG_DIRTY_SYSLOG);
 }
