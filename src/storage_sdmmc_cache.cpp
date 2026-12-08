@@ -5,10 +5,15 @@
 #include <diskio_impl.h>
 #include <diskio_sdmmc.h>
 #include <esp_heap_caps.h>
+#if AC_STORAGE_SDMMC_ENABLED
+#include <driver/sdmmc_host.h>
+#include <esp_memory_utils.h>
+#endif
 
 #include <algorithm>
 #include <cstring>
 #include <iterator>
+#include <type_traits>
 
 #include "debug_log.h"
 #include "memory_manager.h"
@@ -32,10 +37,16 @@ struct Sector {
     uint32_t age;
 };
 
+struct CachedContents {
+    uint32_t clock_tick;
+    BYTE data[Slots][SectorBytes];
+};
+
 Sector sectors[Slots];
-using SectorBytesBuffer = BYTE[SectorBytes];
-SectorBytesBuffer *contents = nullptr;
-uint32_t clock_tick = 0;
+CachedContents *contents = nullptr;
+
+// FatFs serializes I/O on this volume, so reads and writes share one DMA sector.
+BYTE *dma_sector = nullptr;
 BYTE drive = 0xff;
 bool mounting = false;
 esp_err_t cmd13_error = ESP_OK;
@@ -47,7 +58,7 @@ ff_diskio_impl_t physical;
 
 void invalidate() {
     for (size_t i = 0; i < Slots; ++i) sectors[i].age = 0;
-    clock_tick = 0;
+    if (contents) contents->clock_tick = 0;
 }
 
 void record_failure(bool write, DWORD lba, UINT count) {
@@ -81,47 +92,73 @@ DSTATUS status(BYTE disk) {
     return result;
 }
 
+template <typename Buffer, typename Operation>
+DRESULT transfer(BYTE disk, Buffer *data, DWORD lba, UINT count, Operation operation) {
+    constexpr bool writing = std::is_const_v<Buffer>;
+    const bool stage = dma_sector && count && (
+#if !SOC_SDMMC_PSRAM_DMA_CAPABLE
+        esp_ptr_external_ram(data) ||
+#endif
+        !sdmmc_host_check_buffer_alignment(SDMMC_HOST_SLOT_1, data, size_t(count) * SectorBytes));
+
+    const UINT chunk = stage ? 1 : count;
+    do {
+        if constexpr (writing) {
+            if (stage) memcpy(dma_sector, data, SectorBytes);
+        }
+
+        driver_error = ESP_OK;
+        cmd13_error = ESP_OK;
+        const auto io = operation(disk, stage ? dma_sector : data, lba, chunk);
+        const auto result = (contents || dma_sector) && cmd13_error != ESP_OK ? RES_ERROR : io;
+        if (result != RES_OK) {
+            record_failure(writing, lba, chunk);
+            return result;
+        }
+
+        if (!stage) break;
+        if constexpr (!writing) memcpy(data, dma_sector, SectorBytes);
+
+        data += SectorBytes;
+        ++lba;
+    } while (--count);
+
+    return RES_OK;
+}
+
 DRESULT read(BYTE disk, BYTE *output, DWORD lba, UINT count) {
     Sector *victim = nullptr;
     if (contents && count == 1) {
-        if (clock_tick == UINT32_MAX) invalidate();
+        if (contents->clock_tick == UINT32_MAX) invalidate();
         victim = sectors;
 
         for (size_t i = 0; i < Slots; ++i) {
             auto &slot = sectors[i];
             if (slot.age && slot.lba == lba) {
-                memcpy(output, contents[i], SectorBytes);
-                slot.age = ++clock_tick;
+                memcpy(output, contents->data[i], SectorBytes);
+                slot.age = ++contents->clock_tick;
                 return RES_OK;
             }
             if (slot.age < victim->age) victim = &slot;
         }
     }
 
-    driver_error = ESP_OK;
-    cmd13_error = ESP_OK;
-    const auto io = physical.read(disk, output, lba, count);
-    const auto result = contents && cmd13_error != ESP_OK ? RES_ERROR : io;
+    const auto result = transfer(disk, output, lba, count, physical.read);
     if (result != RES_OK) {
-        record_failure(false, lba, count);
         invalidate();
     } else if (victim) {
-        memcpy(contents[victim - sectors], output, SectorBytes);
+        memcpy(contents->data[victim - sectors], output, SectorBytes);
         victim->lba = lba;
-        victim->age = ++clock_tick;
+        victim->age = ++contents->clock_tick;
     }
     return result;
 }
 
 DRESULT write(BYTE disk, const BYTE *input, DWORD lba, UINT count) {
-    driver_error = ESP_OK;
-    cmd13_error = ESP_OK;
-    const auto io = physical.write(disk, input, lba, count);
-    const auto result = contents && cmd13_error != ESP_OK ? RES_ERROR : io;
-    if (result != RES_OK) record_failure(true, lba, count);
+    const auto result = transfer(disk, input, lba, count, physical.write);
     if (!contents) return result;
 
-    if (result != RES_OK || clock_tick > UINT32_MAX - Slots) {
+    if (result != RES_OK || contents->clock_tick > UINT32_MAX - Slots) {
         invalidate();
         return result;
     }
@@ -129,8 +166,8 @@ DRESULT write(BYTE disk, const BYTE *input, DWORD lba, UINT count) {
     for (size_t i = 0; i < Slots; ++i) {
         auto &slot = sectors[i];
         if (slot.age && slot.lba >= lba && slot.lba - lba < count) {
-            memcpy(contents[i], input + (slot.lba - lba) * SectorBytes, SectorBytes);
-            slot.age = ++clock_tick;
+            memcpy(contents->data[i], input + (slot.lba - lba) * SectorBytes, SectorBytes);
+            slot.age = ++contents->clock_tick;
         }
     }
     return result;
@@ -203,6 +240,8 @@ extern "C" esp_err_t __wrap_sdmmc_wait_for_idle(sdmmc_card_t *card, uint32_t sta
 extern "C" void __wrap_ff_diskio_register(BYTE disk, const ff_diskio_impl_t *ops) {
 #if AC_STORAGE_SDMMC_ENABLED
     if (disk == drive) {
+        Memory::free(dma_sector);
+        dma_sector = nullptr;
         Memory::free(contents);
         contents = nullptr;
         drive = 0xff;
@@ -211,7 +250,13 @@ extern "C" void __wrap_ff_diskio_register(BYTE disk, const ff_diskio_impl_t *ops
     WORD bytes = 0;
     if (mounting && ops && ops->ioctl(disk, GET_SECTOR_SIZE, &bytes) == RES_OK &&
         bytes == SectorBytes) {
-        contents = static_cast<SectorBytesBuffer *>(Memory::alloc_large(Slots * SectorBytes, false));
+        contents = static_cast<CachedContents *>(Memory::alloc_large(sizeof(CachedContents), false));
+        dma_sector = static_cast<BYTE *>(Memory::alloc_dma(SectorBytes));
+        if (!dma_sector) {
+            Log::logf_without_file(CAT_STORAGE, LOG_WARN,
+                                  "[SDMMC] DMA sector unavailable; using SDK allocation\n");
+        }
+
         physical = *ops;
         drive = disk;
         invalidate();
