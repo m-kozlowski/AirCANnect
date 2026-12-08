@@ -144,12 +144,15 @@ public:
     ~StorageExportInventoryLoader();
 
     void begin(StorageScanPort &scan_port, StorageReadPort &read_port);
+    // A session list replaces /DATALOG enumeration. An empty list selects
+    // just the common export roots.
     OperationAdmission request(const char *state_dir,
                                uint32_t generation,
                                uint64_t now_epoch = 0,
                                const char *oximetry_source = nullptr,
                                bool discover_oximetry = false,
-                               const char *only_day = nullptr);
+                               const char *only_day = nullptr,
+                               const StorageScanChildren *session_days = nullptr);
     OperationAdmission request_datalog_day(const char *state_dir, const char *oximetry_source,
                                            const char *day, uint32_t generation);
     StorageExportInventoryLoadResult poll(char *error_out,

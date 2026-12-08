@@ -9,6 +9,7 @@
 namespace aircannect {
 
 struct ExportReportActivity {
+    std::shared_ptr<const StorageScanChildren> session_days = {};
     bool foreground_active = false;
     bool background_active = false;
     bool post_therapy_settle_pending = false;
@@ -83,7 +84,7 @@ private:
     void maybe_finish_report_settle(const ExportReportActivity &report,
                                     bool stream_activity_active,
                                     uint32_t now_ms);
-    void queue_post_therapy(bool stream_activity_active,
+    void queue_post_therapy(const ExportReportActivity &report, bool stream_activity_active,
                             const ExportTaskControlSnapshot &status,
                             uint32_t now_ms);
     void defer_idle_work(const ExportTaskControlSnapshot &status,

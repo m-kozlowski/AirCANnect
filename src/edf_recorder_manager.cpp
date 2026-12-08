@@ -1606,7 +1606,7 @@ bool EdfRecorderManager::enqueue_numeric_file_open(
         return false;
     }
 
-    if (!StorageService::enqueue_edf_open_numeric(path, schema, info,
+    if (!StorageService::enqueue_edf_open_numeric(path, schema, info, status_.session_id,
                                                   &handle)) {
         char error[80] = {};
         snprintf(error, sizeof(error), "open_queue_%s",
@@ -1888,7 +1888,7 @@ bool EdfRecorderManager::enqueue_annotation_file_open(
         return false;
     }
 
-    if (!StorageService::enqueue_edf_open_annotation(path, kind, info,
+    if (!StorageService::enqueue_edf_open_annotation(path, kind, info, status_.session_id,
                                                      &handle)) {
         char error[80] = {};
         snprintf(error, sizeof(error), "open_queue_%s",

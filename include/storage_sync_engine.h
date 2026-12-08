@@ -129,7 +129,7 @@ public:
     bool request_idle_backfill(const char *source = nullptr, const char *day = nullptr);
     bool request_manual_reconcile();
     bool request_scheduled_reconcile();
-    bool request_post_therapy_sync();
+    bool request_post_therapy_sync(std::shared_ptr<const StorageScanChildren> days);
     void cancel_scheduled_reconcile();
     void cancel_post_therapy_sync();
 
@@ -214,7 +214,6 @@ private:
 
     // run scheduling
     bool queue_post_therapy_locked(uint32_t now_ms);
-    void queue_deferred_post_therapy_locked(uint32_t now_ms);
     void reset_run_locked(bool keep_status);
     bool prepare_step_locked(uint32_t now_ms, ExportStep &result);
     void queue_retry_locked(uint32_t now_ms);
@@ -324,7 +323,7 @@ private:
     std::atomic<uint32_t> runtime_completed_sequence_{0};
     std::atomic<uint64_t> runtime_last_reconcile_epoch_{0};
     std::atomic<uint32_t> idle_defer_until_ms_{0};
-    std::atomic<bool> post_therapy_requested_{false};
+    std::shared_ptr<const StorageScanChildren> session_days_;
     std::atomic<bool> cancel_scheduled_reconcile_requested_{false};
     std::atomic<bool> cancel_post_therapy_requested_{false};
     RunKind pending_run_kind_ = RunKind::Manual;

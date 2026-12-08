@@ -24,7 +24,8 @@ public:
     StorageExportInventoryLoadResult poll_catalog(
         const char *state_dir, char *error_out, size_t error_out_size,
         const char *oximetry_source = nullptr, bool discover_oximetry = false,
-        const char *only_day = nullptr);
+        const char *only_day = nullptr,
+        const StorageScanChildren *session_days = nullptr);
     StorageExportDayRequestResult request_datalog_day(
         const char *day,
         StorageExportPlanner &planner,

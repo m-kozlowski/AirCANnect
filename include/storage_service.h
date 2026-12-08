@@ -187,13 +187,14 @@ void begin();
 bool request_mount();
 
 // EDF file opens
+std::shared_ptr<const StorageScanChildren> edf_session_directories(uint32_t session_id);
 bool enqueue_edf_open_numeric(const char *path,
                               const EdfFileSchema &schema,
-                              const EdfHeaderInfo &info,
+                              const EdfHeaderInfo &info, uint32_t session_id,
                               EdfStorageOpenHandle *handle = nullptr);
 bool enqueue_edf_open_annotation(const char *path,
                                  EdfAnnotationKind kind,
-                                 const EdfHeaderInfo &info,
+                                 const EdfHeaderInfo &info, uint32_t session_id,
                                  EdfStorageOpenHandle *handle = nullptr);
 
 // EDF record writes

@@ -32,7 +32,6 @@ struct StorageExportPlannerConfig {
     const char *state_dir = nullptr;
     const char *only_datalog_day = nullptr;
     uint64_t now_epoch = 0;
-    uint32_t max_datalog_days = 0;
     bool skip_completed_finalized_datalog_days = false;
     bool trust_completed_finalized_datalog_days = false;
     bool require_pending_datalog_file = false;
@@ -82,7 +81,7 @@ public:
                                       size_t day_out_size,
                                       bool &local_complete_out) const;
     void skip_active_datalog_day();
-    void skip_pending_datalog_day(bool verified = false);
+    void skip_pending_datalog_day();
     bool resolve_datalog_day_decision(bool force_export,
                                       char *error_out,
                                       size_t error_out_size);
@@ -140,7 +139,6 @@ private:
     char inventory_required_day_[9] = {};
 
     size_t datalog_day_index_ = 0;
-    uint32_t datalog_days_started_ = 0;
     bool day_active_ = false;
     bool day_force_export_ = false;
     size_t day_metadata_index_ = 0;

@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include <array>
 
+#include "storage_scan_port.h"
+
 namespace aircannect {
 
 enum class ExportEndpoint : uint8_t { Smb, SleepHq };
@@ -67,6 +69,7 @@ struct ExportRequest {
     ExportReason reason = ExportReason::Manual;
     char day[9] = {};
     char oximetry_source[33] = {};
+    std::shared_ptr<const StorageScanChildren> session_days = {};
 
     bool supported(const ExportBackendDefinition &definition) const {
         if (endpoint == ExportEndpoint::Smb && reason == ExportReason::Oximetry &&
