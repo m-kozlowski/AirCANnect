@@ -396,7 +396,21 @@ void StorageConsoleCommands::execute_storage(
         }
 
 #if AC_STORAGE_SDMMC_ENABLED
-        out.printf("[STORAGE][SDMMC] last_irq_core=%d\n", Storage::last_sdmmc_irq_core());
+        const auto sdmmc = Storage::sdmmc_errors();
+        out.printf("[STORAGE][SDMMC] last_irq_core=%d errors=%lu\n",
+                   Storage::last_sdmmc_irq_core(), (unsigned long)sdmmc.total);
+
+        if (sdmmc.total) {
+            char line[160];
+            Storage::format_sdmmc_error(line, sizeof(line), sdmmc.first);
+            out.printf("[STORAGE][SDMMC] first %s\n", line);
+
+            const size_t recent = std::min<size_t>(sdmmc.total, std::size(sdmmc.recent));
+            for (size_t i = 0; i < recent; ++i) {
+                Storage::format_sdmmc_error(line, sizeof(line), sdmmc.recent[i]);
+                out.printf("[STORAGE][SDMMC] recent[%u] %s\n", unsigned(i), line);
+            }
+        }
 #endif
 
         const auto &spi = diagnostic.spi;
