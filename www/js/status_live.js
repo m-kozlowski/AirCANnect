@@ -848,11 +848,11 @@
 
     function renderLive(data) {
       const active = data && data.active;
-      const attached = data && data.attached;
+      const live = data && (data.attached || data.local_oximetry);
       const badge = document.getElementById("liveBadge");
       if (badge) {
-        AirCANnect.i18n.text(badge, attached ? AirCANnect.i18n.message("status.live") : active ? AirCANnect.i18n.message("status.starting") : AirCANnect.i18n.message("status.idle"));
-        badge.className = "badge " + (attached ? "good" : active ? "warn" : "");
+        AirCANnect.i18n.text(badge, live ? AirCANnect.i18n.message("status.live") : active ? AirCANnect.i18n.message("status.starting") : AirCANnect.i18n.message("status.idle"));
+        badge.className = "badge " + (live ? "good" : active ? "warn" : "");
       }
       if (!data || !data.samples) {
         updateCharts();

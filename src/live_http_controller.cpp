@@ -180,6 +180,7 @@ void LiveHttpController::publish_live_payload(uint32_t now_ms) {
                  static_cast<long>(next_generation), false);
     json_add_bool(live_json_, "active", live.desired);
     json_add_bool(live_json_, "attached", live.attached);
+    json_add_bool(live_json_, "local_oximetry", live.local_oximetry);
     json_add_int(live_json_, "frames", static_cast<long>(live.frames));
     json_add_int(live_json_, "drops", static_cast<long>(live.drops));
     json_add_int(live_json_, "attach_failures",
