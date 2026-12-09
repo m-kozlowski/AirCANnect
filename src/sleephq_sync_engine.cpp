@@ -738,6 +738,18 @@ bool SleepHqSyncEngine::build_datalog_rebuild_marker_path_locked(
     return written > 0 && static_cast<size_t>(written) < out_size;
 }
 
+bool SleepHqSyncEngine::begin_day_file_verification_locked(char *error, size_t error_size) {
+    clear_remote_files_locked();
+    snprintf(remote_file_prefix_, sizeof(remote_file_prefix_), "./DATALOG/%s/", pending_remote_day_);
+    probed_hashes_.clear();
+    probed_inventory_.reset();
+
+    if (queue_datalog_day_load_locked(pending_remote_day_, WorkPhase::FetchRemoteFiles)) return true;
+
+    copy_cstr(error, error_size, "probe_inventory_missing");
+    return false;
+}
+
 bool SleepHqSyncEngine::begin_remote_missing_datalog_day_locked(
     char *error,
     size_t error_size) {
@@ -781,6 +793,11 @@ bool SleepHqSyncEngine::resolve_remote_missing_datalog_day_locked(
             copy_cstr(pending_rebuild_day_, sizeof(pending_rebuild_day_),
                       pending_remote_day_);
         }
+        if (marker_epoch && remote_machine_id_ && !status_.import_id) {
+            // A completed import of empty sessions may never produce a machine date.
+            return begin_day_file_verification_locked(error, error_size);
+        }
+
         Log::logf(CAT_EXPORT, LOG_INFO,
                   "[SLEEPHQ] remote machine-date missing day=%s serial=%s; "
                   "rebuilding day\n",
@@ -2445,7 +2462,8 @@ ExportStep SleepHqSyncEngine::step_validate_staged_locked() {
 
 void SleepHqSyncEngine::continue_after_state_flush_locked() {
     if (*pending_remote_day_) {
-        // Only receipts for the verified local versions were written.
+        // A verified, previously rebuilt day needs no new import or marker.
+        pending_rebuild_day_[0] = 0;
         export_planner_.skip_pending_datalog_day(true);
         pending_remote_day_[0] = 0;
         pending_remote_day_local_complete_ = false;
@@ -2880,16 +2898,20 @@ ExportStep SleepHqSyncEngine::begin_export_work_locked() {
     return ExportStep::Working;
 }
 
-ExportStep SleepHqSyncEngine::import_partial_day_locked() {
+ExportStep SleepHqSyncEngine::import_partial_day_locked(const char *reason, const char *name) {
     char error[AC_SLEEPHQ_ERROR_MAX]{};
     state_batch_.clear();
-    clear_current_file_locked();
 
     if (!export_planner_.resolve_datalog_day_decision(true, error, sizeof(error))) {
+        clear_current_file_locked();
         fail_locked(error);
         return ExportStep::Idle;
     }
 
+    Log::logf(CAT_EXPORT, LOG_INFO,
+              "[SLEEPHQ] rebuilding day=%s reason=%s%s%s\n",
+              pending_remote_day_, reason, name ? " file=" : "", name ? name : "");
+    clear_current_file_locked();
     pending_remote_day_[0] = 0;
     pending_remote_day_local_complete_ = false;
     phase_ = WorkPhase::NextFile;
@@ -2902,9 +2924,11 @@ ExportStep SleepHqSyncEngine::step_verify_day_files_locked() {
         fail_locked("probe_inventory_missing");
         return ExportStep::Idle;
     }
-    if (!remote_files_.size() || !day->source_size() ||
-        (probed_hashes_.empty() && export_planner_.sleep_hq_root_changed())) {
-        return import_partial_day_locked();
+    probed_inventory_ = day;
+    if (!remote_files_.size()) return import_partial_day_locked("no_processed_files");
+    if (!day->source_size()) return import_partial_day_locked("no_local_files");
+    if (probed_hashes_.empty() && export_planner_.sleep_hq_root_changed()) {
+        return import_partial_day_locked("root_metadata_changed");
     }
 
     if (probed_hashes_.size() == day->source_size()) {
@@ -2926,7 +2950,7 @@ ExportStep SleepHqSyncEngine::step_verify_day_files_locked() {
     // Publish these receipts together only after every detail matches.
     if (!entry.local_state_complete &&
         !state_batch_.add(receipt, entry.path, entry.info.size, entry.info.mtime)) {
-        return import_partial_day_locked();
+        return import_partial_day_locked("receipt_batch_full", name);
     }
 
     current_file_.configure(*stream_port_, entry.path, directory, name, receipt,
@@ -3435,11 +3459,23 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
         (!result.ok || !remote_files_.merge_from(result.remote_files))) {
         remote_files_.clear();
         remote_file_lookup_failed_ = true;
+        if (*pending_remote_day_ && !strcmp(pending_remote_day_, pending_rebuild_day_)) {
+            Log::logf(CAT_EXPORT, LOG_WARN,
+                      "[SLEEPHQ] rebuilt day verification deferred day=%s error=%s\n",
+                      pending_remote_day_, result.ok ? "cache_alloc" : result.error);
+            export_planner_.skip_pending_datalog_day();
+            pending_remote_day_[0] = pending_rebuild_day_[0] = 0;
+            pending_remote_day_local_complete_ = false;
+            clear_remote_files_locked();
+            phase_ = WorkPhase::NextFile;
+            return ExportStep::Working;
+        }
+
         Log::logf(CAT_EXPORT, LOG_WARN,
                   "[SLEEPHQ] remote file lookup skipped; uploading local file: %s\n",
                   result.ok ? "cache_alloc" : result.error);
 
-        if (*pending_remote_day_) return import_partial_day_locked();
+        if (*pending_remote_day_) return import_partial_day_locked("remote_lookup_failed");
         phase_ = WorkPhase::UploadFile;
         return ExportStep::Working;
     }
@@ -3593,11 +3629,10 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
             }
             if (!status_.import_id && !followup_active_ &&
                 (!pending_remote_day_local_complete_ || *current_datalog_day_filter_)) {
-                clear_remote_files_locked();
-                snprintf(remote_file_prefix_, sizeof(remote_file_prefix_), "./DATALOG/%s/", pending_remote_day_);
-                probed_hashes_.clear();
-                probed_inventory_ = inventory_session_.datalog_day();
-                phase_ = WorkPhase::FetchRemoteFiles;
+                if (!begin_day_file_verification_locked(error, sizeof(error))) {
+                    fail_locked(error);
+                    return ExportStep::Idle;
+                }
                 return ExportStep::Working;
             }
             if (!export_planner_.resolve_datalog_day_decision(
@@ -3663,10 +3698,23 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
                 try {
                     probed_hashes_.push_back(hash);
                 } catch (const std::bad_alloc &) {
-                    return import_partial_day_locked();
+                    return import_partial_day_locked("hash_cache_alloc_failed", current_file_.state().name);
                 }
 
-                if (!remote_file_cache_contains_locked()) return import_partial_day_locked();
+                if (!remote_file_cache_contains_locked()) {
+                    const auto &file = current_file_.state();
+                    const char *reason = "remote_file_missing";
+                    SleepHqRemoteFile remote{};
+                    for (size_t i = 0; remote_files_.get(i, remote); ++i) {
+                        if (strcmp(remote.name, file.name) || strcmp(remote.path, file.sleep_path)) continue;
+                        reason = "remote_file_size_changed";
+                        if (remote.size == file.size) {
+                            reason = "remote_file_hash_changed";
+                            break;
+                        }
+                    }
+                    return import_partial_day_locked(reason, file.name);
+                }
 
                 clear_current_file_locked();
                 phase_ = WorkPhase::VerifyDayFiles;

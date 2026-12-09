@@ -324,6 +324,7 @@ private:
     bool build_datalog_rebuild_marker_path_locked(const char *day,
                                                   char *out,
                                                   size_t out_size) const;
+    bool begin_day_file_verification_locked(char *error, size_t error_size);
     bool begin_remote_missing_datalog_day_locked(char *error,
                                                  size_t error_size);
     bool resolve_remote_missing_datalog_day_locked(bool marker_recent,
@@ -348,7 +349,7 @@ private:
     void request_operation_abort();
 
     ExportStep step_verify_day_files_locked();
-    ExportStep import_partial_day_locked();
+    ExportStep import_partial_day_locked(const char *reason, const char *name = nullptr);
     ExportStep step_resolve_remote_file_locked();
     ExportStep step_wait_import_locked();
     ExportStep step_work_phase_locked();
