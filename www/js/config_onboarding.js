@@ -647,6 +647,7 @@
           const target = row.querySelector('input:enabled:not([type="hidden"]), select:enabled, button:enabled');
           if (!target) row.tabIndex = -1;
           (target || row).focus({preventScroll: true});
+          row.classList.add("config-search-target");
           row.scrollIntoView({block: "center"});
         };
         searchResults.appendChild(result);
@@ -1579,6 +1580,10 @@
       if (searchPopup.hidden) renderConfigSearch();
     });
     searchInput.addEventListener("blur", closeConfigSearch);
+    document.getElementById("configFields").addEventListener("focusout", event => {
+      const row = event.target.closest(".config-search-target");
+      if (row && !row.contains(event.relatedTarget)) row.classList.remove("config-search-target");
+    });
     searchResults.addEventListener("mousedown", event => event.preventDefault());
     searchInput.addEventListener("keydown", event => {
       if (event.isComposing) return;
