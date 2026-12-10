@@ -38,6 +38,7 @@ private:
     };
 
     char path_[AC_STORAGE_PATH_MAX] = {};
+    bool by_name_ = false;
     Entry *entries_ = nullptr;
     Entry *sort_entries_ = nullptr;
     size_t entry_count_ = 0;
@@ -81,7 +82,8 @@ public:
         bool refresh,
         std::shared_ptr<const StorageDirectorySnapshot> &snapshot_out,
         char *error_out = nullptr,
-        size_t error_out_size = 0) = 0;
+        size_t error_out_size = 0,
+        bool by_name = false) = 0;
 
     // prepared plain-file downloads
     virtual StorageDownloadPrepareState prepare_download(

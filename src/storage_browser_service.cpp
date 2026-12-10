@@ -73,7 +73,8 @@ public:
         bool refresh,
         std::shared_ptr<const StorageDirectorySnapshot> &snapshot_out,
         char *error_out,
-        size_t error_out_size);
+        size_t error_out_size,
+        bool by_name);
     StorageBrowserStep step();
     void shutdown();
     bool release_media();
@@ -100,7 +101,7 @@ private:
     void fail_locked(const char *error);
     void close_dir_locked();
     void clear_build_locked();
-    int find_snapshot_locked(const char *path) const;
+    int find_snapshot_locked(const char *path, bool by_name) const;
     void touch_snapshot_locked(size_t index);
 
     mutable SemaphoreHandle_t lock_ = nullptr;
@@ -129,6 +130,7 @@ private:
 
     char pending_path_[AC_STORAGE_PATH_MAX] = {};
     bool pending_ = false;
+    bool pending_by_name_ = false;
     char error_path_[AC_STORAGE_PATH_MAX] = {};
     char error_[AC_STORAGE_ERROR_MAX] = {};
 };
@@ -228,9 +230,10 @@ void StorageDownloadProducer::unlock() const {
     if (lock_) xSemaphoreGive(lock_);
 }
 
-int StorageDirectoryListing::find_snapshot_locked(const char *path) const {
+int StorageDirectoryListing::find_snapshot_locked(const char *path, bool by_name) const {
     for (size_t i = 0; i < SNAPSHOT_SLOTS; ++i) {
-        if (snapshots_[i] && strcmp(snapshots_[i]->path(), path) == 0) {
+        if (snapshots_[i] && snapshots_[i]->by_name_ == by_name &&
+            strcmp(snapshots_[i]->path(), path) == 0) {
             return static_cast<int>(i);
         }
     }
@@ -249,7 +252,8 @@ StorageListingRead StorageDirectoryListing::read(
     bool refresh,
     std::shared_ptr<const StorageDirectorySnapshot> &snapshot_out,
     char *error_out,
-    size_t error_out_size) {
+    size_t error_out_size,
+    bool by_name) {
     snapshot_out.reset();
     copy_cstr(error_out, error_out_size, "");
     begin();
@@ -265,13 +269,20 @@ StorageListingRead StorageDirectoryListing::read(
         return StorageListingRead::Error;
     }
 
-    const bool active_same = build_ &&
+    const bool active_same = build_ && build_->by_name_ == by_name &&
         strcmp(build_->path(), path) == 0;
-    const bool pending_same = pending_ &&
+    const bool pending_same = pending_ && pending_by_name_ == by_name &&
         strcmp(pending_path_, path) == 0;
+
+    if (refresh) {
+        for (auto &snapshot : snapshots_) {
+            if (snapshot && strcmp(snapshot->path(), path) == 0) snapshot.reset();
+        }
+    }
 
     if (refresh && !active_same && !pending_same) {
         copy_cstr(pending_path_, sizeof(pending_path_), path);
+        pending_by_name_ = by_name;
         pending_ = true;
         error_path_[0] = 0;
         error_[0] = 0;
@@ -282,7 +293,7 @@ StorageListingRead StorageDirectoryListing::read(
         return StorageListingRead::Preparing;
     }
 
-    const int ready = find_snapshot_locked(path);
+    const int ready = find_snapshot_locked(path, by_name);
     if (ready >= 0) {
         touch_snapshot_locked(static_cast<size_t>(ready));
         snapshot_out = snapshots_[ready];
@@ -297,6 +308,7 @@ StorageListingRead StorageDirectoryListing::read(
     }
 
     copy_cstr(pending_path_, sizeof(pending_path_), path);
+    pending_by_name_ = by_name;
     pending_ = true;
     error_path_[0] = 0;
     error_[0] = 0;
@@ -332,7 +344,7 @@ bool StorageDirectoryListing::start_pending_locked() {
 
     clear_build_locked();
     // A previous listing must not mask this scan's terminal error.
-    const int previous = find_snapshot_locked(pending_path_);
+    const int previous = find_snapshot_locked(pending_path_, pending_by_name_);
     if (previous >= 0) snapshots_[previous].reset();
 
     std::shared_ptr<StorageDirectorySnapshot> snapshot(
@@ -346,6 +358,7 @@ bool StorageDirectoryListing::start_pending_locked() {
     }
 
     copy_cstr(snapshot->path_, sizeof(snapshot->path_), pending_path_);
+    snapshot->by_name_ = pending_by_name_;
     build_ = snapshot;
     phase_ = Phase::Scanning;
     scanned_ = 0;
@@ -460,7 +473,7 @@ void StorageDirectoryListing::publish_locked() {
         build_->revision_ = next_snapshot_revision_++;
     }
 
-    int slot = find_snapshot_locked(build_->path());
+    int slot = find_snapshot_locked(build_->path(), build_->by_name_);
     if (slot < 0) {
         for (size_t i = 0; i < SNAPSHOT_SLOTS; ++i) {
             if (!snapshots_[i]) {
@@ -542,11 +555,13 @@ StorageBrowserStep StorageDirectoryListing::sort_step_locked() {
                     source[sort_source_left_];
                 const StorageDirectorySnapshot::Entry &right =
                     source[sort_source_right_];
-                take_left = storage_directory_entry_order(
-                    left.modified,
-                    build_->names_ + left.name_offset,
-                    right.modified,
-                    build_->names_ + right.name_offset) <= 0;
+                const char *left_name = build_->names_ + left.name_offset;
+                const char *right_name = build_->names_ + right.name_offset;
+
+                take_left = build_->by_name_
+                    ? strcasecmp(left_name, right_name) <= 0
+                    : storage_directory_entry_order(left.modified, left_name,
+                                                    right.modified, right_name) <= 0;
             }
 
             if (take_left && sort_source_left_ < sort_mid_) {
@@ -1053,7 +1068,8 @@ StorageListingRead StorageBrowserService::listing(
     bool refresh,
     std::shared_ptr<const StorageDirectorySnapshot> &snapshot_out,
     char *error_out,
-    size_t error_out_size) {
+    size_t error_out_size,
+    bool by_name) {
     snapshot_out.reset();
     const StorageAdmissionResult admission =
         StorageService::storage_request_admission(
@@ -1071,7 +1087,8 @@ StorageListingRead StorageBrowserService::listing(
                                                      refresh,
                                                      snapshot_out,
                                                      error_out,
-                                                     error_out_size);
+                                                     error_out_size,
+                                                     by_name);
 
     if (result == StorageListingRead::Preparing) wake();
     return result;

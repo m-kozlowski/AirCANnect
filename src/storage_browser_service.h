@@ -29,7 +29,8 @@ public:
         bool refresh,
         std::shared_ptr<const StorageDirectorySnapshot> &snapshot_out,
         char *error_out = nullptr,
-        size_t error_out_size = 0) override;
+        size_t error_out_size = 0,
+        bool by_name = false) override;
 
     StorageDownloadPrepareState prepare_download(
         const char *path,

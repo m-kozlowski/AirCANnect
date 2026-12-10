@@ -1,4 +1,11 @@
 {
+  "storage.directory_path": "Ścieżka katalogu",
+  "storage.go": "Przejdź",
+  "storage.sort": "Sortuj według",
+  "storage.name_asc": "Nazwa (A–Z)",
+  "storage.name_desc": "Nazwa (Z–A)",
+  "storage.newest": "Najnowsze najpierw",
+  "storage.oldest": "Najstarsze najpierw",
   "config.search.label": "Szukaj ustawień",
   "config.search.hint": "Grupa, etykieta lub klucz konfiguracji",
   "config.search.empty": "Brak pasujących ustawień",

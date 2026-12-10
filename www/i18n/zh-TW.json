@@ -1,4 +1,11 @@
 {
+  "storage.directory_path": "目錄路徑",
+  "storage.go": "前往",
+  "storage.sort": "排序方式",
+  "storage.name_asc": "名稱（A–Z）",
+  "storage.name_desc": "名稱（Z–A）",
+  "storage.newest": "最新優先",
+  "storage.oldest": "最舊優先",
   "config.search.label": "搜尋設定",
   "config.search.hint": "群組、標籤或設定鍵",
   "config.search.empty": "沒有符合的設定",

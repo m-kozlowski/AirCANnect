@@ -727,11 +727,19 @@ void StorageHttpController::send_storage_list(AsyncWebServerRequest *request) co
                       "{\"ok\":false,\"error\":\"bad_path\"}");
         return;
     }
+    const String sort = request->hasArg("sort") ? request->arg("sort") : "newest";
+    const bool by_name = sort == "name" || sort == "name_desc";
+    const bool reverse = sort == "name_desc" || sort == "oldest";
+    if (!by_name && sort != "newest" && sort != "oldest") {
+        request->send(400, "application/json", "{\"ok\":false,\"error\":\"bad_sort\"}");
+        return;
+    }
+
     const bool refresh = http_bool_arg(request, "refresh", false);
     std::shared_ptr<const StorageDirectorySnapshot> snapshot;
     char error[AC_STORAGE_ERROR_MAX] = {};
     const StorageListingRead read = storage_browser_->listing(
-        path.c_str(), refresh, snapshot, error, sizeof(error));
+        path.c_str(), refresh, snapshot, error, sizeof(error), by_name);
     if (read == StorageListingRead::Preparing) {
         char body[80] = {};
         snprintf(body, sizeof(body),
@@ -772,7 +780,8 @@ void StorageHttpController::send_storage_list(AsyncWebServerRequest *request) co
     bool first = true;
     for (size_t i = 0; i < returned; ++i) {
         StorageDirectoryEntryView entry;
-        if (!snapshot->entry(offset + i, entry)) {
+        const size_t index = reverse ? total - 1 - (offset + i) : offset + i;
+        if (!snapshot->entry(index, entry)) {
             request->send(503, "application/json",
                           "{\"ok\":false,\"error\":\"bad_snapshot\"}");
             return;

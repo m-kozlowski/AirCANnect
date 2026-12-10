@@ -1,4 +1,11 @@
 {
+  "storage.directory_path": "Directory path",
+  "storage.go": "Go",
+  "storage.sort": "Sort by",
+  "storage.name_asc": "Name (A–Z)",
+  "storage.name_desc": "Name (Z–A)",
+  "storage.newest": "Newest first",
+  "storage.oldest": "Oldest first",
   "config.search.label": "Search settings",
   "config.search.hint": "Group, label or configuration key",
   "config.search.empty": "No matching settings",

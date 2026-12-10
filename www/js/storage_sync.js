@@ -2,6 +2,7 @@
 
     const i18n = AirCANnect.i18n;
     let storagePath = "/";
+    let storageSort = "name";
     let storageOffset = 0;
     let storageLimit = 64;
     let storageNextOffset = null;
@@ -36,11 +37,12 @@
       return text || ("HTTP " + status);
     }
 
-    async function fetchStorageList(path, offset, limit, refresh) {
+    async function fetchStorageList(path, offset, limit, refresh, requestSeq) {
       let forceRefresh = !!refresh;
       const deadline = Date.now() + 30000;
-      while (Date.now() < deadline) {
+      while (Date.now() < deadline && requestSeq === storageListRequestSeq) {
         const url = "/api/storage/list?path=" + encodeURIComponent(path) +
+          "&sort=" + storageSort +
           "&offset=" + encodeURIComponent(offset || 0) +
           "&limit=" + encodeURIComponent(limit || 128) +
           (forceRefresh ? "&refresh=1" : "");
@@ -200,13 +202,17 @@
       storageSelectionUi();
     }
 
+    function openStoragePath(path) {
+      const directory = "/" + path.split("/").filter(Boolean).join("/");
+      const query = directory === "/" ? "" :
+        new URLSearchParams({path: directory}).toString().replaceAll("%2F", "/");
+      AirCANnect.pages.show("storage", query);
+    }
+
     function storageOpenEntry(entry) {
       if (!entry) return;
       if (entry.type === "dir") {
-        storagePath = entry.path || "/";
-        storageOffset = 0;
-        storageClearSelection();
-        loadStorageList(false);
+        openStoragePath(entry.path);
       } else if (entry.path) {
         storageDownload(entry.path);
       }
@@ -234,7 +240,7 @@
       storageSelectedNames.forEach((name) => {
         if (!visibleNames.has(name)) storageSelectedNames.delete(name);
       });
-      AirCANnect.ui.text("storagePath", storagePath);
+
       const upBtn = document.getElementById("storageUpBtn");
       const prevBtn = document.getElementById("storagePrevBtn");
       const nextBtn = document.getElementById("storageNextBtn");
@@ -338,7 +344,7 @@
       storageSetBadge(i18n.message("ui.loading"), "warn");
       try {
         const data = await fetchStorageList(storagePath,
-          storageOffset, storageLimit, reset);
+          storageOffset, storageLimit, reset, requestSeq);
         if (requestSeq !== storageListRequestSeq) return;
         renderStorageList(data);
       } catch (error) {
@@ -350,10 +356,7 @@
 
     function storageUp() {
       if (storagePath === "/") return;
-      storagePath = storageParentPath(storagePath);
-      storageOffset = 0;
-      storageClearSelection();
-      loadStorageList(false);
+      openStoragePath(storageParentPath(storagePath));
     }
 
     function storagePrevPage() {
@@ -1088,7 +1091,6 @@
       }
       storageSelectionUi();
       if (previous !== "local" && storageUsbState === "local") {
-        storagePath = "/";
         if (AirCANnect.pages.isActive("storage")) loadStorageList(true);
       }
     }
@@ -1216,11 +1218,17 @@
 
     AirCANnect.actions.register("storage.up", () => storageUp());
     AirCANnect.actions.register("storage.open-path", (_event, element) => {
-      storagePath = element.dataset.path || "/";
+      storageRefreshOnOpen = true;
+      openStoragePath(element.dataset.path || "/");
+    });
+    AirCANnect.actions.register("storage.go", () => {
+      openStoragePath(document.getElementById("storagePath").value);
+    });
+    AirCANnect.actions.register("storage.sort", (_event, element) => {
+      storageSort = element.value;
       storageOffset = 0;
       storageClearSelection();
-      storageRefreshOnOpen = true;
-      AirCANnect.pages.show("storage");
+      loadStorageList(false);
     });
     AirCANnect.actions.register("storage.usb", () =>
       storageSetUsb(storageUsbState === "local"));
@@ -1252,6 +1260,16 @@
       loadSleepHqSyncStatus();
     });
     AirCANnect.pages.onLoad("storage", (refresh) => {
+      const path = new URLSearchParams(location.hash.split("?")[1]).get("path") || "/";
+      if (path !== storagePath) {
+        storagePath = path;
+        storageOffset = 0;
+        storageNextOffset = null;
+        storageEntries = [];
+        document.getElementById("storageList").replaceChildren();
+        storageClearSelection();
+      }
+      document.getElementById("storagePath").value = path;
       loadStorageList(refresh || storageRefreshOnOpen);
       storageRefreshOnOpen = false;
       loadSmbSyncStatus();

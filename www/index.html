@@ -584,7 +584,15 @@
             </div>
             <div class="msg" id="storageUsbMsg"></div>
             <div class="storage-toolbar">
-              <div class="storage-path" id="storagePath">/</div>
+              <input class="storage-path" id="storagePath" value="/" spellcheck="false"
+                data-i18n-aria-label="storage.directory_path" data-enter-action="storage.go">
+              <button class="btn" data-action="storage.go" data-i18n="storage.go"></button>
+              <select data-change-action="storage.sort" data-i18n-aria-label="storage.sort">
+                <option value="name" data-i18n="storage.name_asc"></option>
+                <option value="name_desc" data-i18n="storage.name_desc"></option>
+                <option value="newest" data-i18n="storage.newest"></option>
+                <option value="oldest" data-i18n="storage.oldest"></option>
+              </select>
               <div class="btns" style="margin-top: 0">
                 <button class="btn" id="storageUpBtn" data-action="storage.up" data-i18n="ui.up"></button>
                 <button class="btn primary" id="storageUploadBtn" data-action="storage.upload-choose" data-i18n="ui.upload"></button>

@@ -9,6 +9,7 @@
       const pageLeavers = new Map();
       const pageListeners = new Set();
       const pageTitles = new Map();
+      const pageQueries = new Map();
       const startupHandlers = new Set();
       const actions = new Map();
       const messageTimers = new Map();
@@ -696,7 +697,7 @@
           pageTitles.set(id, title));
       }
 
-      function showPage(page) {
+      function showPage(page, query = pageQueries.get(page) || "") {
         if (!pageTitles.has(page)) return false;
         const previous = activePage;
         if (previous && previous !== page) leavePage(previous);
@@ -711,7 +712,9 @@
         activePage = page;
         const title = document.getElementById("title");
         if (title) localizedText(title, pageTitles.get(page));
-        location.hash = page;
+        pageQueries.set(page, query);
+        const hash = "#" + page + (query ? "?" + query : "");
+        if (location.hash !== hash) history.pushState(null, "", hash);
         pageListeners.forEach((listener) => listener(page, previous));
         loadPage(page, false);
         return true;
