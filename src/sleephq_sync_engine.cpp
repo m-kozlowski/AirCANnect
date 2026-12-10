@@ -3380,6 +3380,7 @@ void SleepHqSyncEngine::execute_blocking_phase(WorkPhase phase,
                 }
             }
 
+            current_file_.close(!attached);
             result.ok = true;
             return;
         }
@@ -3784,7 +3785,6 @@ ExportStep SleepHqSyncEngine::publish_blocking_phase_locked(
             return ExportStep::Working;
 
         case WorkPhase::UploadFile:
-            current_file_.close(true);
             if (!oximetry_source_ && !add_staged_locked(result.upload.content_hash)) {
                 fail_locked("staged_alloc");
                 return ExportStep::Idle;

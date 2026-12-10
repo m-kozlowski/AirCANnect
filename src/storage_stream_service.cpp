@@ -540,6 +540,15 @@ bool StorageStreamService::step_stream_locked(size_t index) {
         return false;
     }
 
+    if (stream.transfer.consumer_closed()) {
+        const bool complete = stream.transfer.producer_done() &&
+            stream.transfer.consumed() == stream.size;
+
+        retire_locked(index, complete ? StorageStreamState::Ready
+                                      : StorageStreamState::Cancelled);
+        return true;
+    }
+
     const bool attach_expired =
         stream.metadata_ready &&
         !stream.transfer.consumer_attached() &&
@@ -552,7 +561,6 @@ bool StorageStreamService::step_stream_locked(size_t index) {
 
     const bool inactive =
         stream.transfer.consumer_attached() &&
-        !stream.transfer.consumer_closed() &&
         millis_deadline_reached(
             now_ms,
             stream.transfer.consumer_activity_ms() +
@@ -560,17 +568,6 @@ bool StorageStreamService::step_stream_locked(size_t index) {
     if (inactive) {
         retire_locked(index, StorageStreamState::Cancelled);
         return true;
-    }
-
-    if (stream.transfer.producer_done()) {
-        const bool complete = stream.transfer.consumed() == stream.size;
-        if (stream.transfer.consumer_closed()) {
-            retire_locked(index,
-                          complete ? StorageStreamState::Ready
-                                   : StorageStreamState::Cancelled);
-            return true;
-        }
-        return false;
     }
 
     return produce_locked(stream);
