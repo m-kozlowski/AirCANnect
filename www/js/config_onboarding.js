@@ -1108,12 +1108,20 @@
     }
 
     const endpointConfigPanels = {
+      ota: {
+        section: "ota",
+        panel: "otaChannelConfig",
+        fields: "otaChannelFields",
+        msg: "otaChannelMsg",
+        save: "otaChannelSave",
+      },
       smb: {
         section: "smb",
         panel: "edfSmbConfig",
         fields: "edfSmbConfigFields",
         msg: "edfSmbConfigMsg",
         save: "edfSmbSaveBtn",
+        refreshPage: "edf",
       },
       sleephq: {
         section: "sleephq",
@@ -1121,6 +1129,7 @@
         fields: "edfSleepHqConfigFields",
         msg: "edfSleepHqConfigMsg",
         save: "edfSleepHqSaveBtn",
+        refreshPage: "edf",
       },
     };
 
@@ -1176,7 +1185,7 @@
       try {
         await saveConfigFields(root, panel.msg, async () => {
           await loadEndpointConfig(id, false);
-          AirCANnect.pages.load("edf", true);
+          if (panel.refreshPage) AirCANnect.pages.load(panel.refreshPage, true);
         });
       } finally {
         if (save) save.disabled = false;

@@ -64,10 +64,13 @@ Empty `http_user` and `http_pass` mean open access for HTTP and telnet.
 
 | Key | Values | Default | Description |
 | --- | --- | --- | --- |
-| `update_url` | HTTP(S) URL, or empty | GitHub latest-release manifest | Release manifest checked for compatible AirCANnect firmware. Empty disables update checks. |
+| `update_url` | HTTP(S) URL, or empty | [Stable manifest](https://aircannect.empeka.pl/ota/aircannect-release.json) | Release manifest checked for compatible AirCANnect firmware. Empty disables update checks. |
 
 AirCANnect checks shortly after connecting to the network and then every six
-hours, while the device is idle.
+hours, while the device is idle. Choose **Update channel** on the Update page
+to switch between stable and development builds. For provisioning, set
+`update_url` to `https://aircannect.empeka.pl/ota/dev/aircannect-release.json`.
+Switch back to the stable channel to receive the next newer stable version.
 
 ## Time
 

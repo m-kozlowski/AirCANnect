@@ -790,12 +790,22 @@
               <span class="value" id="otaLatest">--</span>
             </div>
             <div class="btns">
+              <button class="btn" data-action="config.endpoint-toggle" data-value="ota"
+                      data-i18n="config.update_channel"></button>
               <button class="btn" id="otaCheckUpdate"
                       data-action="ota.check" data-i18n="ui.check.for.updates"></button>
               <button class="btn primary" id="otaInstallUpdate" hidden
                       data-action="ota.install-update" data-i18n="ui.install.update"></button>
               <button class="btn" id="otaReleaseNotes" hidden
                       data-action="ota.release-notes" data-i18n="ui.release.notes"></button>
+            </div>
+            <div class="endpoint-config" id="otaChannelConfig" hidden>
+              <div id="otaChannelFields"></div>
+              <div class="btns">
+                <button class="btn primary" id="otaChannelSave" data-action="config.endpoint-save" data-value="ota" data-i18n="ui.save"></button>
+                <button class="btn" data-action="config.endpoint-cancel" data-value="ota" data-i18n="ui.cancel"></button>
+              </div>
+              <div class="msg" id="otaChannelMsg"></div>
             </div>
             <div class="msg" id="otaUpdateMsg"></div>
             <div class="section-title" data-i18n="ui.install.firmware"></div>
