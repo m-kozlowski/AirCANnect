@@ -165,6 +165,7 @@ OperationSubmission StoragePathService::request(
               command.source.c_str());
     copy_cstr(free_job->destination, sizeof(free_job->destination),
               command.destination.c_str());
+    releases_.admit(ticket);
     job_count_++;
     unlock();
 
@@ -173,27 +174,8 @@ OperationSubmission StoragePathService::request(
 }
 
 bool StoragePathService::abandon(OperationTicket ticket) {
-    if (!ticket.valid() || !lock()) return false;
-
-    JobSlot *job = find_job_locked(ticket);
-    if (job) {
-        if (job->started) {
-            job->abandoned = true;
-        } else {
-            *job = {};
-            if (job_count_ > 0) job_count_--;
-        }
-        unlock();
-        return true;
-    }
-
-    CompletionSlot *completion = find_completion_locked(ticket);
-    if (!completion) {
-        unlock();
-        return false;
-    }
-    *completion = {};
-    unlock();
+    if (!releases_.request(ticket)) return false;
+    wake();
     return true;
 }
 
@@ -203,7 +185,7 @@ bool StoragePathService::take_completion(
     if (!ticket.valid() || !lock()) return false;
 
     CompletionSlot *slot = find_completion_locked(ticket);
-    if (!slot) {
+    if (!slot || !releases_.remove(ticket, StorageSlotAction::None)) {
         unlock();
         return false;
     }
@@ -358,7 +340,7 @@ void StoragePathService::finish(
         unlock();
         return;
     }
-    const bool abandoned = job->abandoned;
+    const bool abandoned = releases_.finish(ticket) == StorageSlotAction::Abandon;
     *job = {};
     if (job_count_ > 0) job_count_--;
 
@@ -375,10 +357,26 @@ void StoragePathService::finish(
 bool StoragePathService::step() {
     if (!ready() || !lock(50)) return false;
 
+    bool reclaimed = false;
+    for (size_t i = 0; i < Capacity; ++i) {
+        auto &slot = completions_[i];
+        if (slot.used && releases_.remove(slot.completion.ticket, StorageSlotAction::Abandon)) {
+            slot = {};
+            reclaimed = true;
+        }
+
+        auto &job = jobs_[i];
+        if (job.used && !job.started && releases_.remove(job.ticket, StorageSlotAction::Abandon)) {
+            job = {};
+            --job_count_;
+            reclaimed = true;
+        }
+    }
+
     const size_t index = select_job_locked();
     if (index == SIZE_MAX) {
         unlock();
-        return false;
+        return reclaimed;
     }
     jobs_[index].started = true;
     const JobSlot snapshot = jobs_[index];
@@ -394,6 +392,7 @@ bool StoragePathService::release_media() {
 
     const bool idle = job_count_ == 0;
     if (idle && completions_) {
+        releases_.reset();
         for (size_t i = 0; i < Capacity; ++i) completions_[i] = {};
     }
     unlock();

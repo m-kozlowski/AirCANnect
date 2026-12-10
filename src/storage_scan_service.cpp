@@ -40,7 +40,6 @@ struct StorageScanService::Job {
     };
 
     bool active = false;
-    bool abandoned = false;
     OperationOutcome failure = OperationOutcome::retry();
     bool include_directories = false;
     StorageScanCommand::Filter filter = nullptr;
@@ -221,36 +220,24 @@ OperationSubmission StorageScanService::request_scan(
     job_->snapshot = std::move(snapshot);
 
     const OperationTicket ticket = job_->ticket;
+    releases_.admit(ticket);
     unlock();
     wake();
     return OperationSubmission::accepted(ticket);
 }
 
 bool StorageScanService::abandon(OperationTicket ticket) {
-    if (!ticket.valid() || !lock(50)) return false;
-
-    if (job_->active && job_->ticket == ticket) {
-        job_->abandoned = true;
-        unlock();
-        wake();
-        return true;
-    }
-    if (completion_ready_ && completion_.ticket == ticket) {
-        completion_ = {};
-        completion_ready_ = false;
-        unlock();
-        return true;
-    }
-
-    unlock();
-    return false;
+    if (!releases_.request(ticket)) return false;
+    wake();
+    return true;
 }
 
 bool StorageScanService::take_completion(
     OperationTicket ticket,
     StorageScanCompletion &completion) {
     if (!ticket.valid() || !lock()) return false;
-    if (!completion_ready_ || completion_.ticket != ticket) {
+    if (!completion_ready_ || completion_.ticket != ticket ||
+        !releases_.remove(ticket, StorageSlotAction::None)) {
         unlock();
         return false;
     }
@@ -531,7 +518,7 @@ void StorageScanService::clear_job_locked() {
 
 void StorageScanService::finish_locked(OperationOutcome outcome,
                                        const char *error) {
-    if (!job_->abandoned) {
+    if (releases_.finish(job_->ticket) != StorageSlotAction::Abandon) {
         completion_ = {};
         completion_.ticket = job_->ticket;
         completion_.outcome = outcome;
@@ -546,6 +533,18 @@ void StorageScanService::finish_locked(OperationOutcome outcome,
 bool StorageScanService::step() {
     if (!ready() || !lock()) return false;
 
+    if (completion_ready_ && releases_.remove(completion_.ticket, StorageSlotAction::Abandon)) {
+        completion_ = {};
+        completion_ready_ = false;
+        unlock();
+        return true;
+    }
+    if (job_->active && releases_.remove(job_->ticket, StorageSlotAction::Abandon)) {
+        clear_job_locked();
+        unlock();
+        return true;
+    }
+
     if (paused_.load(std::memory_order_acquire)) {
         const bool released = maintenance_claimed_;
         release_maintenance_locked();
@@ -556,11 +555,6 @@ bool StorageScanService::step() {
         release_maintenance_locked();
         unlock();
         return false;
-    }
-    if (job_->abandoned) {
-        clear_job_locked();
-        unlock();
-        return true;
     }
     if (!claim_maintenance_locked()) {
         unlock();
@@ -598,6 +592,7 @@ bool StorageScanService::step() {
 bool StorageScanService::release_media() {
     if (!lock(0)) return false;
 
+    releases_.reset();
     if (job_) clear_job_locked();
     completion_ready_ = false;
     completion_ = {};

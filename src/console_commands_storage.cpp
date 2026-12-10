@@ -379,6 +379,13 @@ void StorageConsoleCommands::execute_storage(
 
     if (command == "status" && !has_first) {
         ConsoleFormat::print_storage_status(out, Storage::status());
+        const auto slots = StorageService::slot_snapshot();
+        out.printf("[STORAGE][SLOTS] read_jobs=%u prepared_reads=%u read_completions=%u "
+                   "scan_jobs=%u scan_completions=%u path_jobs=%u path_completions=%u "
+                   "pending_releases=%u\n",
+                   slots.read_jobs, slots.prepared_reads, slots.read_completions,
+                   slots.scan_jobs, slots.scan_completions, slots.path_jobs,
+                   slots.path_completions, slots.pending_releases);
         return;
     }
     if (command == "diagnostics" && !has_first) {

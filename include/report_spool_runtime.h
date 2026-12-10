@@ -24,6 +24,7 @@ public:
     bool drain_notification();
 
     bool active() const { return client_.active(); }
+    const ReportSpoolResult &result() const { return client_.result(); }
     bool complete() const { return client_.complete(); }
     bool failed() const { return client_.failed(); }
     SpoolClientStatus status() const { return client_.status(); }

@@ -47,6 +47,7 @@
 #include "storage_read_file.h"
 #include "storage_scan_service.h"
 #include "storage_stream_service.h"
+#include "storage_slot_releases.h"
 #include "storage_space_policy.h"
 #include "storage_upload_service.h"
 #include "string_util.h"
@@ -155,8 +156,6 @@ struct OpenRequestResult {
 struct ReadJob {
     bool used = false;
     bool started = false;
-    bool cancel_requested = false;
-    bool abandon_requested = false;
     bool retain_handle = false;
     bool whole_file_size_only = false;
     OperationTicket ticket;
@@ -246,6 +245,8 @@ void notify_completion() {
     }
 }
 
+StorageSlotReleases<AC_STORAGE_PREPARED_READ_CAPACITY> read_releases;
+StorageSlotReleases<AC_STORAGE_PREPARED_READ_CAPACITY> prepared_releases;
 ReadJob read_jobs[AC_STORAGE_PREPARED_READ_CAPACITY];
 PreparedReadSlot prepared_reads[AC_STORAGE_PREPARED_READ_CAPACITY];
 ReadCompletionSlot read_completions[AC_STORAGE_PREPARED_READ_CAPACITY];
@@ -881,15 +882,17 @@ uint8_t read_lane_priority(StorageReadLane lane) {
     }
 }
 
-ReadJob *find_read_job_locked(OperationTicket ticket) {
-    for (ReadJob &job : read_jobs) {
-        if (job.used && job.ticket == ticket) return &job;
-    }
-    return nullptr;
+OperationTicket prepared_key(StoragePreparedRead handle) {
+    // All prepared lengths fit the bounded storage read command.
+    return {handle.id, static_cast<uint32_t>(handle.length)};
 }
 
 PreparedReadSlot *find_prepared_read_locked(StoragePreparedRead prepared) {
-    if (!prepared.valid()) return nullptr;
+    if (!prepared.valid() ||
+        prepared_releases.action(prepared_key(prepared)) != StorageSlotAction::None) {
+        return nullptr;
+    }
+
     for (PreparedReadSlot &slot : prepared_reads) {
         if (slot.used && slot.handle.id == prepared.id &&
             slot.handle.length == prepared.length) {
@@ -931,7 +934,7 @@ size_t select_read_job_locked() {
         const ReadJob &job = read_jobs[i];
         if (!job.used) continue;
 
-        if (job.cancel_requested) return i;
+        if (read_releases.action(job.ticket) != StorageSlotAction::None) return i;
 
         const uint8_t priority = read_lane_priority(job.lane);
         if (selected == SIZE_MAX || priority < selected_priority ||
@@ -1014,6 +1017,7 @@ OperationSubmission submit_prepared_read(const StorageReadCommand &command) {
     free_job->whole_file_size_only = command.whole_file_size_only &&
         command.mode == StorageReadMode::Range && command.offset == 0;
     copy_cstr(free_job->path, sizeof(free_job->path), command.path.c_str());
+    read_releases.admit(ticket);
     read_job_count++;
     unlock_queue();
 
@@ -1022,51 +1026,14 @@ OperationSubmission submit_prepared_read(const StorageReadCommand &command) {
 }
 
 bool cancel_prepared_read(OperationTicket ticket) {
-    if (!ticket.valid() || !lock_queue()) return false;
-
-    ReadJob *job = find_read_job_locked(ticket);
-    if (!job) {
-        unlock_queue();
-        return false;
-    }
-    job->cancel_requested = true;
-    unlock_queue();
-
+    if (!read_releases.request(ticket, StorageSlotAction::Cancel)) return false;
     wake_service_task();
     return true;
 }
 
 bool abandon_prepared_read(OperationTicket ticket) {
-    if (!ticket.valid() || !lock_queue()) return false;
-
-    ReadJob *job = find_read_job_locked(ticket);
-    if (job) {
-        job->cancel_requested = true;
-        job->abandon_requested = true;
-        unlock_queue();
-        wake_service_task();
-        return true;
-    }
-
-    ReadCompletionSlot *completion =
-        find_read_completion_locked(ticket);
-    if (!completion) {
-        unlock_queue();
-        return false;
-    }
-
-    uint8_t *bytes = nullptr;
-    PreparedReadSlot *prepared =
-        find_prepared_read_locked(completion->completion.prepared);
-    if (prepared) {
-        bytes = prepared->bytes;
-        *prepared = {};
-        if (prepared_read_count > 0) prepared_read_count--;
-    }
-    *completion = {};
-    unlock_queue();
-
-    Memory::free(bytes);
+    if (!read_releases.request(ticket)) return false;
+    wake_service_task();
     return true;
 }
 
@@ -1075,7 +1042,7 @@ bool take_read_completion(OperationTicket ticket,
     if (!ticket.valid() || !lock_queue(0)) return false;
 
     ReadCompletionSlot *slot = find_read_completion_locked(ticket);
-    if (!slot) {
+    if (!slot || !read_releases.remove(ticket, StorageSlotAction::None)) {
         unlock_queue();
         return false;
     }
@@ -1137,20 +1104,32 @@ StoragePreparedReadView view_prepared_read(StoragePreparedRead prepared) {
 }
 
 void free_prepared_read(StoragePreparedRead prepared) {
-    if (!prepared.valid() || !lock_queue()) return;
+    if (prepared_releases.request(prepared_key(prepared))) wake_service_task();
+}
 
-    PreparedReadSlot *slot = find_prepared_read_locked(prepared);
-    if (!slot) {
-        unlock_queue();
-        return;
+void reclaim_released_reads() {
+    if (!prepared_releases.counts().pending && !read_releases.counts().pending) return;
+    if (!lock_queue(0)) return;
+
+    for (ReadCompletionSlot &slot : read_completions) {
+        if (slot.used && read_releases.remove(slot.completion.ticket, StorageSlotAction::Abandon)) {
+            prepared_releases.request(prepared_key(slot.completion.prepared));
+            slot = {};
+        }
     }
 
-    uint8_t *bytes = slot->bytes;
-    *slot = {};
-    if (prepared_read_count > 0) prepared_read_count--;
+    uint8_t *buffers[AC_STORAGE_PREPARED_READ_CAPACITY];
+    size_t count = 0;
+    for (PreparedReadSlot &slot : prepared_reads) {
+        if (slot.used && prepared_releases.remove(prepared_key(slot.handle), StorageSlotAction::Abandon)) {
+            buffers[count++] = slot.bytes;
+            slot = {};
+            --prepared_read_count;
+        }
+    }
     unlock_queue();
 
-    Memory::free(bytes);
+    for (size_t i = 0; i < count; ++i) Memory::free(buffers[i]);
 }
 
 EdfStorageOpenHandle reserve_open_handle(StoredFileKind kind) {
@@ -2211,16 +2190,18 @@ void finish_read_job(size_t index,
         return;
     }
 
+    const auto release = read_releases.finish(job.ticket);
+    const bool abandoned = release == StorageSlotAction::Abandon;
+    if (release == StorageSlotAction::Cancel) outcome = OperationOutcome::cancelled();
+
     StorageReadCompletion completion;
     completion.ticket = job.ticket;
     completion.outcome = outcome;
     completion.modified = job.modified;
     completion.file_size = job.file_size;
     copy_cstr(completion.error, sizeof(completion.error), error ? error : "");
-    const bool abandoned = job.abandon_requested;
     const bool owns_file = active_read_index == index;
     const bool retain = owns_file && job.retain_handle && !abandoned &&
-        !job.cancel_requested &&
         outcome.disposition == OperationDisposition::Succeeded &&
         read_retention_allowed.load(std::memory_order_acquire) &&
         !read_release_requested.load(std::memory_order_acquire) &&
@@ -2245,6 +2226,7 @@ void finish_read_job(size_t index,
             prepared_slot->used = true;
             prepared_slot->handle =
                 next_prepared_handle_locked(job.bytes_read);
+            prepared_releases.admit(prepared_key(prepared_slot->handle));
             prepared_slot->bytes = job.bytes;
             completion.prepared = prepared_slot->handle;
             job.bytes = nullptr;
@@ -2261,14 +2243,9 @@ void finish_read_job(size_t index,
     if (!abandoned) {
         completion_slot = find_free_read_completion_locked();
     }
-    if (!abandoned && !completion_slot) {
-        if (prepared_slot) {
-            bytes_to_free = prepared_slot->bytes;
-            *prepared_slot = {};
-            if (prepared_read_count > 0) prepared_read_count--;
-        }
-        set_error("read_completion_queue_full");
-    } else if (completion_slot) {
+    // Admission reserves completion capacity for every live job.
+    if (!abandoned) {
+        assert(completion_slot);
         completion_slot->used = true;
         completion_slot->completion = completion;
     }
@@ -2474,7 +2451,7 @@ bool process_read_step() {
         return false;
     }
     processing_read = true;
-    const bool cancelled = read_jobs[index].cancel_requested;
+    const bool cancelled = read_releases.action(read_jobs[index].ticket) != StorageSlotAction::None;
     unlock_queue();
 
     if (cancelled) {
@@ -2817,6 +2794,8 @@ void task_entry(void *) {
             ReportFallbackCleanup::release_media();
         }
         else if (!delete_work_allowed.load() || capture_running) ReceiptMigration::pause();
+
+        reclaim_released_reads();
 
         if (read_release_requested.exchange(false, std::memory_order_acq_rel)) {
             if (active_read_index != SIZE_MAX) {
@@ -3504,6 +3483,17 @@ void publish_activity(const ActivitySnapshot &activity,
         !activity.ota_install_active && !activity.foreground_report_demand &&
         !activity.manual_update_check_active && !activity.export_work_claimed);
     wake_service_task();
+}
+
+StorageSlotSnapshot slot_snapshot() {
+    const auto reads = read_releases.counts();
+    const auto prepared = prepared_releases.counts();
+    const auto scans = scan_service.slot_counts();
+    const auto paths = path_service.slot_counts();
+
+    return {reads.active, prepared.active, reads.completed,
+            scans.active, scans.completed, paths.active, paths.completed,
+            reads.pending + prepared.pending + scans.pending + paths.pending};
 }
 
 StorageWorkloadSnapshot workload_snapshot() {

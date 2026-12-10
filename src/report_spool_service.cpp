@@ -136,41 +136,19 @@ bool ReportSpoolService::poll(bool normal_rpc_available,
                               ResmedDeviceModel model) {
     if (!initialized_) return false;
 
-    if (model != ResmedDeviceModel::AirSense11) {
-        if (!lock(0)) return true;
-        if (active_ticket_.valid()) cancel_ticket_ = active_ticket_;
-        unlock();
-    }
-
-    OperationTicket cancelled;
-    if (take_cancel_request(cancelled)) {
-        runtime_.reset();
-        clear_published_round(cancelled);
-        publish_completion(cancelled,
-                           OperationOutcome::cancelled(),
-                           nullptr,
-                           nullptr);
-        return true;
-    }
-
-    if (round_waiting()) return true;
+    if (finish_if_ready(model)) return true;
 
     ReportSpoolFetchCommand command;
-    OperationTicket ticket;
-    if (take_queued(command, ticket)) {
+    if (take_queued(command)) {
         observing_summary_ = false;
         if (model != ResmedDeviceModel::AirSense11) {
-            publish_completion(ticket, OperationOutcome::failed(), nullptr,
-                               "device_spools_unsupported");
-            return true;
+            start_error_ = "device_spools_unsupported";
+            return finish_if_ready(model);
         }
 
         if (!normal_rpc_available) {
-            publish_completion(ticket,
-                               OperationOutcome::failed(),
-                               nullptr,
-                               "as11_unavailable");
-            return true;
+            start_error_ = "as11_unavailable";
+            return finish_if_ready(model);
         }
 
         const ReportSourceDef *source =
@@ -184,11 +162,8 @@ bool ReportSpoolService::poll(bool normal_rpc_available,
         std::string from_dt;
         if (!spool_type || !spool_type[0] ||
             !format_utc_ms_iso(command.from_ms, from_dt)) {
-            publish_completion(ticket,
-                               OperationOutcome::failed(),
-                               nullptr,
-                               "spool_request_invalid");
-            return true;
+            start_error_ = "spool_request_invalid";
+            return finish_if_ready(model);
         }
 
         SpoolClientRequest request;
@@ -213,11 +188,8 @@ bool ReportSpoolService::poll(bool normal_rpc_available,
         request.pace_on_backpressure = true;
         request.stream_rounds = !complete_payload;
         if (!runtime_.begin(request)) {
-            publish_completion(ticket,
-                               OperationOutcome::failed(),
-                               nullptr,
-                               "spool_start_failed");
-            return true;
+            start_error_ = "spool_start_failed";
+            return finish_if_ready(model);
         }
         observing_summary_ = summary_observer_ &&
             command.kind == ReportSpoolFetchKind::ReportSource &&
@@ -238,43 +210,7 @@ bool ReportSpoolService::poll(bool normal_rpc_available,
 
     if (publish_completed_round()) return true;
 
-    if (runtime_.complete()) {
-        ReportSpoolResult result;
-        runtime_.move_result_to(result);
-        if (observing_summary_ && result.complete && result.sha_ok && !result.truncated) {
-            summary_observer_(summary_context_, observed_command_, &result);
-            observing_summary_ = false;
-        }
-        OperationTicket completed;
-        if (lock()) {
-            completed = active_ticket_;
-            active_ticket_ = {};
-            unlock();
-        }
-        runtime_.reset();
-        publish_completion(completed,
-                           OperationOutcome::succeeded(),
-                           &result,
-                           nullptr);
-        return true;
-    }
-    if (runtime_.failed()) {
-        const SpoolClientStatus status = runtime_.status();
-        OperationTicket completed;
-        if (lock()) {
-            completed = active_ticket_;
-            active_ticket_ = {};
-            unlock();
-        }
-        runtime_.reset();
-        publish_completion(completed,
-                           OperationOutcome::failed(),
-                           nullptr,
-                           status.error.empty()
-                               ? "spool_fetch_failed"
-                               : status.error.c_str());
-        return true;
-    }
+    if (finish_if_ready(model)) return true;
 
     return drained || runtime_.active();
 }
@@ -302,8 +238,7 @@ void ReportSpoolService::unlock() const {
 #endif
 }
 
-bool ReportSpoolService::take_queued(ReportSpoolFetchCommand &command,
-                                     OperationTicket &ticket) {
+bool ReportSpoolService::take_queued(ReportSpoolFetchCommand &command) {
     if (!lock()) return false;
     if (!queued_ || active_ticket_.valid()) {
         unlock();
@@ -311,34 +246,12 @@ bool ReportSpoolService::take_queued(ReportSpoolFetchCommand &command,
     }
 
     command = queued_command_;
-    ticket = queued_ticket_;
+    active_ticket_ = queued_ticket_;
     queued_command_ = {};
     queued_ticket_ = {};
     queued_ = false;
-    active_ticket_ = ticket;
     unlock();
     return true;
-}
-
-bool ReportSpoolService::take_cancel_request(OperationTicket &ticket) {
-    if (!lock()) return false;
-    if (!cancel_ticket_.valid() || cancel_ticket_ != active_ticket_) {
-        unlock();
-        return false;
-    }
-
-    ticket = cancel_ticket_;
-    cancel_ticket_ = {};
-    active_ticket_ = {};
-    unlock();
-    return true;
-}
-
-bool ReportSpoolService::round_waiting() const {
-    if (!lock()) return true;
-    const bool waiting = round_ready_;
-    unlock();
-    return waiting;
 }
 
 bool ReportSpoolService::publish_completed_round() {
@@ -362,36 +275,65 @@ bool ReportSpoolService::publish_completed_round() {
     return true;
 }
 
-void ReportSpoolService::clear_published_round(OperationTicket ticket) {
-    if (!ticket.valid() || !lock()) return;
-    if (round_ready_ && round_.ticket == ticket) {
-        round_.clear();
-        round_ready_ = false;
+bool ReportSpoolService::finish_if_ready(ResmedDeviceModel model) {
+    // All terminal state stays owned by the RPC worker until publication.
+    if (!lock(0)) return true;
+    if (!active_ticket_.valid()) {
+        unlock();
+        return false;
     }
-    unlock();
-}
 
-void ReportSpoolService::publish_completion(
-    OperationTicket ticket,
-    OperationOutcome outcome,
-    ReportSpoolResult *result,
-    const char *error) {
-    if (!ticket.valid() || !lock()) return;
+    const bool cancelled = cancel_ticket_.valid() ||
+        (!start_error_ && model != ResmedDeviceModel::AirSense11);
+    const bool done = runtime_.complete();
+    if (!cancelled && round_ready_) {
+        unlock();
+        return true;
+    }
+    if (!cancelled && !done && !start_error_ && !runtime_.failed()) {
+        unlock();
+        return false;
+    }
+
+    if (!cancelled && done && observing_summary_) {
+        // Observers may enqueue other report work. The runtime keeps the
+        // payload until the next poll publishes it to the waiting consumer.
+        observing_summary_ = false;
+        unlock();
+
+        const auto &result = runtime_.result();
+        if (result.complete && result.sha_ok && !result.truncated) {
+            summary_observer_(summary_context_, observed_command_, &result);
+        }
+        return true;
+    }
 
     completion_.clear();
-    completion_.ticket = ticket;
-    completion_.outcome = outcome;
-    if (result) completion_.result.move_from(*result);
-    if (error) {
-        snprintf(completion_.error,
-                 sizeof(completion_.error),
-                 "%s",
-                 error);
+    completion_.ticket = active_ticket_;
+    if (cancelled) {
+        round_.clear();
+        round_ready_ = false;
+        completion_.outcome = OperationOutcome::cancelled();
+    } else if (done) {
+        runtime_.move_result_to(completion_.result);
+        completion_.outcome = OperationOutcome::succeeded();
+    } else {
+        const auto status = runtime_.status();
+        const char *error = start_error_ ? start_error_ :
+            status.error.empty() ? "spool_fetch_failed" : status.error.c_str();
+        snprintf(completion_.error, sizeof(completion_.error), "%s", error);
+        completion_.outcome = OperationOutcome::failed();
     }
-    if (active_ticket_ == ticket) active_ticket_ = {};
-    if (cancel_ticket_ == ticket) cancel_ticket_ = {};
+
     completion_ready_ = true;
+    active_ticket_ = {};
+    cancel_ticket_ = {};
     unlock();
+
+    start_error_ = nullptr;
+    observing_summary_ = false;
+    runtime_.reset();
+    return true;
 }
 
 }  // namespace aircannect

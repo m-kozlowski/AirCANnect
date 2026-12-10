@@ -54,17 +54,13 @@ private:
     bool lock(uint32_t timeout_ms = 10) const;
     void unlock() const;
 
-    bool take_queued(ReportSpoolFetchCommand &command,
-                     OperationTicket &ticket);
-    bool take_cancel_request(OperationTicket &ticket);
-    bool round_waiting() const;
+    bool take_queued(ReportSpoolFetchCommand &command);
     bool publish_completed_round();
-    void clear_published_round(OperationTicket ticket);
-    void publish_completion(OperationTicket ticket,
-                            OperationOutcome outcome,
-                            ReportSpoolResult *result,
-                            const char *error);
+    bool finish_if_ready(ResmedDeviceModel model);
 
+    // A request can fail before the runtime starts. The RPC owner keeps this
+    // reason until it can publish the completion.
+    const char *start_error_ = nullptr;
     ReportSpoolRuntime runtime_;
     ReportSpoolFetchCommand queued_command_;
     OperationTicket queued_ticket_;

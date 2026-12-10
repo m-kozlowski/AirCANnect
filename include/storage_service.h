@@ -112,6 +112,17 @@ struct EdfStorageEnqueueBlock {
     int used_slots = -1;
 };
 
+struct StorageSlotSnapshot {
+    unsigned read_jobs;
+    unsigned prepared_reads;
+    unsigned read_completions;
+    unsigned scan_jobs;
+    unsigned scan_completions;
+    unsigned path_jobs;
+    unsigned path_completions;
+    unsigned pending_releases;
+};
+
 struct StorageWorkloadSnapshot {
     bool valid = false;
     bool available = false;
@@ -251,6 +262,7 @@ void publish_activity(const ActivitySnapshot &activity,
 
 // Status
 StorageStatusPort &status_port();
+StorageSlotSnapshot slot_snapshot();
 StorageWorkloadSnapshot workload_snapshot();
 StorageEdfStatusSnapshot edf_status_snapshot();
 bool try_edf_capture_fault(EdfCaptureFault &out);

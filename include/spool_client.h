@@ -38,6 +38,7 @@ public:
     void reset();
 
     bool active() const;
+    const ReportSpoolResult &result() const { return result_; }
     bool complete() const { return state_ == State::Done; }
     bool failed() const { return state_ == State::Failed; }
     const SpoolClientStatus &status() const { return status_; }

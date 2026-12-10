@@ -4,6 +4,7 @@
 #include <freertos/semphr.h>
 
 #include "storage_path_port.h"
+#include "storage_slot_releases.h"
 
 namespace aircannect {
 
@@ -17,6 +18,7 @@ public:
     void set_task_available(bool available);
     bool step();
     bool release_media();
+    StorageSlotCounts slot_counts() const { return releases_.counts(); }
 
     OperationSubmission request(const StoragePathCommand &command) override;
     bool abandon(OperationTicket ticket) override;
@@ -30,7 +32,6 @@ private:
     struct JobSlot {
         bool used = false;
         bool started = false;
-        bool abandoned = false;
         OperationTicket ticket;
         StoragePathOperation operation = StoragePathOperation::Stat;
         uint64_t sequence = 0;
@@ -71,6 +72,7 @@ private:
     JobSlot *jobs_ = nullptr;
     CompletionSlot *completions_ = nullptr;
     size_t job_count_ = 0;
+    StorageSlotReleases<Capacity> releases_;
     uint32_t next_ticket_id_ = 0;
     uint64_t next_sequence_ = 0;
 };
