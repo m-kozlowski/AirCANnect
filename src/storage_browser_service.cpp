@@ -10,6 +10,7 @@
 #include <freertos/semphr.h>
 
 #include "debug_log.h"
+#include "large_allocator.h"
 #include "memory_manager.h"
 #include "prepared_byte_transfer.h"
 #include "runtime_clock.h"
@@ -89,7 +90,6 @@ private:
     bool lock(uint32_t timeout_ms = 20) const;
     void unlock() const;
 
-    bool start_pending_locked();
     bool ensure_dir_open_locked();
     bool append_entry_locked(const char *name, bool directory, uint64_t size,
                              uint64_t modified);
@@ -128,9 +128,7 @@ private:
     bool sort_source_is_entries_ = true;
     bool sort_merge_active_ = false;
 
-    char pending_path_[AC_STORAGE_PATH_MAX] = {};
-    bool pending_ = false;
-    bool pending_by_name_ = false;
+    std::shared_ptr<StorageDirectorySnapshot> pending_;
     char error_path_[AC_STORAGE_PATH_MAX] = {};
     char error_[AC_STORAGE_ERROR_MAX] = {};
 };
@@ -177,6 +175,17 @@ StorageDirectorySnapshot::~StorageDirectorySnapshot() {
     if (entries_) Memory::free(entries_);
     if (sort_entries_) Memory::free(sort_entries_);
     if (names_) Memory::free(names_);
+}
+
+StorageListingRead StorageDirectorySnapshot::status(char *error, size_t error_size) const {
+    const auto state = status_.load(std::memory_order_acquire);
+    if (state == StorageListingRead::Error) copy_cstr(error, error_size, error_);
+    return state;
+}
+
+void StorageDirectorySnapshot::fail(const char *error) {
+    error_ = error;
+    status_.store(StorageListingRead::Error, std::memory_order_release);
 }
 
 bool StorageDirectorySnapshot::entry(size_t index,
@@ -271,8 +280,29 @@ StorageListingRead StorageDirectoryListing::read(
 
     const bool active_same = build_ && build_->by_name_ == by_name &&
         strcmp(build_->path(), path) == 0;
-    const bool pending_same = pending_ && pending_by_name_ == by_name &&
-        strcmp(pending_path_, path) == 0;
+    const bool pending_same = pending_ && pending_->by_name_ == by_name &&
+        strcmp(pending_->path(), path) == 0;
+
+    if (!refresh && !active_same && !pending_same) {
+        const int ready = find_snapshot_locked(path, by_name);
+        if (ready >= 0) {
+            touch_snapshot_locked(static_cast<size_t>(ready));
+            snapshot_out = snapshots_[ready];
+            unlock();
+            return StorageListingRead::Ready;
+        }
+
+        if (strcmp(error_path_, path) == 0 && error_[0]) {
+            copy_cstr(error_out, error_out_size, error_);
+            unlock();
+            return StorageListingRead::Error;
+        }
+    }
+
+    if (pending_ && !pending_same && !active_same) {
+        unlock();
+        return StorageListingRead::Preparing;
+    }
 
     if (refresh) {
         for (auto &snapshot : snapshots_) {
@@ -280,38 +310,25 @@ StorageListingRead StorageDirectoryListing::read(
         }
     }
 
-    if (refresh && !active_same && !pending_same) {
-        copy_cstr(pending_path_, sizeof(pending_path_), path);
-        pending_by_name_ = by_name;
-        pending_ = true;
+    if (active_same || pending_same) {
+        snapshot_out = active_same ? build_ : pending_;
+    } else {
+        try {
+            pending_ = std::allocate_shared<StorageDirectorySnapshot>(
+                LargeAllocator<StorageDirectorySnapshot>());
+        } catch (const std::bad_alloc &) {
+            copy_cstr(error_out, error_out_size, "snapshot_alloc");
+            unlock();
+            return StorageListingRead::Error;
+        }
+
+        copy_cstr(pending_->path_, sizeof(pending_->path_), path);
+        pending_->by_name_ = by_name;
+        snapshot_out = pending_;
         error_path_[0] = 0;
         error_[0] = 0;
     }
 
-    if (active_same || pending_same || refresh) {
-        unlock();
-        return StorageListingRead::Preparing;
-    }
-
-    const int ready = find_snapshot_locked(path, by_name);
-    if (ready >= 0) {
-        touch_snapshot_locked(static_cast<size_t>(ready));
-        snapshot_out = snapshots_[ready];
-        unlock();
-        return StorageListingRead::Ready;
-    }
-
-    if (strcmp(error_path_, path) == 0 && error_[0]) {
-        copy_cstr(error_out, error_out_size, error_);
-        unlock();
-        return StorageListingRead::Error;
-    }
-
-    copy_cstr(pending_path_, sizeof(pending_path_), path);
-    pending_by_name_ = by_name;
-    pending_ = true;
-    error_path_[0] = 0;
-    error_[0] = 0;
     unlock();
     return StorageListingRead::Preparing;
 }
@@ -337,33 +354,6 @@ void StorageDirectoryListing::clear_build_locked() {
     sort_destination_ = 0;
     sort_source_is_entries_ = true;
     sort_merge_active_ = false;
-}
-
-bool StorageDirectoryListing::start_pending_locked() {
-    if (!pending_) return false;
-
-    clear_build_locked();
-    // A previous listing must not mask this scan's terminal error.
-    const int previous = find_snapshot_locked(pending_path_, pending_by_name_);
-    if (previous >= 0) snapshots_[previous].reset();
-
-    std::shared_ptr<StorageDirectorySnapshot> snapshot(
-        new (std::nothrow) StorageDirectorySnapshot());
-    if (!snapshot) {
-        copy_cstr(error_path_, sizeof(error_path_),
-                  pending_path_);
-        copy_cstr(error_, sizeof(error_), "snapshot_alloc");
-        pending_ = false;
-        return false;
-    }
-
-    copy_cstr(snapshot->path_, sizeof(snapshot->path_), pending_path_);
-    snapshot->by_name_ = pending_by_name_;
-    build_ = snapshot;
-    phase_ = Phase::Scanning;
-    scanned_ = 0;
-    pending_ = false;
-    return true;
 }
 
 bool StorageDirectoryListing::ensure_dir_open_locked() {
@@ -458,6 +448,7 @@ bool StorageDirectoryListing::append_entry_locked(const char *name,
 
 void StorageDirectoryListing::fail_locked(const char *error) {
     if (build_) {
+        build_->fail(error);
         copy_cstr(error_path_, sizeof(error_path_),
                   build_->path());
     }
@@ -491,6 +482,7 @@ void StorageDirectoryListing::publish_locked() {
         }
     }
 
+    build_->status_.store(StorageListingRead::Ready, std::memory_order_release);
     snapshots_[slot] = build_;
     touch_snapshot_locked(static_cast<size_t>(slot));
     error_path_[0] = 0;
@@ -580,8 +572,11 @@ StorageBrowserStep StorageDirectoryListing::sort_step_locked() {
 }
 
 StorageBrowserStep StorageDirectoryListing::step_locked() {
-    if (!build_) (void)start_pending_locked();
-    if (!build_) return StorageBrowserStep::Idle;
+    if (!build_) {
+        if (!pending_) return StorageBrowserStep::Idle;
+        build_ = std::move(pending_);
+        phase_ = Phase::Scanning;
+    }
 
     if (phase_ == Phase::Sorting) {
         return sort_step_locked();
@@ -935,6 +930,8 @@ void StorageDirectoryListing::shutdown() {
     begin();
     if (!lock(20)) return;
 
+    if (build_) build_->fail("service_unavailable");
+    if (pending_) pending_->fail("service_unavailable");
     close_dir_locked();
     unlock();
 }
@@ -1172,8 +1169,10 @@ StorageBrowserStep StorageBrowserService::step() {
 bool StorageDirectoryListing::release_media() {
     if (!lock(0)) return false;
 
+    if (build_) build_->fail("storage_usb");
+    if (pending_) pending_->fail("storage_usb");
     clear_build_locked();
-    pending_ = false;
+    pending_.reset();
     error_path_[0] = 0;
     error_[0] = 0;
     for (auto &snapshot : snapshots_) snapshot.reset();

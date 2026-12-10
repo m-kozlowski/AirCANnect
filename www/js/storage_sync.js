@@ -6,7 +6,7 @@
     let storageOffset = 0;
     let storageLimit = 64;
     let storageNextOffset = null;
-    let storageListRequestSeq = 0;
+    let storageListController = null;
     let storageRefreshOnOpen = false;
     let storageOperationData = null;
     let storageUsbState = "local";
@@ -37,38 +37,16 @@
       return text || ("HTTP " + status);
     }
 
-    async function fetchStorageList(path, offset, limit, refresh, requestSeq) {
-      let forceRefresh = !!refresh;
-      const deadline = Date.now() + 30000;
-      while (Date.now() < deadline && requestSeq === storageListRequestSeq) {
-        const url = "/api/storage/list?path=" + encodeURIComponent(path) +
-          "&sort=" + storageSort +
-          "&offset=" + encodeURIComponent(offset || 0) +
-          "&limit=" + encodeURIComponent(limit || 128) +
-          (forceRefresh ? "&refresh=1" : "");
-        forceRefresh = false;
+    async function fetchStorageList(path, offset, limit, refresh, signal) {
+      const url = "/api/storage/list?path=" + encodeURIComponent(path) +
+        "&sort=" + storageSort +
+        "&offset=" + encodeURIComponent(offset || 0) +
+        "&limit=" + encodeURIComponent(limit || 128) +
+        (refresh ? "&refresh=1" : "");
 
-        const response = await AirCANnect.http.request(url, {cache: "no-store"});
-        const text = await response.text();
-        if (response.status === 202) {
-          let retryMs = 750;
-          try {
-            const pending = JSON.parse(text);
-            const requestedRetry = Number(pending && pending.retry_ms);
-            if (Number.isFinite(requestedRetry)) {
-              retryMs = Math.min(5000, Math.max(250, requestedRetry));
-            }
-          } catch (_) {}
-          const remainingMs = Math.max(0, deadline - Date.now());
-          await AirCANnect.time.delay(Math.min(retryMs, remainingMs));
-          continue;
-        }
-        if (!response.ok) {
-          throw new Error(storageErrorText(text, response.status));
-        }
-        return JSON.parse(text);
-      }
-      throw new Error("list_prepare_timeout");
+      const response = await AirCANnect.http.request(url, {cache: "no-store", signal});
+      if (!response.ok) throw new Error(storageErrorText(await response.text(), response.status));
+      return response.json();
     }
 
     function storageParentPath(path) {
@@ -336,7 +314,10 @@
 
     async function loadStorageList(reset) {
       if (storageUsbState !== "local") return;
-      const requestSeq = ++storageListRequestSeq;
+      storageListController?.abort();
+      const controller = new AbortController();
+      storageListController = controller;
+
       if (reset) {
         storageOffset = 0;
         storageClearSelection();
@@ -344,13 +325,15 @@
       storageSetBadge(i18n.message("ui.loading"), "warn");
       try {
         const data = await fetchStorageList(storagePath,
-          storageOffset, storageLimit, reset, requestSeq);
-        if (requestSeq !== storageListRequestSeq) return;
+          storageOffset, storageLimit, reset, controller.signal);
+        if (controller.signal.aborted) return;
         renderStorageList(data);
       } catch (error) {
-        if (requestSeq !== storageListRequestSeq) return;
+        if (controller.signal.aborted) return;
         storageSetBadge(i18n.message("status.unavailable"), "bad");
         AirCANnect.ui.message("storageMsg", i18n.error(error), false, true);
+      } finally {
+        if (storageListController === controller) storageListController = null;
       }
     }
 
@@ -1259,6 +1242,7 @@
       loadSmbSyncStatus();
       loadSleepHqSyncStatus();
     });
+    AirCANnect.pages.onLeave("storage", () => storageListController?.abort());
     AirCANnect.pages.onLoad("storage", (refresh) => {
       const path = new URLSearchParams(location.hash.split("?")[1]).get("path") || "/";
       if (path !== storagePath) {

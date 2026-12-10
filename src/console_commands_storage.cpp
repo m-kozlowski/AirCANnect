@@ -511,8 +511,6 @@ void StorageConsoleCommands::execute_storage(
         if (read == StorageListingRead::Preparing) {
             out.print("[STORAGE] listing ");
             out.println(path);
-        } else if (state.listing_snapshot) {
-            print_storage_listing_header(out, *state.listing_snapshot);
         }
         return;
     }
@@ -654,19 +652,19 @@ void StorageConsoleCommands::poll_storage(
     if (state.storage_operation == StorageOperation::None) return;
 
     if (state.storage_operation == StorageOperation::List) {
-        if (!state.listing_snapshot) {
+        if (state.listing_offset == 0) {
             char error[AC_STORAGE_ERROR_MAX] = {};
-            const StorageListingRead read = storage_browser_.listing(
-                state.operation_path,
-                false,
-                state.listing_snapshot,
-                error,
-                sizeof(error));
+            const StorageListingRead read = state.listing_snapshot
+                ? state.listing_snapshot->status(error, sizeof(error))
+                : storage_browser_.listing(state.operation_path, true,
+                                           state.listing_snapshot, error, sizeof(error));
+
             if (read == StorageListingRead::Preparing) return;
             if (read != StorageListingRead::Ready ||
                 !state.listing_snapshot) {
                 out.print("[STORAGE] list failed: ");
                 out.println(error[0] ? error : "error");
+                state.listing_snapshot.reset();
                 state.storage_operation = StorageOperation::None;
                 state.operation_path[0] = '\0';
                 return;
