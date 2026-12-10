@@ -1,0 +1,95 @@
+name: Development firmware
+
+on:
+  schedule:
+    - cron: '27 2 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+# Choose the next version after the preceding dev publication has finished.
+concurrency:
+  group: development-firmware
+  queue: max
+
+jobs:
+  build:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Choose development revision and version
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DEV_MANIFEST: https://aircannect.empeka.pl/ota/dev/aircannect-release.json
+        run: |
+          sha=$(gh api "repos/$GH_REPO/commits/dev" --jq .sha)
+          status=$(curl -sSL --retry 3 -o manifest.json -w '%{http_code}' \
+            "$DEV_MANIFEST?run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT")
+          case "$status" in
+            200)
+              published=$(jq -er .source_commit manifest.json)
+              if [[ "$published" == "$sha" ]]; then
+                echo "Already published $sha"
+                exit 0
+              fi
+              number=$(jq -er '.version | capture("-dev\\.(?<n>[0-9]+)$").n | tonumber + 1' manifest.json)
+              ;;
+            404) number=1 ;;
+            *) echo "Development manifest returned HTTP $status" >&2; exit 1 ;;
+          esac
+
+          tag=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
+          [[ "$tag" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]
+          next_patch=$((BASH_REMATCH[3] + 1))
+          echo "version=v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$next_patch-dev.$number" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Check out development firmware
+        if: steps.source.outputs.sha != ''
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ steps.source.outputs.sha }}
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Build development firmware and refresh caches
+        if: steps.source.outputs.sha != ''
+        uses: ./.github/actions/build-firmware
+        with:
+          source-sha: ${{ steps.source.outputs.sha }}
+          dev-version: ${{ steps.source.outputs.version }}
+
+      - name: Write development release notes
+        if: steps.source.outputs.sha != ''
+        run: git log -1 --format='%h %s' > dist/RELEASE_NOTES.md
+
+      - name: Upload development OTA feed
+        id: upload
+        if: steps.source.outputs.sha != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: dev-ota-${{ github.run_attempt }}
+          path: |
+            dist/*.bin.zlib
+            dist/aircannect-release.json
+            dist/RELEASE_NOTES.md
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: build
+    if: needs.build.outputs.artifact != ''
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/pages.yml
+    with:
+      dev_artifact_id: ${{ needs.build.outputs.artifact }}

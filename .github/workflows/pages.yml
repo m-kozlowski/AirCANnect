@@ -5,24 +5,34 @@ on:
     workflows: [firmware]
     types: [completed]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      dev_artifact_id:
+        description: Development OTA artifact from the calling firmware build
+        type: string
+        required: true
 
 permissions: {}
 
 concurrency:
   group: github-pages
-  cancel-in-progress: false
+  queue: max
+
+env:
+  DEV_FEED: https://aircannect.empeka.pl/ota/dev/
 
 jobs:
   build:
     if: >-
       github.ref_name == github.event.repository.default_branch &&
-      (github.event_name == 'workflow_dispatch' ||
+      (github.event_name != 'workflow_run' ||
        github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v6
+      - name: Check out site sources
+        uses: actions/checkout@v6
         with:
           persist-credentials: false
 
@@ -31,7 +41,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          tag=$(gh release view --json tagName --jq .tagName)
+          tag=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
           gh release download "$tag" --dir "$RUNNER_TEMP/release" \
             --pattern '*-initial.zip' --pattern aircannect-release.json --pattern RELEASE_NOTES.md
 
@@ -43,6 +53,18 @@ jobs:
           "$RUNNER_TEMP/pages-venv/bin/python" python/tools/build_pages.py \
             --tag "$tag" --release-dir "$RUNNER_TEMP/release" \
             --esp-web-tools "$RUNNER_TEMP/package" --output _site
+
+      - name: Include newly built development feed
+        if: inputs.dev_artifact_id != ''
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ inputs.dev_artifact_id }}
+          merge-multiple: true
+          path: _site/ota/dev
+
+      - name: Carry forward the published development feed
+        if: inputs.dev_artifact_id == ''
+        run: python3 python/tools/restore_dev_feed.py "$DEV_FEED" _site/ota/dev
 
       - uses: actions/upload-pages-artifact@v5
         with:

@@ -169,6 +169,7 @@ def write_release_manifest(
     output_dir: pathlib.Path, version: str,
     targets: dict[str, dict[str, object]],
     migrate_url: list[str] | None = None,
+    source_commit: str | None = None,
 ) -> pathlib.Path:
     manifest = {
         "schema": MANIFEST_SCHEMA,
@@ -177,6 +178,9 @@ def write_release_manifest(
         "release_notes_url": RELEASE_NOTES_FILENAME,
         "targets": targets,
     }
+    if source_commit:
+        manifest["source_commit"] = source_commit
+
     if migrate_url:
         old, new = migrate_url
         manifest["migrate_url"] = {"from": old, "to": new}
@@ -197,6 +201,7 @@ def parse_args() -> argparse.Namespace:
         metavar="NAME",
         help="PlatformIO environment to build; repeat to select multiple targets",
     )
+    parser.add_argument("--dev-version", help="development version embedded in firmware and its OTA manifest")
     parser.add_argument("--pio", default="pio",
                         help="PlatformIO executable")
     parser.add_argument("--output", type=pathlib.Path,
@@ -220,6 +225,11 @@ def main() -> None:
     args = parse_args()
     output_dir = args.output.resolve()
     version, commit, source_date_epoch = source_identity()
+    if args.dev_version:
+        if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]+", args.dev_version):
+            raise ValueError(f"invalid development version: {args.dev_version}")
+        version = args.dev_version
+
     environments = args.environments or DEFAULT_ENVIRONMENTS
 
     if output_dir.exists():
@@ -243,7 +253,8 @@ def main() -> None:
         artifacts.extend(target_artifacts)
 
     write_checksums(output_dir, artifacts)
-    write_release_manifest(output_dir, version, targets, args.migrate_url)
+    write_release_manifest(output_dir, version, targets, args.migrate_url,
+                           source_commit=commit if args.dev_version else None)
 
     print(
         f"packaged {version} ({commit[:12]}) for "

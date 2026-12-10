@@ -12,8 +12,6 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    env:
-      PLATFORMIO_BUILD_CACHE_DIR: ${{ github.workspace }}/.pio/build-cache
 
     steps:
       - name: Check out source
@@ -22,60 +20,13 @@ jobs:
           fetch-depth: 0
           submodules: recursive
 
-      - name: Cache PlatformIO dependencies
-        continue-on-error: true
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cache/pip
-            ~/.platformio/.cache
-            ~/.platformio/packages
-            ~/.platformio/platforms
-            .pio/libdeps
-          key: >-
-            ${{ runner.os }}-pio-${{ hashFiles('requirements-ci.txt') }}-deps-${{
-            hashFiles('platformio.ini', 'platformio-*.ini',
-            'python/tools/generate_libsmb2.py', '.gitmodules',
-            'patches/libsmb2/**',
-            'third_party/libsmb2-pio/**') }}
-          restore-keys: |
-            ${{ runner.os }}-pio-${{ hashFiles('requirements-ci.txt') }}-deps-
-
-      - name: Cache PlatformIO build objects
-        continue-on-error: true
-        uses: actions/cache@v6
-        with:
-          path: .pio/build-cache
-          key: >-
-            ${{ runner.os }}-pio-${{ hashFiles('requirements-ci.txt') }}-build-${{
-            hashFiles('platformio.ini', 'platformio-*.ini',
-            'python/tools/generate_libsmb2.py', '.gitmodules',
-            'patches/libsmb2/**',
-            'third_party/libsmb2-pio/**') }}-${{ github.sha }}
-          restore-keys: |
-            ${{ runner.os }}-pio-${{ hashFiles('requirements-ci.txt') }}-build-${{ hashFiles('platformio.ini', 'platformio-*.ini', 'python/tools/generate_libsmb2.py', '.gitmodules', 'patches/libsmb2/**', 'third_party/libsmb2-pio/**') }}-
-            ${{ runner.os }}-pio-${{ hashFiles('requirements-ci.txt') }}-build-
-
-      - name: Create build environment
-        run: |
-          python3 -m venv .ci-venv
-          .ci-venv/bin/python -m pip install \
-            --disable-pip-version-check \
-            -r requirements-ci.txt
-
-      - name: Check WebUI translations
-        run: |
-          PATH="$PWD/.ci-venv/bin:$PATH" \
-            .ci-venv/bin/python python/tools/web_localization.py --descriptors
-
       - name: Build firmware artifacts
+        uses: ./.github/actions/build-firmware
         env:
           OTA_MIGRATE_FROM: ${{ vars.OTA_MIGRATE_FROM }}
           OTA_MIGRATE_TO: ${{ vars.OTA_MIGRATE_TO }}
-        run: |
-          .ci-venv/bin/python python/tools/build_release.py \
-            --pio .ci-venv/bin/pio \
-            --output dist
+        with:
+          source-sha: ${{ github.sha }}
 
       - name: Build release notes
         run: |

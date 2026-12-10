@@ -1,0 +1,98 @@
+name: Build AirCANnect firmware
+description: Restore PlatformIO caches and package the supported boards
+inputs:
+  source-sha:
+    description: Commit checked out for compilation
+    required: true
+  output:
+    description: Firmware artifact directory
+    default: dist
+  dev-version:
+    description: Publish a development build and refresh the default-branch caches
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Restore PlatformIO dependencies
+      id: deps
+      continue-on-error: true
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ~/.cache/pip
+          ~/.platformio/.cache
+          ~/.platformio/packages
+          ~/.platformio/platforms
+          .pio/libdeps
+        key: >-
+          ${{ runner.os }}-pio-${{ hashFiles('requirements-ci.txt') }}-deps-${{
+          hashFiles('platformio.ini', 'platformio-*.ini',
+          'python/tools/generate_libsmb2.py', '.gitmodules',
+          'patches/libsmb2/**',
+          'third_party/libsmb2-pio/**') }}
+        restore-keys: |
+          ${{ runner.os }}-pio-${{ hashFiles('requirements-ci.txt') }}-deps-
+
+    - name: Restore PlatformIO build objects
+      id: objects
+      continue-on-error: true
+      uses: actions/cache/restore@v6
+      with:
+        path: .pio/build-cache
+        key: >-
+          ${{ runner.os }}-pio-${{ hashFiles('requirements-ci.txt') }}-build-${{
+          hashFiles('platformio.ini', 'platformio-*.ini',
+          'python/tools/generate_libsmb2.py', '.gitmodules',
+          'patches/libsmb2/**',
+          'third_party/libsmb2-pio/**') }}-${{ inputs.source-sha }}
+        restore-keys: |
+          ${{ runner.os }}-pio-${{ hashFiles('requirements-ci.txt') }}-build-${{ hashFiles('platformio.ini', 'platformio-*.ini', 'python/tools/generate_libsmb2.py', '.gitmodules', 'patches/libsmb2/**', 'third_party/libsmb2-pio/**') }}-
+          ${{ runner.os }}-pio-${{ hashFiles('requirements-ci.txt') }}-build-
+
+    - name: Create build environment
+      shell: bash
+      run: |
+        python3 -m venv .ci-venv
+        .ci-venv/bin/python -m pip install \
+          --disable-pip-version-check \
+          -r requirements-ci.txt
+
+    - name: Check WebUI translations
+      shell: bash
+      run: |
+        PATH="$PWD/.ci-venv/bin:$PATH" \
+          .ci-venv/bin/python python/tools/web_localization.py --descriptors
+
+    - name: Build firmware artifacts
+      shell: bash
+      env:
+        OUTPUT_DIR: ${{ inputs.output }}
+        DEV_VERSION: ${{ inputs.dev-version }}
+      run: |
+        args=()
+        if [[ -n "$DEV_VERSION" ]]; then
+          args+=(--dev-version "$DEV_VERSION")
+        fi
+        .ci-venv/bin/python python/tools/build_release.py \
+          --pio .ci-venv/bin/pio --output "$OUTPUT_DIR" "${args[@]}"
+
+    - name: Save PlatformIO dependencies
+      if: inputs.dev-version != '' && steps.deps.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v6
+      with:
+        path: |
+          ~/.cache/pip
+          ~/.platformio/.cache
+          ~/.platformio/packages
+          ~/.platformio/platforms
+          .pio/libdeps
+        key: ${{ steps.deps.outputs.cache-primary-key }}
+
+    - name: Save PlatformIO build objects
+      if: inputs.dev-version != '' && steps.objects.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v6
+      with:
+        path: .pio/build-cache
+        key: ${{ steps.objects.outputs.cache-primary-key }}
