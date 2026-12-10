@@ -4,14 +4,13 @@ on:
   workflow_run:
     workflows: [firmware]
     types: [completed]
-  schedule:
-    - cron: '27 2 * * *'
   workflow_dispatch:
+  workflow_call:
     inputs:
-      build_dev:
-        description: Build dev if its published commit has changed
-        type: boolean
-        default: false
+      dev_artifact_id:
+        description: Development OTA artifact from the calling firmware build
+        type: string
+        required: true
 
 permissions: {}
 
@@ -23,7 +22,7 @@ env:
   DEV_FEED: https://aircannect.empeka.pl/ota/dev/
 
 jobs:
-  plan:
+  build:
     if: >-
       github.ref_name == github.event.repository.default_branch &&
       (github.event_name != 'workflow_run' ||
@@ -31,81 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    outputs:
-      publish: ${{ steps.plan.outputs.publish }}
-      dev_sha: ${{ steps.plan.outputs.dev_sha }}
-      stable_tag: ${{ steps.plan.outputs.stable_tag }}
-      dev_version: ${{ steps.plan.outputs.dev_version }}
     steps:
-      - name: Choose source revisions
-        id: plan
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          BUILD_DEV: ${{ github.event_name == 'schedule' || inputs.build_dev }}
-        run: |
-          if [[ "$BUILD_DEV" == true ]]; then
-            sha=$(gh api "repos/$GH_REPO/commits/dev" --jq .sha)
-            status=$(curl -sSL --retry 3 -o manifest.json -w '%{http_code}' \
-              "${DEV_FEED}aircannect-release.json?run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT")
-            case "$status" in
-              200)
-                published=$(jq -er .source_commit manifest.json)
-                if [[ "$published" == "$sha" ]]; then
-                  echo "Already published $sha"
-                  exit 0
-                fi
-                number=$(jq -er '.version | capture("-dev\\.(?<n>[0-9]+)$").n | tonumber + 1' manifest.json)
-                ;;
-              404) number=1 ;;
-              *) echo "Development manifest returned HTTP $status" >&2; exit 1 ;;
-            esac
-            echo "dev_sha=$sha" >> "$GITHUB_OUTPUT"
-          fi
-
-          tag=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
-          if [[ "$BUILD_DEV" == true ]]; then
-            [[ "$tag" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]
-            next_patch=$((BASH_REMATCH[3] + 1))
-            echo "dev_version=v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$next_patch-dev.$number" >> "$GITHUB_OUTPUT"
-          fi
-          echo "stable_tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "publish=true" >> "$GITHUB_OUTPUT"
-
-  build:
-    needs: plan
-    if: needs.plan.outputs.publish == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    env:
-      STABLE_TAG: ${{ needs.plan.outputs.stable_tag }}
-      DEV_SHA: ${{ needs.plan.outputs.dev_sha }}
-    steps:
-      - name: Check out development firmware
-        if: env.DEV_SHA != ''
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ env.DEV_SHA }}
-          fetch-depth: 0
-          submodules: recursive
-          persist-credentials: false
-
-      - name: Build development firmware and refresh caches
-        if: env.DEV_SHA != ''
-        uses: ./.github/actions/build-firmware
-        with:
-          source-sha: ${{ env.DEV_SHA }}
-          dev-version: ${{ needs.plan.outputs.dev_version }}
-          output: ${{ runner.temp }}/dev
-
-      - name: Prepare development feed
-        if: env.DEV_SHA != ''
-        run: |
-          mkdir "$RUNNER_TEMP/feed"
-          mv "$RUNNER_TEMP/dev/"{*.bin.zlib,aircannect-release.json} "$RUNNER_TEMP/feed/"
-          git log -1 --format='%h %s' > "$RUNNER_TEMP/feed/RELEASE_NOTES.md"
-
       - name: Check out site sources
         uses: actions/checkout@v6
         with:
@@ -116,7 +41,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release download "$STABLE_TAG" --dir "$RUNNER_TEMP/release" \
+          tag=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
+          gh release download "$tag" --dir "$RUNNER_TEMP/release" \
             --pattern '*-initial.zip' --pattern aircannect-release.json --pattern RELEASE_NOTES.md
 
           package=$(npm pack --silent --ignore-scripts esp-web-tools@10.5.2 --pack-destination "$RUNNER_TEMP")
@@ -125,14 +51,20 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/pages-venv"
           "$RUNNER_TEMP/pages-venv/bin/pip" install markdown-it-py==3.0.0
           "$RUNNER_TEMP/pages-venv/bin/python" python/tools/build_pages.py \
-            --tag "$STABLE_TAG" --release-dir "$RUNNER_TEMP/release" \
+            --tag "$tag" --release-dir "$RUNNER_TEMP/release" \
             --esp-web-tools "$RUNNER_TEMP/package" --output _site
 
-          if [[ -n "$DEV_SHA" ]]; then
-            mv "$RUNNER_TEMP/feed" _site/ota/dev
-          else
-            python3 python/tools/restore_dev_feed.py "$DEV_FEED" _site/ota/dev
-          fi
+      - name: Include newly built development feed
+        if: inputs.dev_artifact_id != ''
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ inputs.dev_artifact_id }}
+          merge-multiple: true
+          path: _site/ota/dev
+
+      - name: Carry forward the published development feed
+        if: inputs.dev_artifact_id == ''
+        run: python3 python/tools/restore_dev_feed.py "$DEV_FEED" _site/ota/dev
 
       - uses: actions/upload-pages-artifact@v5
         with:
