@@ -36,7 +36,7 @@ static constexpr size_t BROWSER_OPERATION_COUNT =
 static constexpr size_t DOWNLOAD_RING_BYTES = 256 * 1024;
 static constexpr size_t DOWNLOAD_READ_BYTES = 16 * 1024;
 static constexpr size_t DOWNLOAD_READY_BYTES = 32 * 1024;
-static constexpr uint32_t DOWNLOAD_ATTACH_TIMEOUT_MS = 60 * 1000;
+static constexpr uint32_t DOWNLOAD_IDLE_TIMEOUT_MS = 60 * 1000;
 
 }  // namespace
 
@@ -765,10 +765,9 @@ PreparedByteRead StorageDownloadProducer::read(
     uint8_t *buffer,
     size_t max_length,
     size_t offset) {
-    PreparedByteRead result = download.transfer.read(
-        buffer, max_length, offset, nonzero_millis(millis()));
+    if (download.transfer.cancel_requested()) return {};
 
-    return result;
+    return download.transfer.read(buffer, max_length, offset, nonzero_millis(millis()));
 }
 
 void StorageDownloadProducer::finish(StoragePreparedDownload &download) {
@@ -805,30 +804,24 @@ StorageBrowserStep StorageDownloadProducer::step() {
         return StorageBrowserStep::Idle;
     }
 
+    const uint32_t now_ms = nonzero_millis(millis());
+    const uint32_t last_activity_ms = download->transfer.consumer_attached()
+        ? download->transfer.consumer_activity_ms() : download->ready_ms;
+
+    if (last_activity_ms && !download->transfer.consumer_closed() &&
+        millis_elapsed_at_least(now_ms, last_activity_ms, DOWNLOAD_IDLE_TIMEOUT_MS)) {
+        download->transfer.request_cancel();
+    }
+
     if (download->transfer.cancel_requested()) {
+        download->transfer.mark_producer_done();
+        retire_locked(*download, false);
         unlock();
         close_file(*download);
-        if (!lock(20)) return StorageBrowserStep::Waiting;
-        if (active_.get() == download.get()) {
-            retire_locked(*download, false);
-        }
-        unlock();
         return StorageBrowserStep::Idle;
     }
 
     if (download->transfer.producer_done()) {
-        const uint32_t now_ms = nonzero_millis(millis());
-        const bool attach_expired =
-            !download->transfer.consumer_attached() &&
-            millis_deadline_reached(
-                now_ms, download->ready_ms + DOWNLOAD_ATTACH_TIMEOUT_MS);
-
-        if (attach_expired) {
-            retire_locked(*download, !download->error[0]);
-            unlock();
-            return StorageBrowserStep::Idle;
-        }
-
         const bool complete = download->transfer.consumed() == download->size;
         const bool retire = download->transfer.consumer_closed() &&
             (complete || download->error[0]);
@@ -885,24 +878,6 @@ StorageBrowserStep StorageDownloadProducer::step() {
         if (download->transfer.producer_done()) close_file(*download);
         return failed ? StorageBrowserStep::Idle
                       : StorageBrowserStep::Working;
-    }
-
-    const uint32_t now_ms = nonzero_millis(millis());
-    if (!download->transfer.consumer_attached() && millis_deadline_reached(
-            now_ms, download->ready_ms + DOWNLOAD_ATTACH_TIMEOUT_MS)) {
-        download->transfer.request_cancel();
-        unlock();
-        return StorageBrowserStep::Working;
-    }
-    if (download->transfer.consumer_attached() &&
-        !download->transfer.consumer_closed() &&
-        millis_deadline_reached(
-            now_ms,
-            download->transfer.consumer_activity_ms() +
-                DOWNLOAD_ATTACH_TIMEOUT_MS)) {
-        download->transfer.request_cancel();
-        unlock();
-        return StorageBrowserStep::Working;
     }
 
     size_t span_length = 0;
