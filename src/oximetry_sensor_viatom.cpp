@@ -45,7 +45,7 @@ bool decode_viatom_reading(const BleSensorFrameView &frame,
                            uint8_t &battery,
                            uint8_t &battery_state,
                            uint8_t &motion,
-                           uint8_t &pi,
+                           float &pi,
                            uint16_t &spo2_raw,
                            uint16_t &pulse_raw,
                            bool &invalid) {
@@ -58,7 +58,7 @@ bool decode_viatom_reading(const BleSensorFrameView &frame,
     battery = payload[7];
     battery_state = payload[8];
     motion = payload[9];
-    pi = payload[10];
+    pi = decode_viatom_pi(payload[10]);
     lead_state = payload[11] & 0x01;
 
     spo2_raw = spo2 > 0 && spo2 <= 100 ? encode_sfloat_int_value(spo2) : PLX_SFLOAT_NAN;
@@ -320,7 +320,7 @@ void BleSensorProtocolEngine::viatom_notify(const uint8_t *data, size_t len) {
     uint8_t battery = 0xff;
     uint8_t battery_state = 0xff;
     uint8_t motion = 0;
-    uint8_t pi = 0;
+    float pi = -1;
     bool invalid = true;
 
     const bool decoded = decode_viatom_reading(
@@ -349,9 +349,9 @@ void BleSensorProtocolEngine::viatom_notify(const uint8_t *data, size_t len) {
               static_cast<unsigned>(lead_state),
               static_cast<unsigned>(battery),
               static_cast<unsigned>(battery_state),
-              static_cast<double>(pi) / 10.0, unsigned(motion));
-    emit_sample(spo2_raw, pulse_raw, invalid, true, worn,
-                charging, pi == 0xff ? -1.0f : pi / 10.0f, motion);
+              static_cast<double>(pi), unsigned(motion));
+
+    emit_sample(spo2_raw, pulse_raw, invalid, true, worn, charging, pi, motion);
 }
 
 void BleSensorProtocolEngine::viatom_reset_rx() {

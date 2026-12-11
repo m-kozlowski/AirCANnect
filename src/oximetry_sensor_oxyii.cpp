@@ -488,7 +488,7 @@ void BleSensorProtocolEngine::oxyii_notify(const uint8_t *data, size_t len) {
         !(p[5] == 3 && oxyii_.file_open && oxyii_.off_finger));
     const bool contact = observe_wear(evidence, charging, millis());
     oxyii_.off_finger = charging || !contact;
-    const float pi = contact ? p[7] / 10.0f : -1.0f;
+    const float pi = contact ? decode_viatom_pi(p[7]) : -1.0f;
     const int16_t motion = contact && frame.payload_len >= 12 ? p[11] : -1;
 
     Log::logf(CAT_OXI, LOG_DEBUG,
