@@ -384,6 +384,12 @@ bool ota_parse_release_manifest(const char *json,
         return false;
     }
 
+    const JsonString commit = root["source_commit"].as<JsonString>();
+    if (commit.size() == sizeof(manifest.source_commit) - 1 &&
+        strspn(commit.c_str(), "0123456789abcdef") == commit.size()) {
+        memcpy(manifest.source_commit, commit.c_str(), commit.size());
+    }
+
     const char *release_notes_url =
         root["release_notes_url"].as<const char *>();
     if (release_notes_url && *release_notes_url &&

@@ -20,6 +20,7 @@ struct OtaReleaseArtifact {
 
 struct OtaReleaseManifest {
     char version[AC_OTA_RELEASE_VERSION_MAX] = {};
+    char source_commit[41] = {};
     char release_notes_url[AC_OTA_RELEASE_NOTES_URL_MAX] = {};
     bool raw_available = false;
     bool zlib_available = false;
