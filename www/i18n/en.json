@@ -1057,6 +1057,7 @@
   "ota.sending_resmed": "Sending to ResMed{target}",
   "ota.upload_finished": "Upload finished",
   "ota.upload_incomplete": "Upload was not completed",
+  "ota.upload_unconfirmed": "The device has not confirmed the installation yet.",
   "ota.uploading": "Uploading",
   "ota.uploading_name": "Uploading {name}",
   "ota.uploading_progress": "Uploading...",

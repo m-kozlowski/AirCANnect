@@ -1061,6 +1061,7 @@
   "ota.sending_resmed": "Wysyłanie do ResMed{target}",
   "ota.upload_finished": "Wysyłanie zakończone",
   "ota.upload_incomplete": "Wysyłanie nie zostało ukończone",
+  "ota.upload_unconfirmed": "Urządzenie jeszcze nie potwierdziło instalacji.",
   "ota.uploading": "Wysyłanie",
   "ota.uploading_name": "Wysyłanie {name}",
   "ota.uploading_progress": "Wysyłanie...",

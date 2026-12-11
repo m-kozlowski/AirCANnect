@@ -524,7 +524,7 @@
     #therapyBadge { white-space: nowrap; }
     #therapyElapsed { text-transform: none; font-variant-numeric: tabular-nums; }
 
-    .badge.warn {
+    .badge.warn, .msg.warn {
       color: var(--orange);
       border-color: #7a5525;
       background: #372817;
@@ -767,6 +767,12 @@
       background: #123323;
       color: var(--green);
       border: 1px solid #236b45;
+    }
+
+    .msg.warn {
+      display: block;
+      border-style: solid;
+      border-width: 1px;
     }
 
     .msg.err {

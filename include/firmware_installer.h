@@ -41,6 +41,7 @@ struct FirmwareInstallStatus {
     size_t wire_bytes = 0;
     size_t wire_total_size = 0;
     uint8_t progress_percent = 0;
+    const char *running_partition = "";
     String partition;
     String last_error;
 };

@@ -31,6 +31,7 @@ struct OtaStatusSnapshot {
     uint8_t progress_percent = 0;
     String method = "idle";
     String encoding = "auto";
+    const char *running_partition = "";
     String partition;
     String last_error;
     String update_version;

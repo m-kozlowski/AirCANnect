@@ -4,6 +4,7 @@
     const i18n = AirCANnect.i18n;
 
     let otaData = null;
+    let fileUpload = null;
     let lastOtaEventId = "";
     const resmedOtaRate = {
       phase: "",
@@ -54,8 +55,34 @@
 
     function applyOtaSnapshot(data) {
       otaData = data;
+      observeFileUpload(data);
       renderOta(data);
       return data;
+    }
+
+    function observeFileUpload(data) {
+      if (!fileUpload) return;
+
+      const target = fileUpload.partition;
+      if (target && data.running_partition === target) {
+        fileUpload = null;
+        location.reload();
+        return;
+      }
+
+      if (data.http_ready && data.method === "http" && data.partition === target) {
+        fileUpload = null;
+        AirCANnect.ui.message("otaMsg", i18n.message("ota.restarting"), true, true);
+        scheduleOtaReload();
+        return;
+      }
+
+      if (data.method === "idle" && data.last_error) {
+        fileUpload = null;
+        AirCANnect.ui.message("otaMsg", i18n.message("ota.failed", {
+          error: i18n.error(data.last_error),
+        }), false, true);
+      }
     }
 
     function waitForOtaSnapshot(predicate, afterSerial, timeoutMs,
@@ -64,7 +91,7 @@
         "ota", predicate, afterSerial, timeoutMs, timeoutMessage);
     }
 
-    async function loadEspOta(prepareTimedOut = false) {
+    async function loadEspOta({prepareTimedOut = false, quiet = false} = {}) {
       try {
         const eventSerial = AirCANnect.snapshots.read("ota").serial;
         const query = prepareTimedOut ? "?" + new URLSearchParams({
@@ -77,7 +104,9 @@
           AirCANnect.snapshots.publish("ota", data);
         }
       } catch (error) {
-        AirCANnect.ui.message("otaMsg", i18n.error(error), false);
+        if (!quiet && !fileUpload && !otaReloadTimer) {
+          AirCANnect.ui.message("otaMsg", i18n.error(error), false);
+        }
       }
     }
 
@@ -144,9 +173,20 @@
       }
 
       const install = document.getElementById("otaInstall");
-      if (install) install.disabled = active;
+      if (install) {
+        install.disabled = active || !!otaReloadTimer || !!(fileUpload && !fileUpload.responseLost);
+      }
 
-      if (!active && !(data.bytes || data.progress)) {
+      const progress = document.getElementById("otaUploadProgress");
+      const bar = document.getElementById("otaUploadBar");
+      const transfer = data.http_prepare_pending || data.http_prepared ||
+        data.http_active || data.http_ready || data.url_active;
+      if (progress && bar) {
+        progress.style.display = transfer ? "block" : "none";
+        bar.style.width = (transfer ? Math.min(100, data.progress || 0) : 0) + "%";
+      }
+
+      if (!transfer && !(data.bytes || data.progress)) {
         AirCANnect.ui.text("otaProgress", "--");
         return;
       }
@@ -171,13 +211,6 @@
         text = i18n.join([data.progress || 0, "% / ", i18n.bytes(data.bytes || 0)]);
       }
       AirCANnect.ui.text("otaProgress", text);
-
-      const progress = document.getElementById("otaUploadProgress");
-      const bar = document.getElementById("otaUploadBar");
-      if (progress && bar && active) {
-        progress.style.display = "block";
-        bar.style.width = Math.min(100, data.progress || 0) + "%";
-      }
     }
 
     async function otaCheckForUpdates() {
@@ -465,26 +498,35 @@
       const plan = otaUploadPlan(file);
 
       AirCANnect.ui.message("otaMsg", i18n.message("ota.preparing"), true, true);
-      await prepareOtaUpload(plan);
+      const prepared = await prepareOtaUpload(plan);
       AirCANnect.ui.message("otaMsg", i18n.message("ota.uploading_progress"), true, true);
 
       const form = new FormData();
       form.append("firmware", file);
 
-      const result = await AirCANnect.http.upload(
-        "/api/ota/upload?" + otaUploadQuery(plan), form);
-      const data = JSON.parse(result.responseText || "{}");
-      renderOta(data);
-      if (result.status >= 300) {
-        throw i18n.failure(data.last_error || result.statusText);
+      const attempt = {partition: prepared.partition, responseLost: false};
+      fileUpload = attempt;
+      let result, data;
+      try {
+        result = await AirCANnect.http.upload("/api/ota/upload?" + otaUploadQuery(plan), form);
+        data = JSON.parse(result.responseText);
+      } catch {
+        // The device can reboot before the final HTTP response reaches us.
       }
 
-      const restarting = data.reboot_pending || data.http_ready;
-      AirCANnect.ui.message("otaMsg", restarting ?
-        i18n.message("ota.restarting") : i18n.message("ota.upload_finished"),
-      restarting, true);
-      if (restarting) scheduleOtaReload();
-      return restarting;
+      if (fileUpload !== attempt) return; // A status event already supplied the result.
+      if (result && result.status >= 400 && result.status < 500) {
+        fileUpload = null;
+        throw i18n.failure(data?.last_error || data?.error || result.statusText);
+      }
+      if (data?.http_ready) {
+        applyOtaSnapshot(data);
+        if (!fileUpload) return;
+      }
+
+      attempt.responseLost = true;
+      AirCANnect.ui.message("otaMsg", i18n.message("ota.upload_unconfirmed"), null, true);
+      await loadEspOta({quiet: true});
     }
 
     async function otaInstall() {
@@ -508,15 +550,15 @@
       bar.style.width = "0%";
       AirCANnect.ui.text("otaProgress", "--");
 
-      let restarting = false;
+      fileUpload = null;
       try {
-        restarting = file ? await otaInstallFromFile(file) :
-          await otaInstallFromUrl(url);
+        if (file) await otaInstallFromFile(file);
+        else await otaInstallFromUrl(url);
       } catch (error) {
         AirCANnect.ui.message("otaMsg", i18n.message("ota.failed", {error: i18n.error(error)}), false, true);
-        loadEspOta(error?.ui?.key === "ota.prepare_timeout");
+        loadEspOta({prepareTimedOut: error?.ui?.key === "ota.prepare_timeout", quiet: true});
       } finally {
-        if (!restarting) button.disabled = false;
+        if (!fileUpload && !otaReloadTimer) button.disabled = false;
       }
     }
 

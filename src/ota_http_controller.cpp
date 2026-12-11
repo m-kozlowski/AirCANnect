@@ -172,6 +172,7 @@ void build_ota_json(JsonOut &json, const OtaStatusSnapshot &ota) {
     json_add_int(json, "progress", ota.progress_percent);
     json_add_string(json, "method", ota.method.c_str());
     json_add_string(json, "encoding", ota.encoding.c_str());
+    json_add_string(json, "running_partition", ota.running_partition);
     json_add_string(json, "partition", ota.partition.c_str());
     json_add_string(json, "last_error", ota.last_error.c_str());
     json += '}';
@@ -249,7 +250,8 @@ void send_esp_status(AsyncWebServerRequest *request,
             return;
         }
 
-        request->onDisconnect([finished_installer]() {
+        request->onDisconnect([request, response, finished_installer]() {
+            if (request->getResponse() == response) response->log_close();
             finished_installer->http_response_closed();
         });
         request->send(response);
@@ -270,6 +272,12 @@ void send_resmed_status(AsyncWebServerRequest *request,
 }
 
 }  // namespace
+
+void OtaUploadResponse::log_close() const {
+    Log::logf(CAT_OTA, LOG_INFO, "HTTP upload response %s acked=%u written=%u\n",
+              _finished() && !_failed() ? "acknowledged" : "disconnected",
+              static_cast<unsigned>(_ackedLength), static_cast<unsigned>(_writtenLength));
+}
 
 bool OtaHttpController::begin(FirmwareInstaller &installer,
                               FirmwareUrlSource &url_source,

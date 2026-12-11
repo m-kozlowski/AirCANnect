@@ -21,6 +21,8 @@ namespace {
 static constexpr size_t kWriteChunkBytes = 4096;
 static constexpr size_t kEraseChunkBytes = 64 * 1024;
 static constexpr uint32_t kPreparedTtlMs = 60000;
+// Allow AsyncTCP's 5 s ACK timeout to close the upload before the fallback reboot.
+static constexpr uint32_t kHttpResponseRebootTimeoutMs = 10000;
 
 std::atomic<uint32_t> idle0_generation{0};
 
@@ -68,6 +70,9 @@ const char *firmware_install_source_name(FirmwareInstallSource source) {
 
 void FirmwareInstaller::begin() {
     if (!mutex_) mutex_ = xSemaphoreCreateRecursiveMutex();
+
+    const auto *running = esp_ota_get_running_partition();
+    if (running) status_.running_partition = running->label;
     esp_ota_mark_app_valid_cancel_rollback();
 }
 
@@ -939,7 +944,9 @@ bool FirmwareInstaller::finish() {
     write_encoding_ = OtaUploadEncoding::Auto;
     ota_handle_ = 0;
     partition_ = nullptr;
-    schedule_reboot(2000, force_install_);
+    const uint32_t delay_ms = status_.source == FirmwareInstallSource::HttpUpload
+        ? kHttpResponseRebootTimeoutMs : 2000;
+    schedule_reboot(delay_ms, force_install_);
     unlock();
     return true;
 }

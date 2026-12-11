@@ -819,7 +819,7 @@
         messageTimers.delete(id);
 
         localizedText(element, localizedError(value));
-        element.className = "msg " + (ok ? "ok" : "err");
+        element.className = "msg " + (ok === null ? "warn" : ok ? "ok" : "err");
         if (!sticky) {
           messageTimers.set(id, setTimeout(() => {
             element.className = "msg";
