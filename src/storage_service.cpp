@@ -1161,13 +1161,13 @@ struct SessionDirectories {
     StorageScanChildren days;
 };
 
-std::shared_ptr<const SessionDirectories> published_session_directories;
+std::atomic<std::shared_ptr<const SessionDirectories>> published_session_directories;
 
 void note_session_directory(uint32_t session_id, const char *path) try {
     char day[9];
     if (!storage_export_datalog_day_from_descendant(path, day, sizeof(day))) return;
 
-    const auto previous = std::atomic_load(&published_session_directories);
+    const auto previous = published_session_directories.load();
     const bool same = previous && previous->session_id == session_id;
     if (same && std::find(previous->days.begin(), previous->days.end(),
                           day) != previous->days.end()) return;
@@ -1177,8 +1177,7 @@ void note_session_directory(uint32_t session_id, const char *path) try {
     if (same) next->days = previous->days;
     next->days.emplace_back(day);
 
-    std::atomic_store(&published_session_directories,
-                      std::shared_ptr<const SessionDirectories>(std::move(next)));
+    published_session_directories.store(std::move(next));
 } catch (const std::bad_alloc &) {
     Log::logf(CAT_STORAGE, LOG_WARN, "session export deferred to idle path=%s\n", path);
 }
@@ -2719,7 +2718,7 @@ bool process_usb_mode() {
         if (!edf_drained) return false;
 
         if (!OximetryCsv::release_media()) return true;
-        std::atomic_store(&published_session_directories, std::shared_ptr<const SessionDirectories>{});
+        published_session_directories.store({});
         ReceiptMigration::release_media();
         ReportFallbackCleanup::release_media();
 
@@ -3269,7 +3268,7 @@ bool request_mount() {
 }
 
 std::shared_ptr<const StorageScanChildren> edf_session_directories(uint32_t session_id) {
-    const auto snapshot = std::atomic_load(&published_session_directories);
+    const auto snapshot = published_session_directories.load();
     if (!snapshot || snapshot->session_id != session_id) return {};
     return {snapshot, &snapshot->days};
 }
