@@ -36,6 +36,7 @@
 #include "storage_browser_service.h"
 #include "storage_delete_service.h"
 #include "storage_file_log_sink.h"
+#include "storage_export_plan.h"
 #include "storage_oximetry_csv.h"
 #include "storage_internal.h"
 #include "storage_io_diagnostics.h"
@@ -99,6 +100,7 @@ struct JobSlot {
     JobType type = JobType::Record;
     StoredFileKind kind = StoredFileKind::Brp;
     uint32_t request_id = 0;
+    uint32_t session_id = 0;
     OperationTicket str_ticket;
     uint32_t admitted_ms = 0;
     char path[AC_STORAGE_WRITE_PATH_MAX] = {};
@@ -1152,6 +1154,35 @@ void store_open_result(const OpenRequestResult &result,
     unlock_queue();
 }
 
+// The storage worker publishes a new immutable set only when a file opens
+// in another directory or session. A failed open never adds a directory.
+struct SessionDirectories {
+    uint32_t session_id = 0;
+    StorageScanChildren days;
+};
+
+std::shared_ptr<const SessionDirectories> published_session_directories;
+
+void note_session_directory(uint32_t session_id, const char *path) try {
+    char day[9];
+    if (!storage_export_datalog_day_from_descendant(path, day, sizeof(day))) return;
+
+    const auto previous = std::atomic_load(&published_session_directories);
+    const bool same = previous && previous->session_id == session_id;
+    if (same && std::find(previous->days.begin(), previous->days.end(),
+                          day) != previous->days.end()) return;
+
+    auto next = std::allocate_shared<SessionDirectories>(LargeAllocator<SessionDirectories>());
+    next->session_id = session_id;
+    if (same) next->days = previous->days;
+    next->days.emplace_back(day);
+
+    std::atomic_store(&published_session_directories,
+                      std::shared_ptr<const SessionDirectories>(std::move(next)));
+} catch (const std::bad_alloc &) {
+    Log::logf(CAT_STORAGE, LOG_WARN, "session export deferred to idle path=%s\n", path);
+}
+
 void mark_open_result(const JobSlot &job,
                       bool success,
                       const OpenFile *state,
@@ -1171,6 +1202,7 @@ void mark_open_result(const JobSlot &job,
     if (!success) {
         copy_cstr(result.error, sizeof(result.error), error);
     }
+    if (success && result.open) note_session_directory(job.session_id, result.path);
     store_open_result(result, job.kind);
 }
 
@@ -2687,6 +2719,7 @@ bool process_usb_mode() {
         if (!edf_drained) return false;
 
         if (!OximetryCsv::release_media()) return true;
+        std::atomic_store(&published_session_directories, std::shared_ptr<const SessionDirectories>{});
         ReceiptMigration::release_media();
         ReportFallbackCleanup::release_media();
 
@@ -3235,9 +3268,15 @@ bool request_mount() {
     return true;
 }
 
+std::shared_ptr<const StorageScanChildren> edf_session_directories(uint32_t session_id) {
+    const auto snapshot = std::atomic_load(&published_session_directories);
+    if (!snapshot || snapshot->session_id != session_id) return {};
+    return {snapshot, &snapshot->days};
+}
+
 bool enqueue_edf_open_numeric(const char *path,
                               const EdfFileSchema &schema,
-                              const EdfHeaderInfo &info,
+                              const EdfHeaderInfo &info, uint32_t session_id,
                               EdfStorageOpenHandle *handle) {
     if (handle) *handle = {};
     if (!valid_path(path) || schema.signal_count == 0) return false;
@@ -3254,6 +3293,7 @@ bool enqueue_edf_open_numeric(const char *path,
             job.type = JobType::Open;
             job.kind = kind;
             job.request_id = reserved.request_id;
+            job.session_id = session_id;
             job.record_count = info.record_count;
             job.record_size = edf_record_size(schema);
             copy_cstr(job.path, sizeof(job.path), path);
@@ -3276,7 +3316,7 @@ bool enqueue_edf_open_numeric(const char *path,
 
 bool enqueue_edf_open_annotation(const char *path,
                                  EdfAnnotationKind kind,
-                                 const EdfHeaderInfo &info,
+                                 const EdfHeaderInfo &info, uint32_t session_id,
                                  EdfStorageOpenHandle *handle) {
     if (handle) *handle = {};
     if (!valid_path(path)) return false;
@@ -3291,6 +3331,7 @@ bool enqueue_edf_open_annotation(const char *path,
             job.type = JobType::Open;
             job.kind = stored;
             job.request_id = reserved.request_id;
+            job.session_id = session_id;
             job.record_count = info.record_count;
             job.record_size = edf_annotation_record_size();
             job.recording_start = true;

@@ -79,6 +79,11 @@ bool ExportCoordinator::endpoint_work_claimed() const {
 void ExportCoordinator::record_request(
     const ExportRequest &work, const ExportEndpointStatus &status) {
     auto &state = schedule(work.endpoint);
+    if (work.reason == ExportReason::PostTherapy) {
+        state.backfill_queued_generation = 0;
+        return;
+    }
+
     const bool full_sync = work.operation != ExportOperation::Check &&
                            work.reason != ExportReason::Maintenance && work.reason != ExportReason::Oximetry &&
                            !work.day[0];
@@ -225,7 +230,7 @@ void ExportCoordinator::poll_post_therapy(
     if (post_therapy_.last_therapy_active) arm_post_therapy_after_stop(now_ms);
 
     maybe_finish_report_settle(report, stream_activity_active, now_ms);
-    queue_post_therapy(stream_activity_active, status, now_ms);
+    queue_post_therapy(report, stream_activity_active, status, now_ms);
     post_therapy_.last_therapy_active = false;
 }
 
@@ -283,7 +288,8 @@ void ExportCoordinator::maybe_finish_report_settle(
 }
 
 void ExportCoordinator::queue_post_therapy(
-    bool stream_activity_active, const ExportTaskControlSnapshot &status, uint32_t now_ms) {
+    const ExportReportActivity &report, bool stream_activity_active,
+    const ExportTaskControlSnapshot &status, uint32_t now_ms) {
     if (post_therapy_.report_settle_due_ms != 0) return;
 
     bool previous_active = false;
@@ -298,9 +304,12 @@ void ExportCoordinator::queue_post_therapy(
                 task_->defer_idle_until(id, state.post_therapy_due_ms);
             } else if (static_cast<int32_t>(now_ms - state.post_therapy_due_ms) >= 0) {
                 const auto current = control_snapshot();
-                const ExportRequest work{id, ExportOperation::Sync, ExportReason::PostTherapy};
+                ExportRequest work{id, ExportOperation::Sync, ExportReason::PostTherapy};
+                const auto &endpoint = current.endpoint(id);
+                work.session_days = report.session_days;
+
                 if (task_->request(work)) {
-                    record_request(work, current.endpoint(id));
+                    record_request(work, endpoint);
                     state.post_therapy_pending = false;
                     state.post_therapy_due_ms = 0;
                 } else {

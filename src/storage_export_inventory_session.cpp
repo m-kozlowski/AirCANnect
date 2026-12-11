@@ -33,10 +33,10 @@ StorageExportInventorySession::poll_catalog(const char *state_dir,
                                             size_t error_out_size,
                                             const char *oximetry_source,
                                             bool discover_oximetry,
-                                            const char *only_day) {
+                                            const char *only_day, const StorageScanChildren *session_days) {
     if (!catalog_requested_) {
         const OperationAdmission admission =
-            loader_.request(state_dir, next_generation_, 0, oximetry_source, discover_oximetry, only_day);
+            loader_.request(state_dir, next_generation_, 0, oximetry_source, discover_oximetry, only_day, session_days);
         if (admission == OperationAdmission::Busy) {
             return StorageExportInventoryLoadResult::Waiting;
         }

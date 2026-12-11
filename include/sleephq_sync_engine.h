@@ -118,7 +118,7 @@ public:
     bool request_check(const char *reason = "manual");
     bool request_sync(const char *reason = "manual");
     bool request_sync_day(const char *day, const char *reason = "manual_day");
-    bool request_post_therapy_sync();
+    bool request_post_therapy_sync(std::shared_ptr<const StorageScanChildren> days);
     bool request_oximetry(const char *day = nullptr);
     void set_oximetry_sources(SleepHqOximetryPlan::DayProvider day,
                               SleepHqOximetryPlan::SavedSensor saved_sensor) {
@@ -373,6 +373,7 @@ private:
     bool pending_config_valid_ = false;
     WorkPhase phase_ = WorkPhase::Idle;
     WorkPhase day_load_resume_phase_ = WorkPhase::NextFile;
+    std::shared_ptr<const StorageScanChildren> session_days_;
     RunKind pending_run_kind_ = RunKind::Check;
     RunKind current_run_kind_ = RunKind::Check;
     SleepHqClient client_;

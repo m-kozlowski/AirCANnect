@@ -514,7 +514,7 @@ OperationAdmission StorageExportInventoryLoader::request(
     const char *state_dir,
     uint32_t generation,
     uint64_t now_epoch, const char *oximetry_source, bool discover_oximetry,
-    const char *only_day) try {
+    const char *only_day, const StorageScanChildren *session_days) try {
     if (!scan_port_ || !read_port_ || active()) {
         return OperationAdmission::Busy;
     }
@@ -545,8 +545,11 @@ OperationAdmission StorageExportInventoryLoader::request(
     state_root_index_ = export_root_count;
     if (discover_oximetry) roots[state_root_index_] = {OximetryArchiveRoot, false};
 
-    const bool scoped = only_day && *only_day;
-    if (scoped) {
+    const bool single_day = only_day && *only_day;
+    if (session_days) {
+        roots[0].children = std::allocate_shared<StorageScanChildren>(
+            LargeAllocator<StorageScanChildren>(), *session_days);
+    } else if (single_day) {
         if (!storage_export_is_datalog_day_name(only_day)) return OperationAdmission::Rejected;
         copy_cstr(requested_day_, sizeof(requested_day_), only_day);
         auto source = std::allocate_shared<StorageScanChildren>(LargeAllocator<StorageScanChildren>());
@@ -561,7 +564,7 @@ OperationAdmission StorageExportInventoryLoader::request(
     command.include_directories = true;
     command.generation = generation_;
     command.visitor = std::allocate_shared<CatalogEntries>(
-        LargeAllocator<CatalogEntries>(), now_epoch_, oximetry_, scoped);
+        LargeAllocator<CatalogEntries>(), now_epoch_, oximetry_, single_day || session_days != nullptr);
     const OperationSubmission submission = scan_port_->request_scan(command);
     if (!submission.accepted()) {
         phase_ = Phase::Idle;

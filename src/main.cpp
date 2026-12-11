@@ -2106,6 +2106,9 @@ void loop() {
 
     // Storage and exports
     ExportReportActivity report_activity;
+    if (export_coordinator.post_therapy_pending()) {
+        report_activity.session_days = StorageService::edf_session_directories(session_manager.status().session_id);
+    }
     report_activity.foreground_active = report_status.foreground_active;
     report_activity.background_active = report_status.background_active;
     report_activity.post_therapy_settle_pending =

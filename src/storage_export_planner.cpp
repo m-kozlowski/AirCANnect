@@ -73,7 +73,6 @@ void StorageExportPlanner::reset() {
     inventory_required_day_[0] = '\0';
 
     datalog_day_index_ = 0;
-    datalog_days_started_ = 0;
     day_active_ = false;
     day_force_export_ = false;
     day_metadata_index_ = 0;
@@ -345,18 +344,16 @@ void StorageExportPlanner::skip_active_datalog_day() {
     if (!day_active_) return;
     day_active_ = false;
     day_name_[0] = 0;
-    --datalog_days_started_;
     release_datalog_day_inventory();
 }
 
-void StorageExportPlanner::skip_pending_datalog_day(bool verified) {
+void StorageExportPlanner::skip_pending_datalog_day() {
     if (!day_decision_pending_) return;
 
     day_decision_pending_ = false;
     pending_day_local_complete_ = false;
     pending_day_has_files_ = false;
     ++datalog_day_index_;
-    if (verified) ++datalog_days_started_;
     release_datalog_day_inventory();
 }
 
@@ -392,7 +389,6 @@ void StorageExportPlanner::activate_datalog_day(const char *day,
     day_metadata_index_ = 0;
     day_source_index_ = 0;
     datalog_day_index_++;
-    datalog_days_started_++;
 }
 
 StorageExportPlanner::DatalogDaySelection
@@ -403,11 +399,6 @@ StorageExportPlanner::select_next_datalog_day(char *error_out,
     }
 
     while (datalog_day_index_ < catalog_->datalog_day_count()) {
-        if (config_.max_datalog_days != 0 &&
-            datalog_days_started_ >= config_.max_datalog_days) {
-            return DatalogDaySelection::Done;
-        }
-
         const char *day = catalog_->datalog_day_at(datalog_day_index_);
         if (!day) {
             set_error(error_out, error_out_size, "datalog_day_missing");

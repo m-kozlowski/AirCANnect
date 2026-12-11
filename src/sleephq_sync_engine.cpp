@@ -56,7 +56,6 @@ static constexpr const char *SLEEPHQ_INFLIGHT_FILE = "inflight.state";
 static constexpr size_t SLEEPHQ_INFLIGHT_MAX_BYTES = 512 * 1024;
 static constexpr size_t SLEEPHQ_INFLIGHT_READ_STEP_BYTES = 512;
 static constexpr size_t SLEEPHQ_REBUILD_MARKER_MAX_BYTES = 31;
-static constexpr uint32_t SLEEPHQ_POST_THERAPY_DATALOG_DAY_LIMIT = 1;
 static constexpr uint32_t SLEEPHQ_REMOTE_FILE_PER_PAGE = 50;
 static constexpr const char *SLEEPHQ_IDENTIFICATION_PATH =
     "/Identification.json";
@@ -436,6 +435,7 @@ bool SleepHqSyncEngine::request_locked(RunKind kind,
         ++oximetry_generation_;
     }
 
+    session_days_.reset();
     pending_run_kind_ = kind;
     pending_datalog_day_[0] = '\0';
     if (datalog_day) {
@@ -497,15 +497,17 @@ bool SleepHqSyncEngine::request_sync_day(const char *day, const char *reason) {
     return queued;
 }
 
-bool SleepHqSyncEngine::request_post_therapy_sync() {
+bool SleepHqSyncEngine::request_post_therapy_sync(std::shared_ptr<const StorageScanChildren> days) {
     if (!lock(0)) return false;
     const bool queued = request_locked(RunKind::PostTherapySync,
                                        "post_therapy");
+    if (queued) session_days_ = days;
     publish_runtime_locked();
     unlock();
     if (queued) {
         Log::logf(CAT_EXPORT, LOG_INFO,
-                  "[SLEEPHQ] sync queued reason=post_therapy scope=latest_day\n");
+                  "[SLEEPHQ] sync queued reason=post_therapy session_days=%u\n",
+                  static_cast<unsigned>(days ? days->size() : 0));
     }
     return queued;
 }
@@ -619,10 +621,15 @@ bool SleepHqSyncEngine::begin_run_locked(uint32_t now_ms) {
 }
 
 ExportStep SleepHqSyncEngine::step_load_inventory_locked() {
+    const StorageScanChildren empty;
+    const auto &days = session_days_ ? *session_days_ : empty;
+    const bool session = current_run_kind_ == RunKind::PostTherapySync;
+
     char error[AC_SLEEPHQ_ERROR_MAX] = {};
     const StorageExportInventoryLoadResult result =
         inventory_session_.poll_catalog(state_dir_, error, sizeof(error), oximetry_source_, false,
-            oximetry_source_ ? oximetry_plan_.inventory_day() : current_datalog_day_filter_);
+            oximetry_source_ ? oximetry_plan_.inventory_day() : current_datalog_day_filter_,
+            session ? &days : nullptr);
     if (result == StorageExportInventoryLoadResult::Waiting) {
         return ExportStep::Waiting;
     }
@@ -895,6 +902,7 @@ ExportStep SleepHqSyncEngine::step_read_rebuild_marker_locked() {
 
 bool SleepHqSyncEngine::release_media() {
     if (!lock(0)) return false;
+    session_days_.reset();
 
     reset_run_locked(false);
     retry_due_ms_ = 0;
@@ -1003,6 +1011,7 @@ void SleepHqSyncEngine::finish_check_locked(uint32_t team_id) {
 }
 
 void SleepHqSyncEngine::finish_sync_locked() {
+    session_days_.reset();
     status_.last_sync_epoch = storage_export_current_epoch_seconds_or_zero();
     status_.last_sync_files_seen = status_.files_seen;
     status_.last_sync_files_uploaded = status_.files_uploaded;
@@ -1130,6 +1139,7 @@ void SleepHqSyncEngine::fail_locked(const char *error) {
               static_cast<unsigned long>(retry_in_ms),
               static_cast<unsigned>(retry_attempt_));
     reset_run_locked(true);
+    if (!retryable) session_days_.reset();
     if (retryable && retry_datalog_day[0]) {
         copy_cstr(pending_datalog_day_, sizeof(pending_datalog_day_),
                   retry_datalog_day);
@@ -1176,6 +1186,7 @@ bool SleepHqSyncEngine::cancel_post_therapy_locked() {
                            retry_due_ms_ != 0));
     if (!current && !pending) return false;
 
+    session_days_.reset();
     reset_run_locked(false);
     status_.state = status_.configured ? SleepHqSyncState::Idle
                                        : SleepHqSyncState::Disabled;
@@ -1206,12 +1217,10 @@ bool SleepHqSyncEngine::begin_export_planner_locked(char *error_out,
                                     : StorageExportPlannerScope::SleepHq;
     config.state_dir = state_dir_;
     config.now_epoch = storage_export_current_epoch_seconds_or_zero();
-    config.trust_completed_finalized_datalog_days = !current_datalog_day_filter_[0];
+    config.trust_completed_finalized_datalog_days =
+        current_run_kind_ != RunKind::PostTherapySync && !current_datalog_day_filter_[0];
     config.require_pending_datalog_file = true;
     config.defer_datalog_day_decision = true;
-    if (current_run_kind_ == RunKind::PostTherapySync) {
-        config.max_datalog_days = SLEEPHQ_POST_THERAPY_DATALOG_DAY_LIMIT;
-    }
     if (oximetry_source_) {
         config.only_datalog_day = oximetry_plan_.inventory_day();
     } else if (current_datalog_day_filter_[0]) {
@@ -2214,6 +2223,29 @@ bool SleepHqSyncEngine::parse_inflight_line_locked(char *line) {
 }
 
 void SleepHqSyncEngine::complete_inflight_load_locked() {
+    if (current_run_kind_ == RunKind::PostTherapySync) {
+        const auto outside_session = [&](const char *day) {
+            return *day && (!session_days_ ||
+                std::find(session_days_->begin(), session_days_->end(), day) == session_days_->end());
+        };
+
+        bool defer = outside_session(submission_day_) || outside_session(pending_done_day_) ||
+                     outside_session(pending_rebuild_day_);
+        for (size_t i = 0; i < staged_count_ && !defer; ++i) {
+            char day[9]{};
+            if (storage_export_datalog_day_from_descendant(staged_[i].path, day, sizeof(day)))
+                defer = outside_session(day);
+        }
+
+        if (defer) {
+            // The single inflight journal must survive until idle backfill resumes it.
+            Log::logf(CAT_EXPORT, LOG_INFO, "[SLEEPHQ] import=%lu left for idle backfill\n",
+                      static_cast<unsigned long>(status_.import_id));
+            finish_sync_locked();
+            return;
+        }
+    }
+
     Log::logf(CAT_EXPORT, LOG_INFO,
               "[SLEEPHQ] resuming import=%lu phase=%s files=%u\n",
               static_cast<unsigned long>(status_.import_id),
@@ -2272,6 +2304,7 @@ ExportStep SleepHqSyncEngine::step_load_inflight_locked() {
         inflight_file_.reset();
         if (!inflight_parse_failed_ && inflight_header_seen_) {
             complete_inflight_load_locked();
+            if (phase_ == WorkPhase::Idle) return ExportStep::Idle;
             return phase_ == WorkPhase::WaitImport ? ExportStep::Waiting
                                                    : ExportStep::Working;
         }
@@ -2464,7 +2497,7 @@ void SleepHqSyncEngine::continue_after_state_flush_locked() {
     if (*pending_remote_day_) {
         // A verified, previously rebuilt day needs no new import or marker.
         pending_rebuild_day_[0] = 0;
-        export_planner_.skip_pending_datalog_day(true);
+        export_planner_.skip_pending_datalog_day();
         pending_remote_day_[0] = 0;
         pending_remote_day_local_complete_ = false;
         clear_remote_files_locked();
