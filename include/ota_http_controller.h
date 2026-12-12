@@ -35,6 +35,8 @@ public:
     void poll();
 
     const PublishedJsonSnapshot &snapshot() const { return snapshot_; }
+    // Main loop only: identifies the HTTP upload's ready event for SSE diagnostics.
+    uint32_t upload_ready_revision() const { return upload_ready_revision_; }
     const PublishedJsonSnapshot &resmed_snapshot() const {
         return resmed_snapshot_;
     }
@@ -44,7 +46,7 @@ private:
         ResmedInit,
         ResmedBlock,
         ResmedInstall,
-        ResmedDump,
+        ResmedServiceRead,
         ResmedDumpConfirm,
         ResmedCheck,
         ResmedApplyPlain,
@@ -95,6 +97,7 @@ private:
     PublishedJsonSnapshot snapshot_;
     LargeTextBuffer snapshot_build_json_;
     OtaStatusSnapshot published_status_;
+    uint32_t upload_ready_revision_ = 0;
     std::atomic<bool> snapshot_requested_{false};
     uint32_t next_snapshot_ms_ = 0;
     bool snapshot_initialized_ = false;

@@ -1,0 +1,123 @@
+--- a/ff.c
++++ b/ff.c
+@@ -22,6 +22,7 @@
+ #include <string.h>
+ #include "ff.h"			/* Declarations of FatFs API */
+ #include "fatfs_cleanup.h"
++#include "fatfs_cursor.h"
+ #include "diskio.h"		/* Declarations of device I/O functions */
+ 
+ 
+@@ -3731,7 +3732,7 @@
+ static FRESULT open_file (
+ 	FIL* fp,			/* Pointer to the blank file object */
+ 	const TCHAR* path,	/* Pointer to the file name */
+-	BYTE mode, const TCHAR* leaf, DWORD* parent
++	BYTE mode, const TCHAR* leaf, DWORD* parent, const FF_LISTED_FILE* listed
+ )
+ {
+ 	FRESULT res;
+@@ -3753,7 +3754,21 @@
+ 	if (res == FR_OK) {
+ 		dj.obj.fs = fs;
+ 		INIT_NAMBUF(fs);
+-		if (parent && *parent && fs->fs_type <= FS_FAT32) {
++		if (listed) {
++			/* The listing found this SFN under the same mount. Reload its
++			 * sector: the shared FAT window may now hold another object. */
++			if (listed->filesystem != fs || listed->mount != fs->id ||
++				fs->fs_type > FS_FAT32 || listed->offset % SZDIRE) {
++				res = FR_INVALID_OBJECT;
++			} else if ((res = move_window(fs, listed->sector)) == FR_OK) {
++				dj.obj.sclust = listed->parent;
++				dj.dptr = listed->offset;
++				dj.dir = fs->win + dj.dptr % SS(fs);
++				if (memcmp(dj.dir, listed->sfn, SZDIRE)) res = FR_INVALID_OBJECT;
++				dj.obj.attr = dj.dir[DIR_Attr];
++				dj.fn[NSFLAG] = 0;
++			}
++		} else if (parent && *parent && fs->fs_type <= FS_FAT32) {
+ 			dj.obj.sclust = *parent;
+ 			res = create_name(&dj, &leaf);
+ 			if (res == FR_OK && (!(dj.fn[NSFLAG] & NS_LAST) || (dj.fn[NSFLAG] & NS_DOT)))
+@@ -3953,14 +3968,20 @@
+ 
+ FRESULT f_open (FIL* fp, const TCHAR* path, BYTE mode)
+ {
+-	return open_file(fp, path, mode, 0, 0);
++	return open_file(fp, path, mode, 0, 0, 0);
+ }
+ 
+ /* Read one sibling under a caller-verified, unchanged FAT directory. */
+ FRESULT f_open_sibling (FIL* fp, const TCHAR* path, const TCHAR* leaf, DWORD* parent)
+ {
+ 	if (!leaf || !parent) return FR_INVALID_PARAMETER;
+-	return open_file(fp, path, FA_READ, leaf, parent);
++	return open_file(fp, path, FA_READ, leaf, parent, 0);
++}
++
++FRESULT f_open_listed (FIL* fp, const TCHAR* volume, const FF_LISTED_FILE* listed)
++{
++	if (!volume || !listed || !listed->filesystem) return FR_INVALID_PARAMETER;
++	return open_file(fp, volume, FA_READ, 0, 0, listed);
+ }
+ 
+ 
+@@ -4753,10 +4774,10 @@
+ /* Read Directory Entries in Sequence                                    */
+ /*-----------------------------------------------------------------------*/
+ 
+-FRESULT f_readdir_cluster (
++static FRESULT read_directory_entry (
+ 	FF_DIR* dp,			/* Pointer to the open directory object */
+ 	FILINFO* fno,		/* Pointer to file information to return */
+-	DWORD* cluster		/* Optional start cluster, before advancing */
++	DWORD* cluster, FF_LISTED_FILE* listed
+ )
+ {
+ 	FRESULT res;
+@@ -4765,6 +4786,7 @@
+ 
+ 
+ 	if (cluster) *cluster = 0;
++	if (listed) listed->filesystem = 0;
+ 	res = validate(&dp->obj, &fs);	/* Check validity of the directory object */
+ 	if (res == FR_OK) {
+ 		if (!fno) {
+@@ -4775,6 +4797,15 @@
+ 			if (res == FR_NO_FILE) res = FR_OK;	/* Ignore end of directory */
+ 			if (res == FR_OK) {				/* A valid entry is found */
+ 				get_fileinfo(dp, fno);
++				if (listed && fno->fname[0] && !(fno->fattrib & AM_DIR) &&
++					fs->fs_type <= FS_FAT32) {
++					listed->filesystem = fs;
++					listed->mount = fs->id;
++					listed->parent = dp->obj.sclust;
++					listed->offset = dp->dptr;
++					listed->sector = dp->sect;
++					memcpy(listed->sfn, dp->dir, SZDIRE);
++				}
+ 				if (cluster && fno->fname[0]) *cluster = ld_clust(fs, dp->dir);		/* Get the object information */
+ 				res = dir_next(dp, 0);		/* Increment index for next */
+ 				if (res == FR_NO_FILE) res = FR_OK;	/* Ignore end of directory now */
+@@ -4782,9 +4813,20 @@
+ 			FREE_NAMBUF();
+ 		}
+ 	}
++	if (listed && res != FR_OK) listed->filesystem = 0;
+ 	LEAVE_FF(fs, res);
+ }
+ 
++FRESULT f_readdir_listed (FF_DIR* dp, FILINFO* fno, FF_LISTED_FILE* listed)
++{
++    return read_directory_entry(dp, fno, 0, listed);
++}
++
++FRESULT f_readdir_cluster (FF_DIR* dp, FILINFO* fno, DWORD* cluster)
++{
++    return read_directory_entry(dp, fno, cluster, 0);
++}
++
+ FRESULT f_readdir (FF_DIR* dp, FILINFO* fno)
+ {
+     return f_readdir_cluster(dp, fno, 0);

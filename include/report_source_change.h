@@ -8,15 +8,18 @@
 #include "operation_outcome.h"
 #include "oximetry_archive.h"
 #include "sleep_day_id.h"
+#include "storage_path.h"
+#include "string_util.h"
 
 namespace aircannect {
 
-// An empty source denotes the archive; an empty directory day denotes all
-// recordings of the source (a clock observation can affect old ring files).
+// An empty source denotes the archive. Without a day or an exact published
+// clock, reconcile the whole source. A clock can redate any of its BINs.
 struct ReportOximetryChange {
     bool pending = false, ring = false;
     char source[33]{}, directory_day[9]{};
     bool file_published = false, csv_published = false, refresh_originals = true;
+    char clock_file[40]{}; // Immutable importer publication, relative to the source.
 
     static ReportOximetryChange published(bool ring, std::string_view source = {},
                                           std::string_view day = {}) {
@@ -35,6 +38,12 @@ struct ReportOximetryChange {
         return out;
     }
 
+    static ReportOximetryChange clock(std::string_view source, std::string_view file) {
+        auto out = published(true, source);
+        if (file.size() < sizeof(out.clock_file)) file.copy(out.clock_file, file.size());
+        return out;
+    }
+
     void merge(const ReportOximetryChange &other) {
         if (!other.pending) return;
         if (!pending) { *this = other; return; }
@@ -44,16 +53,80 @@ struct ReportOximetryChange {
         csv_published |= other.csv_published;
         refresh_originals |= other.refresh_originals;
         if (strcmp(source, other.source)) source[0] = 0;
-        if (!source[0] || strcmp(directory_day, other.directory_day)) directory_day[0] = 0;
+        if (!source[0] || (!directory_day[0] && !clock_file[0]) ||
+            (!other.directory_day[0] && !other.clock_file[0]) ||
+            (directory_day[0] && other.directory_day[0] && strcmp(directory_day, other.directory_day)) ||
+            (clock_file[0] && other.clock_file[0] && strcmp(clock_file, other.clock_file))) {
+            directory_day[0] = clock_file[0] = 0;
+        } else {
+            if (other.directory_day[0]) strcpy(directory_day, other.directory_day);
+            if (other.clock_file[0]) strcpy(clock_file, other.clock_file);
+        }
+    }
+};
+
+// Exact directory days of durably published files, independent of the wider
+// invalidation range used by reports. A full scan covers any further additions.
+struct OximetryPublicationDays {
+    struct Entry {
+        char source[33]{};
+        char day[9]{};
+    };
+    static constexpr size_t Capacity = 4;
+    Entry entries[Capacity]{};
+    size_t count = 0;
+    bool full = false;
+
+    bool pending() const { return full || count != 0; }
+
+    void add(const char *source, const char *day) {
+        if (full) return;
+
+        if (source[0] && day[0]) {
+            for (size_t i = 0; i < count; ++i) {
+                if (!strcmp(entries[i].source, source) && !strcmp(entries[i].day, day)) return;
+            }
+
+            if (count < Capacity) {
+                auto &entry = entries[count++];
+                copy_cstr(entry.source, sizeof(entry.source), source);
+                copy_cstr(entry.day, sizeof(entry.day), day);
+                return;
+            }
+        }
+
+        count = 0;
+        full = true;
+    }
+
+    void merge(const OximetryPublicationDays &other) {
+        if (other.full) {
+            count = 0;
+            full = true;
+            return;
+        }
+
+        for (size_t i = 0; i < other.count; ++i)
+            add(other.entries[i].source, other.entries[i].day);
+    }
+
+    void pop_front() {
+        for (size_t i = 1; i < count; ++i) entries[i - 1] = entries[i];
+        --count;
     }
 };
 
 struct RemovedStorageFiles {
     enum Owner : uint8_t {
-        NightSources = 1, NightStore = 2, SummaryJournal = 4, Firmware = 8
+        NightSources = 1, NightStore = 2, SummaryJournal = 4, Firmware = 8, MonthlyIndex = 16
     };
     uint8_t owners = 0;
     SleepDayId first_source, last_source;
+
+    void note_monthly_index_change(const char *path, StoragePathChange change) {
+        if (change == StoragePathChange::UserMutation &&
+            storage_path_in_tree(path, "/aircannect/report/index-v1", true)) owners |= MonthlyIndex;
+    }
 
     void merge(const RemovedStorageFiles &other) {
         owners |= other.owners;
@@ -71,6 +144,7 @@ struct ReportSourceChange {
     uint32_t revision = 0;
     ReportOximetryChange oximetry{};
     RemovedStorageFiles removals{};
+    bool datalog_directory = false;
 
     bool valid() const {
         return first_day.valid() && last_day.valid() &&
@@ -98,6 +172,7 @@ struct ReportSourceChange {
         if (other.first_day < first_day) first_day = other.first_day;
         if (last_day < other.last_day) last_day = other.last_day;
         if (revision < other.revision) revision = other.revision;
+        datalog_directory |= other.datalog_directory;
     }
 };
 

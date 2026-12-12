@@ -11,15 +11,10 @@ namespace {
 using Visit = StorageScanCommand::Visit;
 using View = std::string_view;
 
-Visit cache_directory(size_t depth, const char *name, bool directory) {
+Visit cache_directory(size_t depth, const char *, bool directory) {
     if (!directory) return Visit::Skip;
-    const View s(name);
-    if (depth <= 3)
-        return s.size() == (depth == 1 ? 4u : 2u) && s.find_first_not_of("0123456789") == s.npos
-            ? Visit::Descend : Visit::Skip;
-    if (depth == 4) return s == "ox" ? Visit::Descend : Visit::Skip;
-    if (depth < 7) return Visit::Descend;
-    return depth == 7 ? Visit::Collect : Visit::Skip;
+    if (depth < 3) return Visit::Descend;
+    return depth == 3 ? Visit::Collect : Visit::Skip;
 }
 
 // Match the five decimal components emitted by report_oximetry_signal_path.
@@ -44,18 +39,6 @@ bool known_plane(View name) {
     return false;
 }
 
-// Appending a new recording does not retire an earlier version.
-bool retires_versions(const ReportOximetryCatalog &previous, const ReportOximetryCatalog &next) {
-    auto it = next.begin();
-    for (const auto &r : previous) {
-        while (it != next.end() && it->key() < r.key()) ++it;
-        if (it == next.end() || it->key() != r.key() || it->start_ms != r.start_ms ||
-            it->modified != r.modified || it->size() != r.size() || it->noon_s != r.noon_s ||
-            it->next_noon_s != r.next_noon_s) return true;
-        ++it;
-    }
-    return false;
-}
 }  // namespace
 
 void ReportOximetryCleanup::begin(ReportOximetryArchive &archive, StorageScanPort &scans,
@@ -96,6 +79,8 @@ bool ReportOximetryCleanup::cancel() {
     }
     if (scan_.valid() && !scans_->abandon(scan_)) return false;
     scan_ = {};
+    levels_ = {};
+    depth_ = 0;
     entries_.reset();
     next();
     cursor_ = 0;
@@ -103,32 +88,39 @@ bool ReportOximetryCleanup::cancel() {
 }
 
 void ReportOximetryCleanup::forget_media() {
-    originals_.reset();
-    copies_only_ = pressure_ = due_ = false;
+    publication_ = {};
+    copies_only_ = pressure_ = due_ = retry_ = false;
 }
 
-bool ReportOximetryCleanup::poll(bool allowed, bool pressure) try {
+bool ReportOximetryCleanup::poll(bool allowed, bool pressure, uint32_t now_ms) try {
     if (!archive_) return false;
+    if (retry_) {
+        if (active() && !cancel()) return false;
+        if (static_cast<uint32_t>(now_ms - failed_at_ms_) < 1000) return false;
+        retry_ = false;
+    }
+
     if (!allowed && !active() && pressure == pressure_) return false;
 
-    const auto originals = archive_->originals();
-    if (!allowed || !originals || originals != originals_ || pressure != pressure_) {
+    const auto publication = archive_->original_publication();
+    const bool changed = publication.version != publication_.version;
+    if (!allowed || !publication.version || changed || pressure != pressure_) {
         if (active()) {
             due_ = true;
             if (!cancel()) return false;
         }
-        if (pressure != pressure_ || (pressure && originals != originals_)) {
+        if (pressure != pressure_ || (pressure && changed)) {
             copies_only_ = pressure;
             due_ = true;
         }
         pressure_ = pressure;
-        if (!allowed || !originals) return false;
-        if (originals != originals_) {
-            due_ |= !originals_ || retires_versions(*originals_, *originals);
-            originals_ = originals;
+        if (!allowed || !publication.version) return false;
+        if (changed) {
+            due_ |= !publication_.version || publication.retired != publication_.retired;
+            publication_ = publication;
         }
     }
-    if (originals->empty() || (!due_ && !active())) return false;
+    if (publication.empty || (!due_ && !active())) return false;
 
     if (delete_id_) {
         StorageDeleteStatus status;
@@ -144,12 +136,51 @@ bool ReportOximetryCleanup::poll(bool allowed, bool pressure) try {
     if (!entries_ || phase_ == Phase::Contents) {
         const bool inventory = !entries_;
         if (!scan_.valid()) {
-            const StorageScanRoot root{inventory ? REPORT_SIGNAL_STORE_ROOT : directory_.c_str(), inventory};
-            const auto s = scans_->request_scan({&root, 1, true, 1, inventory ? cache_directory : nullptr});
+            std::string subtree;
+            const char *base = inventory ? REPORT_SIGNAL_STORE_ROOT : directory_.c_str();
+            const bool versions = inventory && depth_ == levels_.size();
+            if (inventory && depth_) {
+                const auto &parent = levels_[depth_ - 1];
+                StorageScanEntryView e;
+                if (!parent.listing->entry(parent.next - 1, e)) {
+                    due_ = retry_ = true;
+                    failed_at_ms_ = now_ms;
+                    return true;
+                }
+                base = e.path;
+                if (versions) {
+                    subtree = std::string(base) + "/ox";
+                    base = subtree.c_str();
+                }
+            }
+
+            if (inventory && !versions && levels_[depth_].listing) {
+                auto &level = levels_[depth_];
+                StorageScanEntryView e;
+                while (level.listing->entry(level.next, e)) {
+                    ++level.next;
+                    if (!e.directory || !strcmp(e.path, base)) continue;
+                    const View name(storage_basename_from_path(e.path));
+                    if (name.size() != (depth_ ? 2u : 4u) ||
+                        name.find_first_not_of("0123456789") != name.npos) continue;
+                    ++depth_;
+                    return true;
+                }
+                level = {};
+                if (depth_) --depth_;
+                else {
+                    due_ = copies_only_;
+                    copies_only_ = false;
+                }
+                return true;
+            }
+
+            const StorageScanRoot root{base, versions};
+            const auto s = scans_->request_scan({&root, 1, true, 1, versions ? cache_directory : nullptr});
             if (s.admission == OperationAdmission::Busy) return false;
             if (!s.accepted()) {
-                if (inventory) due_ = false;
-                else next();
+                due_ = retry_ = true;
+                failed_at_ms_ = now_ms;
             } else scan_ = s.ticket;
             return true;
         }
@@ -157,14 +188,15 @@ bool ReportOximetryCleanup::poll(bool allowed, bool pressure) try {
         if (!scans_->take_completion(scan_, done)) return false;
         scan_ = {};
         if (done.outcome.disposition != OperationDisposition::Succeeded || !done.snapshot) {
-            if (inventory) due_ = false;
-            else next();
+            due_ = retry_ = true;
+            failed_at_ms_ = now_ms;
             return true;
         }
-        if (inventory) {
+        if (inventory && depth_ < levels_.size()) {
+            levels_[depth_].listing = std::move(done.snapshot);
+        } else if (inventory) {
             entries_ = std::move(done.snapshot);
             cursor_ = 0;
-            due_ = false;
         } else {
             for (size_t i = 0; i < done.snapshot->size(); ++i) {
                 StorageScanEntryView e;
@@ -187,10 +219,8 @@ bool ReportOximetryCleanup::poll(bool allowed, bool pressure) try {
 
     if (phase_ == Phase::Select) {
         if (cursor_ == entries_->size()) {
-            if (copies_only_) {
-                copies_only_ = false;
-                cursor_ = 0;
-            } else entries_.reset();
+            entries_.reset();
+            --depth_;
             return true;
         }
         StorageScanEntryView e;
@@ -205,18 +235,17 @@ bool ReportOximetryCleanup::poll(bool allowed, bool pressure) try {
         if (source < 3 || source == path.npos || path.substr(source - 3, 3) != "/ox") { next(); return true; }
         const auto key = std::make_pair(path.substr(source + 1, id - source - 1),
                                         path.substr(id + 1, version - id - 1));
-        auto it = std::lower_bound(originals->begin(), originals->end(), key,
-            [](const auto &r, const auto &k) { return r.key() < k; });
-        if (it == originals->end() || it->key() != key || it->size() != bytes) { next(); return true; }
-
         directory_ = path;
-        original_ = *it;
-        for (; it != originals->end() && it->key() == key; ++it) {
-            if (report_oximetry_signal_path(*it, "") != directory_ + "/") continue;
-            original_ = *it;
+        bool found = false;
+        if (!archive_->visit_original(key.first, key.second, [&](const auto &row) {
+            if (row.size() != bytes || current_) return;
+            if (!found) original_ = row;
+            found = true;
+            if (report_oximetry_signal_path(row, "") != directory_ + "/") return;
+            original_ = row;
             current_ = true;
-            break;
-        }
+        })) return false;
+        if (!found) { next(); return true; }
         if (current_ && !pressure) next();
         else phase_ = Phase::Contents;
         return true;
@@ -295,7 +324,8 @@ bool ReportOximetryCleanup::poll(bool allowed, bool pressure) try {
     }
     return true;
 } catch (const std::bad_alloc &) {
-    if (cancel()) due_ = false;
+    due_ = retry_ = true;
+    failed_at_ms_ = now_ms;
     return false;
 }
 

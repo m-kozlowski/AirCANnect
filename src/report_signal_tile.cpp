@@ -16,39 +16,6 @@
 
 namespace aircannect {
 
-uint64_t ReportSignalTile::storage_upper_bound(
-    const ReportSignalStoreNightView &night, const StorageSpaceSnapshot &space) {
-    if (!space.known || !space.allocation_unit_bound) return UINT64_MAX;
-
-    uint64_t bytes = space.allocation_unit_bound; // signals/http
-    for (size_t i = 0; i < night.night.track_count; ++i) {
-        ReportSignalStoreTrack track;
-        if (!night.track(i, track)) return UINT64_MAX;
-
-        for (auto level : {ReportSignalStoreLevel::Raw,
-                           ReportSignalStoreLevel::OneSecond,
-                           ReportSignalStoreLevel::TenSeconds}) {
-            if (!track.has_level(level) || !cache_plane(track, level)) continue;
-
-            for (size_t slot = 0; slot < track.block_slot_count;) {
-                ReportSignalTile tile;
-                if (!describe(track, level, slot, tile)) return UINT64_MAX;
-                if (!slot && !whole_track(tile.range.interval_ms, tile.range.envelope)) {
-                    bytes += space.allocation_unit_bound;
-                }
-                slot = tile.first_slot + tile.block_count;
-                if (tile.range.length < MinRawBytes) continue;
-
-                // The encoder discards output larger than its input. Include
-                // cluster rounding and directory growth for each output file.
-                bytes += space.allocation_bytes(tile.range.length) +
-                         space.allocation_unit_bound;
-            }
-        }
-    }
-    return bytes;
-}
-
 bool ReportSignalTile::whole_track(uint32_t interval_ms, bool envelope) {
     return interval_ms >= (envelope ? 10000u : 1000u);
 }
@@ -73,7 +40,7 @@ size_t ReportSignalTile::blocks(uint32_t interval_ms, bool envelope) {
 
 bool ReportSignalTile::describe(const ReportSignalStoreTrack &track,
                                 ReportSignalStoreLevel level, size_t slot,
-                                ReportSignalTile &tile) {
+                                ReportSignalTile &tile, uint16_t version) {
     tile = {};
     if (slot >= track.block_slot_count || !track.sample_interval_ms) return false;
 
@@ -107,8 +74,11 @@ bool ReportSignalTile::describe(const ReportSignalStoreTrack &track,
             tile.header[28 + i / 8] |= 1u << (i % 8);
         }
     }
-    memcpy(tile.header, "ACTILE02", 8);
-    LittleEndian::put_le64(tile.header + 8, tile.start_ms);
+    const bool legacy = version == DirectoryPerPlaneVersion || version == FlatOverviewVersion;
+    memcpy(tile.header, legacy ? "ACTILE02" : "ACTILE03", 8);
+    // The path selects the track and page. An append can change its samples
+    // without changing the generation, time bounds or present-block bitmap.
+    LittleEndian::put_le64(tile.header + 8, legacy ? tile.start_ms : track.source_revision.value());
     LittleEndian::put_le64(tile.header + 16, std::min(tile.end_ms,
         track.last_valid_sample_ms + track.sample_interval_ms));
     LittleEndian::put_le32(tile.header + 24, static_cast<uint32_t>(tile.range.length));

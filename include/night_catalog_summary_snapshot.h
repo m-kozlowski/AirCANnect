@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <map>
 #include <stddef.h>
 #include <stdint.h>
 #include <vector>
@@ -12,19 +13,38 @@
 
 namespace aircannect {
 
-// Compact immutable Summary input retained by the report task. The backing
-// arrays live in one PSRAM-capable allocation on esp32-s3 targets.
+// Immutable Summary input grouped by sleep day. Repairs share untouched pages.
 class NightCatalogSummarySnapshot {
 public:
-    ~NightCatalogSummarySnapshot();
-
     NightCatalogSummarySnapshot(const NightCatalogSummarySnapshot &) = delete;
     NightCatalogSummarySnapshot &operator=(
         const NightCatalogSummarySnapshot &) = delete;
 
     size_t size() const { return record_count_; }
     size_t rejected_records() const { return rejected_records_; }
-    const NightCatalogSummaryInput *records() const { return records_; }
+    const NightCatalogSummaryInput *first() const;
+
+    template<class Visitor>
+    void visit(Visitor visitor) const {
+        for (const auto &page : pages_)
+            for (const auto &row : *page.second) visitor(row.input);
+    }
+
+    template<class Visitor>
+    void visit_day(SleepDayId day, Visitor visitor) const {
+        const auto page = pages_.find(page_number(day));
+        if (page == pages_.end()) return;
+
+        for (const auto &row : *page->second)
+            if (row.input.sleep_day == day) visitor(row.input);
+    }
+
+    bool contains(SleepDayId day, bool require_sessions = false) const;
+
+    // Apply this fetch to one accepted date. A cached or failed fetch is
+    // not evidence that an unobserved date has expired.
+    std::shared_ptr<const NightCatalogSummarySnapshot> for_refresh_day(
+        SleepDayId day, const NightCatalog *accepted, bool fresh_fetch) const;
 
     static std::shared_ptr<const NightCatalogSummarySnapshot> build(
         const ReportSummaryRecord *records,
@@ -40,6 +60,7 @@ public:
         size_t error_size = 0);
     static std::shared_ptr<const NightCatalogSummarySnapshot> from_catalog(
         const NightCatalog &catalog);
+    static bool expirable_summary_history(const NightCatalogRecord &record);
 
     // Repair one recovered day without replacing newer retained Summary data.
     static std::shared_ptr<const NightCatalogSummarySnapshot> replace_night(
@@ -64,11 +85,8 @@ private:
         NightCatalogTimeRange sessions[AC_REPORT_SUMMARY_SESSION_MAX] = {};
     };
 
-    using MaterializedRecords =
-        std::vector<MaterializedRecord, LargeAllocator<MaterializedRecord>>;
-
     struct ParseContext {
-        MaterializedRecords *records = nullptr;
+        NightCatalogSummarySnapshot *snapshot = nullptr;
         bool allocation_failed = false;
         size_t rejected = 0;
     };
@@ -79,16 +97,23 @@ private:
                                    MaterializedRecord &target);
     static bool append_parsed_record(void *context,
                                      const ReportSummaryRecord &source);
-    bool allocate(size_t record_count, size_t session_count);
-    bool initialize_from_materialized(const MaterializedRecord *records,
-                                      size_t record_count);
+    using Intervals = std::vector<NightCatalogTimeRange, LargeAllocator<NightCatalogTimeRange>>;
+    struct Row {
+        NightCatalogSummaryInput input;
+        std::shared_ptr<const Intervals> intervals;
+    };
+    using Page = std::vector<Row, LargeAllocator<Row>>;
+    using PagePtr = std::shared_ptr<Page>;
+    using Pages = std::map<int32_t, PagePtr, std::less<int32_t>,
+                           LargeAllocator<std::pair<const int32_t, PagePtr>>>;
+    static int32_t page_number(SleepDayId day) { return day.epoch_days() / 32; }
+    Page &edit(SleepDayId day);
+    void append(const NightCatalogSummaryInput &input);
+    void preserve_record(const NightCatalog &catalog, const NightCatalogRecord &night,
+                         bool expire_missing);
 
-    uint8_t *storage_ = nullptr;
-    size_t storage_bytes_ = 0;
-    NightCatalogSummaryInput *records_ = nullptr;
-    NightCatalogTimeRange *sessions_ = nullptr;
+    Pages pages_;
     size_t record_count_ = 0;
-    size_t session_count_ = 0;
     size_t rejected_records_ = 0;
 };
 

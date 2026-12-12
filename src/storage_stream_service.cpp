@@ -74,6 +74,7 @@ struct StorageByteStream {
 
     uint8_t *ring_storage = nullptr;
     PreparedByteTransfer transfer;
+    Storage::ShortReadStatus short_read;
     File input;
     std::atomic<StorageStreamState> state{StorageStreamState::Preparing};
 
@@ -378,7 +379,7 @@ bool StorageStreamService::open_locked(StorageByteStream &stream) {
 
     {
         errno = 0;
-        stream.input = Storage::open_sequential(stream.path);
+        stream.input = Storage::open_sequential(stream.path, &stream.short_read);
         const int open_error = errno;
         if (!stream.input &&
             !(stream.missing_ok && open_error == ENOENT)) {
@@ -460,6 +461,12 @@ bool StorageStreamService::produce_locked(StorageByteStream &stream) {
         bytes_read = stream.input.read(span, wanted);
     }
     if (wanted > 0 && bytes_read != wanted) {
+        Log::logf(CAT_STORAGE, LOG_WARN,
+                  "stream short read offset=%llu expected=%u read=%u errno=%d eof=%u ferror=%u path=%s\n",
+                  static_cast<unsigned long long>(stream.source_offset + stream.produced),
+                  static_cast<unsigned>(wanted), static_cast<unsigned>(bytes_read),
+                  stream.short_read.error_number, static_cast<unsigned>(stream.short_read.eof),
+                  static_cast<unsigned>(stream.short_read.file_error), stream.path);
         fail_locked(stream, "stream_read_short");
         return true;
     }
@@ -533,6 +540,15 @@ bool StorageStreamService::step_stream_locked(size_t index) {
         return false;
     }
 
+    if (stream.transfer.consumer_closed()) {
+        const bool complete = stream.transfer.producer_done() &&
+            stream.transfer.consumed() == stream.size;
+
+        retire_locked(index, complete ? StorageStreamState::Ready
+                                      : StorageStreamState::Cancelled);
+        return true;
+    }
+
     const bool attach_expired =
         stream.metadata_ready &&
         !stream.transfer.consumer_attached() &&
@@ -545,7 +561,6 @@ bool StorageStreamService::step_stream_locked(size_t index) {
 
     const bool inactive =
         stream.transfer.consumer_attached() &&
-        !stream.transfer.consumer_closed() &&
         millis_deadline_reached(
             now_ms,
             stream.transfer.consumer_activity_ms() +
@@ -553,17 +568,6 @@ bool StorageStreamService::step_stream_locked(size_t index) {
     if (inactive) {
         retire_locked(index, StorageStreamState::Cancelled);
         return true;
-    }
-
-    if (stream.transfer.producer_done()) {
-        const bool complete = stream.transfer.consumed() == stream.size;
-        if (stream.transfer.consumer_closed()) {
-            retire_locked(index,
-                          complete ? StorageStreamState::Ready
-                                   : StorageStreamState::Cancelled);
-            return true;
-        }
-        return false;
     }
 
     return produce_locked(stream);

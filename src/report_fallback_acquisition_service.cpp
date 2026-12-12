@@ -147,10 +147,7 @@ OperationAdmission ReportFallbackAcquisitionService::start(
     read_lane_ = read_lane;
     write_lane_ = write_lane;
     status_.sleep_day = plan_->key().sleep_day;
-    if (!prepare()) return OperationAdmission::Rejected;
-
-    status_.state = ReportFallbackAcquisitionState::CheckingDestination;
-    return OperationAdmission::Accepted;
+    return prepare() ? OperationAdmission::Accepted : OperationAdmission::Rejected;
 }
 
 bool ReportFallbackAcquisitionService::poll() {
@@ -255,6 +252,14 @@ bool ReportFallbackAcquisitionService::prepare() {
         fail("fallback_path_time_conflict");
         return false;
     }
+    status_.sources_total = static_cast<uint32_t>(target_count_);
+    if (std::all_of(targets_, targets_ + target_count_, [this](const SourceTarget &target) {
+            return availability_.excludes(target.source, target.until_ms);
+        })) {
+        finish(ReportFallbackAcquisitionState::Ready);
+        return true;
+    }
+
     size_t fallback_count = 0;
     const auto *fallbacks = plan_->catalog().fallback_files(night, fallback_count);
     uint64_t previous_identity = 0;
@@ -287,7 +292,7 @@ bool ReportFallbackAcquisitionService::prepare() {
     }
 
     event_records_.set_max_size(MAX_EVENT_BYTES);
-    status_.sources_total = static_cast<uint32_t>(target_count_);
+    status_.state = ReportFallbackAcquisitionState::CheckingDestination;
     return true;
 }
 
@@ -526,6 +531,7 @@ bool ReportFallbackAcquisitionService::poll_preservation() {
 }
 
 bool ReportFallbackAcquisitionService::select_preserved_section() {
+    const bool copying = status_.state == ReportFallbackAcquisitionState::Publishing;
     const NightCatalogRecord &night = plan_->night();
     size_t file_count = 0;
     const NightCatalogFallbackFile *files =
@@ -554,7 +560,7 @@ bool ReportFallbackAcquisitionService::select_preserved_section() {
 
         const NightCatalogFallbackSection &section =
             sections[preserve_section_index_++];
-        if (section.kind == ReportFallbackSectionKind::Series &&
+        if (!copying && section.kind == ReportFallbackSectionKind::Series &&
             !append_preserved_series_coverage(section.source,
                                               section.signal,
                                               section.coverage)) {
@@ -563,22 +569,26 @@ bool ReportFallbackAcquisitionService::select_preserved_section() {
         }
         if (!should_preserve(section)) continue;
 
-        ReportFallbackSectionInput input = section_input(section);
-        if (section.data_size == 0) {
-            if (!builder_.append_section_metadata(input)) {
+        if (!copying) {
+            if (!builder_.append_section_metadata(section_input(section))) {
                 fail("fallback_preserved_section_rejected");
                 return true;
             }
-            status_.sections_preserved++;
-            return true;
+            preserved_bytes_ += section.data_size;
+            ++status_.sections_preserved;
+            // Only event deduplication needs the old payload before we fetch.
+            if (!report_fallback_has_events(section.kind)) continue;
         }
+        if (!section.data_size) continue;
 
         preserve_file_ = &file;
         preserve_section_ = &section;
         preserve_offset_ = 0;
-        if (!builder_.append_section_metadata(input)) {
-            fail("fallback_preserved_section_reserve_failed");
-        }
+        return true;
+    }
+
+    if (copying) {
+        fail("fallback_preserved_payload_missing");
         return true;
     }
 
@@ -588,6 +598,8 @@ bool ReportFallbackAcquisitionService::select_preserved_section() {
     }
 
     read_port_->release_handle();
+    payload_size_ = preserved_bytes_;
+    preserve_file_index_ = preserve_section_index_ = 0;
     preserved_event_count_ = event_records_.size() /
         report_event_record_wire_size();
     status_.state = ReportFallbackAcquisitionState::Fetching;
@@ -646,7 +658,9 @@ bool ReportFallbackAcquisitionService::finish_preserved_read() {
         return true;
     }
 
-    if (report_fallback_has_events(preserve_section_->kind)) {
+    if (status_.state == ReportFallbackAcquisitionState::Publishing) {
+        publication_chunk_ = std::move(bytes);
+    } else {
         const size_t record_bytes = report_event_record_wire_size();
         const size_t record_count = wanted / record_bytes;
         for (size_t i = 0; i < record_count; ++i) {
@@ -669,14 +683,9 @@ bool ReportFallbackAcquisitionService::finish_preserved_read() {
         }
     }
 
-    if (!queue_payload(bytes->data(), wanted)) {
-        return true;
-    }
-
     preserve_offset_ += wanted;
     if (preserve_offset_ < preserve_section_->data_size) return true;
 
-    status_.sections_preserved++;
     preserve_file_ = nullptr;
     preserve_section_ = nullptr;
     preserve_offset_ = 0;
@@ -709,7 +718,8 @@ bool ReportFallbackAcquisitionService::should_preserve(
 bool ReportFallbackAcquisitionService::poll_fetch() {
     if (series_round_active_) return consume_series_record();
     if (target_index_ >= target_count_) {
-        status_.state = ReportFallbackAcquisitionState::Publishing;
+        if (payload_size_ > preserved_bytes_) status_.state = ReportFallbackAcquisitionState::Publishing;
+        else begin_terminal(ReportFallbackAcquisitionState::Ready, nullptr);
         return true;
     }
     if (source_stop_requested_) {
@@ -893,9 +903,6 @@ bool ReportFallbackAcquisitionService::complete_current_source() {
     source_past_target_ = false;
     round_chunk_seen_ = false;
     status_.source = ReportSourceId::Summary;
-    if (target_index_ >= target_count_) {
-        status_.state = ReportFallbackAcquisitionState::Publishing;
-    }
     return true;
 }
 
@@ -1499,10 +1506,11 @@ bool ReportFallbackAcquisitionService::poll_publication() {
                 publication_chunk_.reset();
                 return true;
             }
+            if (publication_offset_ < preserved_bytes_) return poll_preservation();
             if (!read_ticket_.valid() && !preserve_prepared_.valid()) {
                 StorageReadCommand command;
                 command.path = PAYLOAD_PATH;
-                command.offset = publication_offset_;
+                command.offset = publication_offset_ - preserved_bytes_;
                 command.length = std::min(PAYLOAD_WRITE_BYTES,
                                           payload_size_ - publication_offset_);
                 command.generation = generation_;
@@ -1669,7 +1677,7 @@ bool ReportFallbackAcquisitionService::flush_payload_tail() {
 
 bool ReportFallbackAcquisitionService::poll_payload_writes() {
     const auto &piece = payload_writes_[payload_write_index_];
-    if (!write_range(PAYLOAD_PATH, piece.bytes, piece.offset, !payload_created_)) {
+    if (!write_range(PAYLOAD_PATH, piece.bytes, piece.offset - preserved_bytes_, !payload_created_)) {
         return false;
     }
 
@@ -1753,6 +1761,7 @@ void ReportFallbackAcquisitionService::clear_staging() {
     payload_tail_offset_ = 0;
     payload_tail_bytes_ = 0;
     payload_size_ = 0;
+    preserved_bytes_ = 0;
     payload_created_ = false;
     range_ticket_ = {};
     publication_phase_ = PublicationPhase::ClosePayload;

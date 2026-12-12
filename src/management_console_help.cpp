@@ -17,7 +17,7 @@ void ManagementConsole::print_help(Print &out, const String &topic_arg) {
         out.println("  memory            heap and PSRAM status");
         out.println("  crash             retained panic diagnostics");
         out.println("  version           AirCANnect firmware version");
-        out.println("  restart           restart AirCANnect");
+        out.println("  restart [force]   restart AirCANnect");
 #if AC_CAN_ENABLED
         out.println("  can               CAN controller recovery helpers");
 #endif
@@ -265,7 +265,7 @@ void ManagementConsole::print_help(Print &out, const String &topic_arg) {
 
     if (topic == "restart") {
         out.println("[HELP restart]");
-        out.println("  restart                   restart AirCANnect");
+        out.println("  restart [force]           restart AirCANnect; force skips USB and quiesce waits");
         return;
     }
 

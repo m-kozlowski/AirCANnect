@@ -20,6 +20,10 @@ struct NoninDf19Reading {
     bool has_pulse() const { return pulse_bpm <= 321; }
 };
 
+constexpr float decode_viatom_pi(uint8_t raw) {
+    return raw == 0xff ? -1.0f : raw / 10.0f;
+}
+
 uint16_t encode_sfloat_int_value(int16_t value);
 int16_t decode_sfloat_int_value(uint16_t raw, bool &valid, int16_t maximum = 300);
 float decode_plx_pi(const uint8_t *packet, size_t size, bool spot_check);

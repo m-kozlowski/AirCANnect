@@ -34,6 +34,7 @@ public:
 
     ReportSpoolBoundary boundary(ReportSourceId source) const;
     bool excludes(ReportSourceId source, int64_t until_ms) const;
+    bool excludes_all(int64_t until_ms) const;
 
 private:
     static constexpr size_t SourceCount =

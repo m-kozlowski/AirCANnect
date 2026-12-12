@@ -71,6 +71,13 @@ bool ReportSpoolAvailability::excludes(ReportSourceId source,
             until_ms <= value.oldest_ms);
 }
 
+bool ReportSpoolAvailability::excludes_all(int64_t until_ms) const {
+    for (const auto source : PROBED_SOURCES) {
+        if (!excludes(source, until_ms)) return false;
+    }
+    return true;
+}
+
 void ReportSpoolAvailabilityProbe::begin(ReportSpoolPort &spool_port) {
     spool_port_ = &spool_port;
 }

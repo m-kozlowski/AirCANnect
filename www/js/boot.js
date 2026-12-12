@@ -16,7 +16,12 @@
     AirCANnect.actions.start();
     AirCANnect.events.start("/api/events");
 
-    const requested = location.hash.slice(1);
-    AirCANnect.pages.show(pages[requested] ? requested : "dash");
+    function openLocation() {
+      const [page, query] = location.hash.slice(1).split("?", 2);
+      AirCANnect.pages.show(Object.hasOwn(pages, page) ? page : "dash", query || "");
+    }
+
+    window.addEventListener("hashchange", openLocation);
+    openLocation();
     AirCANnect.startup.run();
 })();

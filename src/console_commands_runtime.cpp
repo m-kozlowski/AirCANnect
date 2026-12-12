@@ -372,9 +372,14 @@ bool SystemConsoleCommands::execute(
     const bool has_argument = parse_console_arg(rest_arg, position, argument);
     const bool has_extra = parse_console_arg(rest_arg, position, extra);
 
-    if (!has_argument && !has_extra) {
-        installer_.schedule_reboot(500);
-        out.println("[SYSTEM] AirCANnect restart scheduled");
+    const bool force = has_argument && argument == "force";
+    if ((!has_argument || force) && !has_extra) {
+        if (!installer_.schedule_reboot(500, force))
+            out.println("[SYSTEM] restart rejected");
+        else if (force)
+            out.println("[SYSTEM] forced AirCANnect restart scheduled; unsaved data may be lost");
+        else
+            out.println("[SYSTEM] AirCANnect restart scheduled");
         return true;
     }
 

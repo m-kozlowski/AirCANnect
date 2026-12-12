@@ -6,6 +6,7 @@
 
 #include "large_byte_buffer.h"
 #include "night_catalog.h"
+#include "report_calendar_days.h"
 
 namespace aircannect {
 
@@ -34,6 +35,8 @@ public:
     static bool sources_path(SleepDayId sleep_day,
                              char *out,
                              size_t out_size);
+    static bool revision_sources_path(SleepDayId day, SourceRevision revision, uint8_t flags,
+                                      char *out, size_t size);
 
     static bool inspect(const uint8_t *header,
                         size_t header_length,
@@ -63,9 +66,79 @@ public:
     bool allocation_failed() const;
 
 private:
+    friend class NightCatalogMonthInput;
+    friend class NightCatalogStoreService;
+    bool begin_page(const NightCatalogFileInfo &info,
+                    const NightCatalogFileInfo *base = nullptr,
+                    bool revision_sources = false);
     struct Runtime;
     Runtime *runtime_ = nullptr;
     bool allocation_failed_ = false;
+};
+
+class ReportSignalStoreCatalog;
+
+// Navigation over one accepted legacy record table. No night or source
+// table is retained. Only the storage reader binds this to a file version.
+class NightCatalogLegacyDirectory {
+public:
+    ReportCalendarDays present, visible;
+    SleepDayId latest_resolved;
+
+private:
+    friend class NightCatalogMonthInput;
+    friend class NightCatalogStoreService;
+    struct Cursor { uint32_t records, sessions, masks, files, fallbacks; };
+    struct Month { int32_t first_day; Cursor start; };
+    std::vector<Month, LargeAllocator<Month>> months_;
+    Cursor next_{};
+    uint64_t size_ = 0, modified_ = 0;
+};
+
+// Reads consecutive calendar months or a selected range from the legacy file.
+// Storage supplies the requested range; no prepared slot is retained here.
+class NightCatalogMonthInput {
+public:
+    enum class State { Read, Month, End, Invalid, NoMemory };
+    struct Range { size_t offset = 0, length = 0; };
+    struct EmptySummary { SleepDayId day; SourceRevision revision; };
+
+    void start(const NightCatalogFileInfo &file);
+    void start_directory(const NightCatalogFileInfo &file,
+                         std::shared_ptr<const ReportSignalStoreCatalog> store);
+    const EmptySummary *unchecked_summary() const;
+    void finish_summary(bool visible);
+    std::shared_ptr<NightCatalogLegacyDirectory> take_directory();
+    bool select(const NightCatalogFileInfo &file, const NightCatalogLegacyDirectory &directory,
+                SleepDayId day);
+    Range range() const;
+    State state() const { return state_; }
+    void accept(const uint8_t *bytes, size_t length);
+    std::shared_ptr<const NightCatalog> take_month();
+    void reset();
+
+private:
+    enum Table { Records, Sessions, Masks, Files, Coverage, Layouts,
+                 Fallbacks, Sections, Paths, TableCount };
+    enum class Phase { Directory, Boundary, FirstFile, FirstFallback, NextFile, NextFallback, Payload };
+    void directory_rows(const uint8_t *bytes, size_t length);
+    void resolve_children(bool first, bool file_done = false, bool fallback_done = false);
+    void prepare_page();
+    void advance_payload();
+
+    NightCatalogFileInfo file_;
+    NightCatalogFileDecoder decoder_;
+    std::shared_ptr<const NightCatalog> month_;
+    std::shared_ptr<NightCatalogLegacyDirectory> directory_;
+    std::shared_ptr<const ReportSignalStoreCatalog> directory_store_;
+    std::vector<EmptySummary, LargeAllocator<EmptySummary>> unchecked_;
+    size_t offsets_[TableCount]{}, widths_[TableCount]{};
+    uint32_t totals_[TableCount]{}, first_[TableCount]{}, end_[TableCount]{};
+    SleepDayId previous_;
+    int32_t selected_first_ = 0, selected_end_ = 0;
+    State state_ = State::End;
+    Phase phase_ = Phase::Boundary;
+    size_t table_ = 0, consumed_ = 0;
 };
 
 class NightCatalogFileIndexReader {

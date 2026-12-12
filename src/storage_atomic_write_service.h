@@ -39,6 +39,7 @@ private:
     };
 
     struct Job {
+        StoragePathChange change = StoragePathChange::InternalMove;
         bool active = false;
         bool abandoned = false;
         OperationTicket ticket;

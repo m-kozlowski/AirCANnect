@@ -286,6 +286,7 @@ private:
     size_t payload_tail_offset_ = 0;
     size_t payload_tail_bytes_ = 0;
     size_t payload_size_ = 0;
+    size_t preserved_bytes_ = 0;
     bool payload_created_ = false;
     OperationTicket range_ticket_;
     PublicationPhase publication_phase_ = PublicationPhase::ClosePayload;

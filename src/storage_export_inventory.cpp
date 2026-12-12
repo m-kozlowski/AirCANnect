@@ -1,5 +1,7 @@
 #include "storage_export_inventory.h"
 
+#include <algorithm>
+
 #include <limits.h>
 #include <new>
 #include <stdio.h>
@@ -14,6 +16,7 @@ namespace {
 
 static constexpr size_t STATE_PARSE_BUDGET_BYTES = 4096;
 static constexpr size_t STATE_READ_CHUNK_BYTES = 1024;
+static constexpr size_t RECEIPT_SCAN_DAYS = 16;
 
 uint32_t path_hash(const char *path) {
     uint32_t hash = 2166136261u;
@@ -35,40 +38,37 @@ bool path_has_suffix(const char *path, const char *suffix) {
            strcmp(path + path_length - suffix_length, suffix) == 0;
 }
 
-bool done_path_datalog_day(const char *state_dir,
-                           const char *path,
-                           char *day_out,
-                           size_t day_out_size) {
-    if (!state_dir || !state_dir[0] || !path || !day_out ||
-        day_out_size < 9) {
-        return false;
+class CatalogEntries final : public StorageScanVisitor {
+public:
+    CatalogEntries(uint64_t now, bool oxi, bool scoped) :
+        now_(now), oxi_(oxi), scoped_(scoped) {}
+
+    bool collect(const StorageScanEntryView &entry) noexcept override {
+        const char *name = storage_basename_from_path(entry.path);
+        const auto n = strlen(name);
+        if (entry.root_index != 0) return true;
+        if (entry.directory) return n == 8 && recent(name);
+        if (oxi_) return n == 8 + sizeof(OximetryDayRevisionSuffix) - 1 &&
+            !strcmp(name + 8, OximetryDayRevisionSuffix) && recent(name);
+        return !scoped_;
     }
 
-    const size_t state_dir_length = strlen(state_dir);
-    static constexpr char DONE_SUFFIX[] = ".done";
-    if (strncmp(path, state_dir, state_dir_length) != 0 ||
-        path[state_dir_length] != '/') {
-        return false;
+private:
+    bool recent(const char *name) const {
+        char day[9]{};
+        memcpy(day, name, 8);
+        return storage_export_datalog_day_allowed_at(day, now_);
     }
-
-    const char *name = path + state_dir_length + 1;
-    if (strlen(name) != 8 + sizeof(DONE_SUFFIX) - 1 ||
-        !storage_export_all_digits(name, 8) ||
-        strcmp(name + 8, DONE_SUFFIX) != 0) {
-        return false;
-    }
-
-    memcpy(day_out, name, 8);
-    day_out[8] = '\0';
-    return storage_export_is_datalog_day_name(day_out);
-}
+    uint64_t now_;
+    bool oxi_, scoped_;
+};
 
 }  // namespace
 
 StorageExportInventory::~StorageExportInventory() {
     Memory::free(source_indices_);
     Memory::free(path_index_);
-    Memory::free(complete_);
+    Memory::free(receipts_);
     Memory::free(datalog_days_);
 }
 
@@ -97,7 +97,8 @@ bool StorageExportInventory::entry(
     out.info.mtime = source.modified;
     out.source_index = source_index;
     out.root_index = source.root_index;
-    out.local_state_complete = complete_ && complete_[source_index] != 0;
+    out.local_state_complete = receipts_ && receipts_[source_index] == Receipt::Current;
+    out.local_state_stale = receipts_ && receipts_[source_index] == Receipt::Stale;
     return true;
 }
 
@@ -193,7 +194,7 @@ const char *StorageExportInventory::latest_datalog_day() const {
 const char *StorageExportInventory::next_oximetry_source(size_t &cursor) const {
     while (cursor < scan_->size()) {
         StorageScanEntryView entry;
-        if (scan_->entry(cursor++, entry) && entry.directory && entry.root_index == state_root_index_ + 1) {
+        if (scan_->entry(cursor++, entry) && entry.directory && entry.root_index == state_root_index_) {
             const char *name = storage_basename_from_path(entry.path);
             if (strcmp(entry.path, OximetryArchiveRoot) != 0 && oximetry_source_valid(name)) return name;
         }
@@ -204,6 +205,20 @@ const char *StorageExportInventory::next_oximetry_source(size_t &cursor) const {
 uint64_t StorageExportInventory::day_revision(const char *day) const {
     const auto *entry = find_datalog_day(day);
     return entry ? entry->revision : 0;
+}
+
+bool StorageExportInventory::receipt_path(const char *logical, char *out, size_t capacity) const {
+    StorageDayReceipt receipt;
+    if (!receipt.parse(state_dir_, logical)) {
+        if (!logical || strlen(logical) >= capacity) return false;
+        copy_cstr(out, capacity, logical);
+        return true;
+    }
+
+    const auto *day = find_datalog_day(receipt.day);
+    if (!day) return false;
+    receipt.flat = day->legacy;
+    return receipt.path(state_dir_, out, capacity);
 }
 
 bool StorageExportInventory::source_file(const StorageScanEntryView &entry) const {
@@ -231,9 +246,9 @@ bool StorageExportInventory::build_sources() {
         Memory::calloc_large(source_count_, sizeof(uint32_t), false));
     path_index_ = static_cast<PathIndexEntry *>(
         Memory::calloc_large(source_count_, sizeof(PathIndexEntry), false));
-    complete_ = static_cast<uint8_t *>(
-        Memory::calloc_large(source_count_, sizeof(uint8_t), false));
-    if (!source_indices_ || !path_index_ || !complete_) return false;
+    receipts_ = static_cast<Receipt *>(
+        Memory::calloc_large(source_count_, sizeof(Receipt), false));
+    if (!source_indices_ || !path_index_ || !receipts_) return false;
 
     size_t source_index = 0;
     for (size_t i = 0; i < scan_->size(); ++i) {
@@ -326,35 +341,21 @@ bool StorageExportInventory::build_catalog_days(uint64_t now_epoch) {
     }
     datalog_day_count_ = unique_count;
 
-    for (size_t i = 0; i < scan_->size(); ++i) {
+    for (size_t i = 0; oximetry_ && i < scan_->size(); ++i) {
         StorageScanEntryView entry;
         char day[9] = {};
         if (!scan_->entry(i, entry) || entry.directory) continue;
-        if (oximetry_) {
-            const char *name = storage_basename_from_path(entry.path);
-            if (entry.root_index == 0 && strlen(name) == 8 + sizeof(OximetryDayRevisionSuffix) - 1 &&
-                strcmp(name + 8, OximetryDayRevisionSuffix) == 0) {
-                memcpy(day, name, 8);
-                if (auto *d = find_datalog_day(day)) d->revision = entry.size;
-            }
-            continue;
+        const char *name = storage_basename_from_path(entry.path);
+        if (entry.root_index == 0 && strlen(name) == 8 + sizeof(OximetryDayRevisionSuffix) - 1 &&
+            strcmp(name + 8, OximetryDayRevisionSuffix) == 0) {
+            memcpy(day, name, 8);
+            if (auto *d = find_datalog_day(day)) d->revision = entry.size;
         }
-        if (entry.root_index != state_root_index_ ||
-            !done_path_datalog_day(state_dir_,
-                                    entry.path,
-                                    day,
-                                    sizeof(day))) {
-            continue;
-        }
-
-        DatalogDay *datalog_day = find_datalog_day(day);
-        if (datalog_day) datalog_day->done = true;
     }
     return true;
 }
 
-bool StorageExportInventory::build_datalog_day(const char *day,
-                                               size_t done_root_index) {
+bool StorageExportInventory::build_datalog_day(const char *day) {
     if (!scan_ || !storage_export_is_datalog_day_name(day)) return false;
 
     datalog_days_ = static_cast<DatalogDay *>(
@@ -379,14 +380,6 @@ bool StorageExportInventory::build_datalog_day(const char *day,
         }
     }
 
-    for (size_t i = 0; i < scan_->size(); ++i) {
-        StorageScanEntryView entry;
-        if (scan_->entry(i, entry) && !entry.directory &&
-            entry.root_index == done_root_index) {
-            datalog_days_[0].done = true;
-            break;
-        }
-    }
     return true;
 }
 
@@ -426,7 +419,6 @@ std::shared_ptr<StorageExportInventory>
 StorageExportInventory::create_datalog_day(
     std::shared_ptr<const StorageScanSnapshot> scan,
     size_t state_root_index,
-    size_t done_root_index,
     const char *state_dir,
     const char *day, bool oximetry) {
     if (!scan || !state_dir || !state_dir[0] ||
@@ -449,7 +441,7 @@ StorageExportInventory::create_datalog_day(
               state_dir);
 
     if (!inventory->build_sources() ||
-        !inventory->build_datalog_day(day, done_root_index)) {
+        !inventory->build_datalog_day(day)) {
         return {};
     }
     return inventory;
@@ -459,27 +451,33 @@ bool StorageExportInventory::mark_complete(const char *state_path,
                                            const char *local_path,
                                            uint64_t size,
                                            uint64_t mtime) {
-    if (!state_path || !local_path || !complete_) return false;
+    if (!state_path || !local_path || !receipts_) return false;
 
     size_t source_index = 0;
     StorageExportInventoryEntryView candidate;
     if (!find_source_index(local_path, source_index) ||
-        !entry(source_index, candidate) || candidate.info.size != size ||
-        candidate.info.mtime != mtime) {
+        !entry(source_index, candidate)) {
         return false;
     }
 
     char expected_state_path[AC_STORAGE_PATH_MAX] = {};
+    char physical[AC_STORAGE_PATH_MAX];
     if (!storage_export_build_state_path(state_dir_,
                                          local_path,
                                          expected_state_path,
                                          sizeof(expected_state_path)) ||
-        strcmp(expected_state_path, state_path) != 0) {
+        !receipt_path(expected_state_path, physical, sizeof(physical)) ||
+        strcmp(physical, state_path) != 0) {
         return false;
     }
-    if (complete_[source_index] != 0) return true;
+    if (candidate.local_state_complete) return true;
 
-    complete_[source_index] = 1;
+    if (candidate.info.size != size || candidate.info.mtime != mtime) {
+        receipts_[source_index] = Receipt::Stale;
+        return false;
+    }
+
+    receipts_[source_index] = Receipt::Current;
     if (kind_ == StorageExportInventoryKind::DatalogDay && datalog_days_[0].pending_count) {
         datalog_days_[0].pending_count--;
     }
@@ -502,35 +500,37 @@ bool StorageExportInventoryLoader::active() const {
            phase_ != Phase::Error;
 }
 
+bool StorageExportInventoryLoader::configure_roots(const char *state_dir, const char *source) {
+    if (!state_dir || state_dir[0] != '/' || strlen(state_dir) >= sizeof(state_dir_)) return false;
+    if (source && (!oximetry_source_valid(source) ||
+        !storage_append_child_path(OximetryArchiveRoot, source, daily_root_, sizeof(daily_root_)))) return false;
+    if (!source) copy_cstr(daily_root_, sizeof(daily_root_), storage_export_root_at(0).path);
+    copy_cstr(state_dir_, sizeof(state_dir_), state_dir);
+    oximetry_ = source != nullptr;
+    return true;
+}
+
 OperationAdmission StorageExportInventoryLoader::request(
     const char *state_dir,
     uint32_t generation,
-    uint64_t now_epoch, const char *oximetry_source, bool discover_oximetry) {
+    uint64_t now_epoch, const char *oximetry_source, bool discover_oximetry,
+    const char *only_day, const StorageScanChildren *session_days) try {
     if (!scan_port_ || !read_port_ || active()) {
         return OperationAdmission::Busy;
     }
     reset();
-    if (!state_dir || !state_dir[0] ||
-        strlen(state_dir) >= sizeof(state_dir_) || generation == 0) {
+    if (generation == 0 || !configure_roots(state_dir, oximetry_source)) {
         return OperationAdmission::Rejected;
     }
 
-    copy_cstr(state_dir_, sizeof(state_dir_), state_dir);
     generation_ = generation;
     now_epoch_ = now_epoch != 0
         ? now_epoch
         : storage_export_current_epoch_seconds_or_zero();
     request_kind_ = RequestKind::Catalog;
 
-    oximetry_ = oximetry_source != nullptr;
-    if (oximetry_ && (!oximetry_source_valid(oximetry_source) ||
-        !storage_append_child_path(OximetryArchiveRoot, oximetry_source, daily_root_, sizeof(daily_root_)))) {
-        return OperationAdmission::Rejected;
-    }
-    if (!oximetry_) copy_cstr(daily_root_, sizeof(daily_root_), storage_export_root_at(0).path);
-
     const size_t export_root_count = oximetry_ ? 1 : storage_export_root_count();
-    const size_t root_count = export_root_count + 1 + size_t(discover_oximetry);
+    const size_t root_count = export_root_count + size_t(discover_oximetry);
     if (root_count > AC_STORAGE_SCAN_ROOT_MAX) {
         fail("export_scan_root_limit");
         return OperationAdmission::Rejected;
@@ -543,14 +543,28 @@ OperationAdmission StorageExportInventoryLoader::request(
         roots[i] = {root.path, root.recursive};
     }
     state_root_index_ = export_root_count;
-    roots[state_root_index_] = {state_dir_, false};
-    if (discover_oximetry) roots[state_root_index_ + 1] = {OximetryArchiveRoot, false};
+    if (discover_oximetry) roots[state_root_index_] = {OximetryArchiveRoot, false};
+
+    const bool single_day = only_day && *only_day;
+    if (session_days) {
+        roots[0].children = std::allocate_shared<StorageScanChildren>(
+            LargeAllocator<StorageScanChildren>(), *session_days);
+    } else if (single_day) {
+        if (!storage_export_is_datalog_day_name(only_day)) return OperationAdmission::Rejected;
+        copy_cstr(requested_day_, sizeof(requested_day_), only_day);
+        auto source = std::allocate_shared<StorageScanChildren>(LargeAllocator<StorageScanChildren>());
+        source->emplace_back(only_day);
+        if (oximetry_) source->push_back(std::string(only_day) + OximetryDayRevisionSuffix);
+        roots[0].children = std::move(source);
+    }
 
     StorageScanCommand command;
     command.roots = roots;
     command.root_count = root_count;
     command.include_directories = true;
     command.generation = generation_;
+    command.visitor = std::allocate_shared<CatalogEntries>(
+        LargeAllocator<CatalogEntries>(), now_epoch_, oximetry_, single_day || session_days != nullptr);
     const OperationSubmission submission = scan_port_->request_scan(command);
     if (!submission.accepted()) {
         phase_ = Phase::Idle;
@@ -561,44 +575,35 @@ OperationAdmission StorageExportInventoryLoader::request(
     scan_ticket_ = submission.ticket;
     phase_ = Phase::Scan;
     return OperationAdmission::Accepted;
+} catch (const std::bad_alloc &) {
+    reset();
+    return OperationAdmission::Rejected;
 }
 
 OperationAdmission StorageExportInventoryLoader::request_datalog_day(
+    const char *state_dir, const char *oximetry_source,
     const char *day,
     uint32_t generation) {
     if (!scan_port_ || !read_port_ || active()) {
         return OperationAdmission::Busy;
     }
-    if (phase_ != Phase::Ready || !storage_export_is_datalog_day_name(day) ||
-        generation == 0) {
+    if (!storage_export_is_datalog_day_name(day) || generation == 0 ||
+        !configure_roots(state_dir, oximetry_source)) {
         return OperationAdmission::Rejected;
     }
 
     char datalog_path[AC_STORAGE_PATH_MAX] = {};
-    char state_path[AC_STORAGE_PATH_MAX] = {};
-    char done_path[AC_STORAGE_PATH_MAX] = {};
     const int datalog_length = snprintf(datalog_path,
                                         sizeof(datalog_path),
                                         "%s/%s",
                                         daily_root_, day);
-    if (datalog_length <= 0 ||
-        static_cast<size_t>(datalog_length) >= sizeof(datalog_path) ||
-        !storage_export_build_state_path(state_dir_,
-                                         datalog_path,
-                                         state_path,
-                                         sizeof(state_path)) ||
-        !storage_export_build_done_path(state_dir_,
-                                        day,
-                                        done_path,
-                                        sizeof(done_path))) {
+    if (datalog_length <= 0 || static_cast<size_t>(datalog_length) >= sizeof(datalog_path)) {
         fail("export_day_path_failed");
         return OperationAdmission::Rejected;
     }
 
     StorageScanRoot roots[] = {
         {datalog_path, !oximetry_},
-        {state_path, false},
-        {done_path, false},
     };
     StorageScanCommand command;
     command.roots = roots;
@@ -620,21 +625,15 @@ OperationAdmission StorageExportInventoryLoader::request_datalog_day(
 
 bool StorageExportInventoryLoader::state_file_matches_request(
     const char *path) const {
-    if (oximetry_ && request_kind_ == RequestKind::Catalog) {
-        char day[9] = {};
-        return done_path_datalog_day(state_dir_, path, day, sizeof(day)) &&
-               inventory_->find_datalog_day(day);
+    StorageDayReceipt receipt;
+    if (receipt.parse(state_dir_, path)) {
+        if (request_kind_ == RequestKind::DatalogDay) {
+            return receipt.part == ReceiptPart::State && !strcmp(receipt.day, requested_day_);
+        }
+        return oximetry_ && receipt.part == ReceiptPart::Done;
     }
-    if (!path_has_suffix(path, ".state")) return false;
-
-    char day[9] = {};
-    const bool datalog_state = storage_export_state_path_datalog_day(
-        state_dir_, path, day, sizeof(day));
-    if (request_kind_ == RequestKind::Catalog) return !datalog_state;
-    if (request_kind_ == RequestKind::DatalogDay) {
-        return datalog_state && strcmp(day, requested_day_) == 0;
-    }
-    return false;
+    return !oximetry_ && request_kind_ == RequestKind::Catalog && !legacy_pass_ &&
+           path_has_suffix(path, ".state") && !strchr(path + strlen(state_dir_) + 1, '/');
 }
 
 bool StorageExportInventoryLoader::select_next_state_file() {
@@ -642,7 +641,7 @@ bool StorageExportInventoryLoader::select_next_state_file() {
         StorageScanEntryView entry;
         const size_t index = state_scan_index_++;
         if (!scan_->entry(index, entry) || entry.directory ||
-            entry.root_index != state_root_index_ || entry.size == 0 ||
+            entry.size == 0 ||
             entry.size > SIZE_MAX ||
             !state_file_matches_request(entry.path)) {
             continue;
@@ -691,7 +690,8 @@ bool StorageExportInventoryLoader::finish_state_read() {
 
     read_ticket_ = {};
     if (completion.outcome.disposition != OperationDisposition::Succeeded ||
-        !completion.prepared.valid()) {
+        !completion.prepared.valid() || completion.prepared.length != state_file_size_) {
+        if (completion.prepared.valid()) read_port_->release_prepared(completion.prepared);
         phase_ = Phase::SelectStateFile;
         return true;
     }
@@ -709,9 +709,9 @@ void StorageExportInventoryLoader::parse_state_line() {
         state_line_[state_line_length_] = '\0';
 
         if (oximetry_ && request_kind_ == RequestKind::Catalog) {
-            char day[9] = {};
-            if (done_path_datalog_day(state_dir_, state_path_, day, sizeof(day))) {
-                auto *d = inventory_->find_datalog_day(day);
+            StorageDayReceipt receipt;
+            if (receipt.parse(state_dir_, state_path_) && receipt.part == ReceiptPart::Done) {
+                auto *d = inventory_->find_datalog_day(receipt.day);
                 char expected[24];
                 const int n = snprintf(expected, sizeof(expected), "%llu",
                                        static_cast<unsigned long long>(d->revision));
@@ -721,6 +721,18 @@ void StorageExportInventoryLoader::parse_state_line() {
             state_line_length_ = 0;
             return;
         }
+        // A rejection header identifies the submitted firmware and night contents.
+        // The following JSON line contains the import details for inspection.
+        if (request_kind_ == RequestKind::DatalogDay && !oximetry_ &&
+            strncmp(state_line_, "failed\t", 7) == 0) {
+            if (StorageDayReceipt::valid_submission_key(state_line_ + 7)) {
+                copy_cstr(inventory_->rejected_submission_, sizeof(inventory_->rejected_submission_),
+                          state_line_ + 7);
+            } else {
+                inventory_->rejected_submission_[0] = 0;
+            }
+        }
+
         uint64_t size = 0;
         uint64_t mtime = 0;
         const char *path = nullptr;
@@ -745,7 +757,9 @@ bool StorageExportInventoryLoader::parse_state_bytes() {
         const PreparedByteRead read = read_port_->read_prepared(
             prepared_, prepared_offset_, bytes, wanted);
         if (read.state == PreparedByteReadState::Retry) return false;
-        if (read.state != PreparedByteReadState::Data) {
+        if (read.state != PreparedByteReadState::Data || !read.bytes || read.bytes > wanted) {
+            // A partial receipt cannot suppress a new submission.
+            inventory_->rejected_submission_[0] = 0;
             read_port_->release_prepared(prepared_);
             prepared_ = {};
             phase_ = Phase::SelectStateFile;
@@ -782,9 +796,70 @@ void StorageExportInventoryLoader::fail(const char *error) {
     phase_ = Phase::Error;
 }
 
+bool StorageExportInventoryLoader::queue_receipts(bool legacy) {
+    legacy_pass_ = legacy;
+    auto names = std::allocate_shared<StorageScanChildren>(LargeAllocator<StorageScanChildren>());
+    if (!legacy && !receipt_first_ && !oximetry_ && request_kind_ == RequestKind::Catalog) {
+        for (size_t i = 0; i < inventory_->source_size(); ++i) {
+            StorageExportInventoryEntryView e;
+            char path[AC_STORAGE_PATH_MAX];
+            if (!inventory_->entry(i, e) ||
+                !storage_export_build_state_path(state_dir_, e.path, path, sizeof(path))) return false;
+            names->emplace_back(storage_basename_from_path(path));
+        }
+        std::sort(names->begin(), names->end());
+        names->erase(std::unique(names->begin(), names->end()), names->end());
+        common_names_ = std::move(names);
+        names = std::allocate_shared<StorageScanChildren>(LargeAllocator<StorageScanChildren>());
+    }
+
+    const size_t end = std::min(receipt_first_ + RECEIPT_SCAN_DAYS, inventory_->datalog_day_count());
+    for (size_t i = receipt_first_; i < end; ++i) {
+        const auto &day = inventory_->datalog_days_[i];
+        if (legacy && day.installed) continue;
+
+        if (legacy) {
+            names->push_back(std::string(day.name) + ".state");
+            names->push_back(std::string(day.name) + ".done");
+        } else {
+            StorageDayReceipt receipt;
+            memcpy(receipt.day, day.name, sizeof(receipt.day));
+            char path[12];
+            if (!receipt.path("", path, sizeof(path))) return false;
+            names->emplace_back(path);
+        }
+    }
+
+    scan_.reset();
+    state_scan_index_ = 0;
+    state_root_index_ = 0;
+    const bool empty = names->empty() && (!common_names_ || common_names_->empty());
+    receipt_names_ = std::move(names);
+    phase_ = empty ? Phase::SelectStateFile : Phase::RequestReceipts;
+    return true;
+}
+
+bool StorageExportInventoryLoader::apply_receipts() {
+    for (size_t i = 0; i < scan_->size(); ++i) {
+        StorageScanEntryView e;
+        StorageDayReceipt receipt;
+        if (!scan_->entry(i, e)) return false;
+        if (!receipt.parse(state_dir_, e.path)) continue;
+        auto *day = inventory_->find_datalog_day(receipt.day);
+        if (!day || e.directory != (receipt.part == ReceiptPart::Directory)) return false;
+
+        if (receipt.flat) day->legacy = true;
+        else day->installed = true;
+        if (receipt.part == ReceiptPart::Done && (!oximetry_ || request_kind_ == RequestKind::DatalogDay)) {
+            day->done = true;
+        }
+    }
+    return true;
+}
+
 StorageExportInventoryLoadResult StorageExportInventoryLoader::poll(
     char *error_out,
-    size_t error_out_size) {
+    size_t error_out_size) try {
     if (phase_ == Phase::Ready) return StorageExportInventoryLoadResult::Ready;
     if (phase_ == Phase::Error) {
         copy_cstr(error_out, error_out_size, error_);
@@ -795,7 +870,29 @@ StorageExportInventoryLoadResult StorageExportInventoryLoader::poll(
         return StorageExportInventoryLoadResult::Error;
     }
 
-    if (phase_ == Phase::Scan) {
+    if (phase_ == Phase::RequestReceipts) {
+        char tree[AC_STORAGE_PATH_MAX];
+        if (!StorageDayReceipt::tree(state_dir_, tree, sizeof(tree))) {
+            fail("export_receipt_path_failed");
+            copy_cstr(error_out, error_out_size, error_);
+            return StorageExportInventoryLoadResult::Error;
+        }
+        StorageScanRoot roots[] = {{legacy_pass_ ? state_dir_ : tree, false, receipt_names_},
+                                   {state_dir_, false, common_names_}};
+        const size_t count = common_names_ && !common_names_->empty() ? 2 : 1;
+        const auto submission = scan_port_->request_scan({roots, count, true, generation_});
+        if (submission.admission == OperationAdmission::Busy)
+            return StorageExportInventoryLoadResult::Waiting;
+        if (!submission.accepted()) {
+            fail("export_receipt_scan_rejected");
+            copy_cstr(error_out, error_out_size, error_);
+            return StorageExportInventoryLoadResult::Error;
+        }
+        scan_ticket_ = submission.ticket;
+        phase_ = Phase::ScanReceipts;
+    }
+
+    if (phase_ == Phase::Scan || phase_ == Phase::ScanReceipts) {
         StorageScanCompletion completion;
         if (!scan_port_->take_completion(scan_ticket_, completion)) {
             return StorageExportInventoryLoadResult::Waiting;
@@ -809,31 +906,44 @@ StorageExportInventoryLoadResult StorageExportInventoryLoader::poll(
         }
 
         scan_ = std::move(completion.snapshot);
-        if (request_kind_ == RequestKind::Catalog) {
-            inventory_ = StorageExportInventory::create_catalog(
-                scan_,
-                state_root_index_,
-                state_root_index_,
-                state_dir_,
-                now_epoch_, oximetry_);
-        } else if (request_kind_ == RequestKind::DatalogDay) {
-            inventory_ = StorageExportInventory::create_datalog_day(
-                scan_,
-                state_root_index_,
-                2,
-                state_dir_,
-                requested_day_, oximetry_);
+        if (phase_ == Phase::ScanReceipts) {
+            receipt_names_.reset();
+            common_names_.reset();
+            if (!apply_receipts()) {
+                fail("export_invalid_receipt");
+                copy_cstr(error_out, error_out_size, error_);
+                return StorageExportInventoryLoadResult::Error;
+            }
+            phase_ = Phase::SelectStateFile;
+        } else {
+            if (request_kind_ == RequestKind::Catalog) {
+                inventory_ = StorageExportInventory::create_catalog(
+                    scan_, state_root_index_, state_root_index_, state_dir_,
+                    now_epoch_, oximetry_);
+            } else {
+                inventory_ = StorageExportInventory::create_datalog_day(
+                    scan_, state_root_index_, state_dir_, requested_day_, oximetry_);
+            }
+            if (!inventory_ || !queue_receipts(false)) {
+                fail("export_inventory_build_failed");
+                copy_cstr(error_out, error_out_size, error_);
+                return StorageExportInventoryLoadResult::Error;
+            }
+            return StorageExportInventoryLoadResult::Waiting;
         }
-        if (!inventory_) {
-            fail("export_inventory_alloc_failed");
-            copy_cstr(error_out, error_out_size, error_);
-            return StorageExportInventoryLoadResult::Error;
-        }
-        phase_ = Phase::SelectStateFile;
     }
 
     if (phase_ == Phase::SelectStateFile) {
         if (!select_next_state_file()) {
+            if (legacy_pass_) receipt_first_ += RECEIPT_SCAN_DAYS;
+            if (!legacy_pass_ || receipt_first_ < inventory_->datalog_day_count()) {
+                if (!queue_receipts(!legacy_pass_)) {
+                    fail("export_receipt_path_failed");
+                    copy_cstr(error_out, error_out_size, error_);
+                    return StorageExportInventoryLoadResult::Error;
+                }
+                return StorageExportInventoryLoadResult::Waiting;
+            }
             phase_ = Phase::Ready;
             return StorageExportInventoryLoadResult::Ready;
         }
@@ -852,6 +962,10 @@ StorageExportInventoryLoadResult StorageExportInventoryLoader::poll(
     }
     return phase_ == Phase::Ready ? StorageExportInventoryLoadResult::Ready
                                   : StorageExportInventoryLoadResult::Waiting;
+} catch (const std::bad_alloc &) {
+    fail("export_inventory_alloc_failed");
+    copy_cstr(error_out, error_out_size, error_);
+    return StorageExportInventoryLoadResult::Error;
 }
 
 void StorageExportInventoryLoader::reset_operation() {
@@ -870,6 +984,10 @@ void StorageExportInventoryLoader::reset_operation() {
     prepared_ = {};
     scan_.reset();
     inventory_.reset();
+    receipt_names_.reset();
+    common_names_.reset();
+    legacy_pass_ = false;
+    receipt_first_ = 0;
     phase_ = Phase::Idle;
     state_root_index_ = 0;
     state_scan_index_ = 0;

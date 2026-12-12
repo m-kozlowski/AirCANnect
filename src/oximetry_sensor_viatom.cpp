@@ -15,7 +15,6 @@ namespace {
 static constexpr uint8_t VIATOM_CMD_CONFIG = 0x16;
 static constexpr uint8_t VIATOM_CMD_READ_SENSORS = 0x17;
 static constexpr uint8_t VIATOM_NO_PENDING_CMD = 0xff;
-static constexpr uint32_t VIATOM_SENSOR_POLL_MS = 1000;
 static constexpr uint32_t VIATOM_RESPONSE_TIMEOUT_MS = 1500;
 static constexpr size_t VIATOM_WRITE_CHUNK_LEN = 20;
 static constexpr uint32_t VIATOM_WRITE_CHUNK_DELAY_MS = 50;
@@ -46,7 +45,7 @@ bool decode_viatom_reading(const BleSensorFrameView &frame,
                            uint8_t &battery,
                            uint8_t &battery_state,
                            uint8_t &motion,
-                           uint8_t &pi,
+                           float &pi,
                            uint16_t &spo2_raw,
                            uint16_t &pulse_raw,
                            bool &invalid) {
@@ -59,7 +58,7 @@ bool decode_viatom_reading(const BleSensorFrameView &frame,
     battery = payload[7];
     battery_state = payload[8];
     motion = payload[9];
-    pi = payload[10];
+    pi = decode_viatom_pi(payload[10]);
     lead_state = payload[11] & 0x01;
 
     spo2_raw = spo2 > 0 && spo2 <= 100 ? encode_sfloat_int_value(spo2) : PLX_SFLOAT_NAN;
@@ -106,7 +105,6 @@ void BleSensorProtocolEngine::viatom_on_connected() {
 
     viatom_reset_rx();
     viatom_clear_pending();
-    viatom_.last_poll_ms = 0;
     viatom_.initial_probe_complete = false;
     viatom_.clock_step = ClockStep::Probe;
 }
@@ -115,7 +113,6 @@ void BleSensorProtocolEngine::viatom_reset() {
     viatom_.write = nullptr;
     viatom_reset_rx();
     viatom_clear_pending();
-    viatom_.last_poll_ms = 0;
     viatom_.initial_probe_complete = false;
     viatom_.clock_step = ClockStep::Done;
     viatom_.file_open = false;
@@ -168,17 +165,13 @@ void BleSensorProtocolEngine::viatom_poll(uint32_t now_ms) {
     if (viatom_.pending_cmd != VIATOM_NO_PENDING_CMD) return;
 
     if (!viatom_.initial_probe_complete) {
-        if (static_cast<int32_t>(now_ms - viatom_.last_poll_ms) <
-            static_cast<int32_t>(VIATOM_SENSOR_POLL_MS)) {
-            return;
-        }
+        if (!live_poll_.take(now_ms)) return;
 
         if (!viatom_send_command(
                 VIATOM_CMD_READ_SENSORS, nullptr, 0, now_ms)) {
             Log::logf(CAT_OXI, LOG_DEBUG,
                       "Sensor Viatom probe write failed\n");
         }
-        viatom_.last_poll_ms = now_ms;
         return;
     }
 
@@ -207,10 +200,8 @@ void BleSensorProtocolEngine::viatom_poll(uint32_t now_ms) {
         return;
     }
 
-    if (static_cast<int32_t>(now_ms - viatom_.last_poll_ms) <
-        static_cast<int32_t>(VIATOM_SENSOR_POLL_MS)) {
-        if (now_ms - viatom_.last_poll_ms < VIATOM_SENSOR_POLL_MS / 2)
-            viatom_poll_recordings(now_ms);
+    if (!live_poll_.take(now_ms)) {
+        if (live_poll_.room_for_file(now_ms)) viatom_poll_recordings(now_ms);
         return;
     }
 
@@ -218,7 +209,6 @@ void BleSensorProtocolEngine::viatom_poll(uint32_t now_ms) {
         Log::logf(CAT_OXI, LOG_DEBUG,
                   "Sensor Viatom poll write failed\n");
     }
-    viatom_.last_poll_ms = now_ms;
 }
 
 void BleSensorProtocolEngine::viatom_notify_callback(
@@ -330,7 +320,7 @@ void BleSensorProtocolEngine::viatom_notify(const uint8_t *data, size_t len) {
     uint8_t battery = 0xff;
     uint8_t battery_state = 0xff;
     uint8_t motion = 0;
-    uint8_t pi = 0;
+    float pi = -1;
     bool invalid = true;
 
     const bool decoded = decode_viatom_reading(
@@ -359,9 +349,9 @@ void BleSensorProtocolEngine::viatom_notify(const uint8_t *data, size_t len) {
               static_cast<unsigned>(lead_state),
               static_cast<unsigned>(battery),
               static_cast<unsigned>(battery_state),
-              static_cast<double>(pi) / 10.0, unsigned(motion));
-    emit_sample(spo2_raw, pulse_raw, invalid, true, worn,
-                charging, pi == 0xff ? -1.0f : pi / 10.0f, motion);
+              static_cast<double>(pi), unsigned(motion));
+
+    emit_sample(spo2_raw, pulse_raw, invalid, true, worn, charging, pi, motion);
 }
 
 void BleSensorProtocolEngine::viatom_reset_rx() {

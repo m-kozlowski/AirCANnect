@@ -177,9 +177,9 @@ def previous_release_tag(repository: pathlib.Path, tag: str) -> str | None:
 
 
 def release_subjects(
-    repository: pathlib.Path, tag: str, previous_tag: str | None
+    repository: pathlib.Path, revision: str, baseline: str | None
 ) -> list[str]:
-    revision_range = f"{previous_tag}..{tag}" if previous_tag else tag
+    revision_range = f"{baseline}..{revision}" if baseline else revision
     subjects = git_output(
         repository,
         "log",
@@ -310,9 +310,27 @@ def build_release_notes(
     return render_release_notes(previous_tag, subjects, preface), previous_tag
 
 
+def build_development_notes(repository: pathlib.Path, baseline: str) -> str:
+    subjects = release_subjects(repository, "HEAD", baseline)
+    label = (
+        baseline if VERSION_TAG_RE.fullmatch(baseline)
+        else "the previous development build"
+    )
+
+    if not subjects:
+        return f"No changes listed since {label}.\n"
+
+    return render_release_notes(label, subjects)
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("tag", help="release tag to describe")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("tag", nargs="?", help="release tag to describe")
+    source.add_argument(
+        "--dev-since", metavar="REV",
+        help="describe the development commits after REV through HEAD",
+    )
     parser.add_argument(
         "--output",
         required=True,
@@ -337,17 +355,22 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     try:
-        notes, previous_tag = build_release_notes(
-            args.repository, args.tag, args.notes_dir
-        )
+        if args.dev_since:
+            baseline = args.dev_since
+            notes = build_development_notes(args.repository, baseline)
+        else:
+            notes, baseline = build_release_notes(
+                args.repository, args.tag, args.notes_dir
+            )
+
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(notes, encoding="utf-8")
     except (OSError, ReleaseNotesError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
-    baseline = previous_tag or "initial release"
-    print(f"release notes for {args.tag} use baseline {baseline}")
+    release = args.tag or "HEAD"
+    print(f"release notes for {release} use baseline {baseline or 'initial release'}")
     return 0
 
 

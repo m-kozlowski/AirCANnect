@@ -35,7 +35,7 @@ void log_delete_alloc_failed(const char *context, size_t bytes) {
 struct StorageDeleteService::WalkFrame {
     char path[AC_STORAGE_PATH_MAX] = {};
     bool opened = false;
-    File dir;
+    StorageDirectory dir;
 };
 
 const char *storage_delete_state_name(StorageDeleteState state) {
@@ -213,14 +213,9 @@ bool StorageDeleteService::push_dir_locked(const char *path) {
 
 bool StorageDeleteService::ensure_dir_open_locked(WalkFrame &frame) {
     if (frame.opened) return true;
-    frame.dir = Storage::open(frame.path, "r");
-    if (!frame.dir) {
-        set_error_locked("not_found");
-        return false;
-    }
-    if (!frame.dir.isDirectory()) {
-        frame.dir.close();
-        set_error_locked("not_directory");
+    if (!frame.dir.open(frame.path)) {
+        set_error_locked(errno == ENOENT ? "not_found" :
+                         errno == ENOTDIR ? "not_directory" : "walk_open_failed");
         return false;
     }
     frame.opened = true;
@@ -233,7 +228,8 @@ bool StorageDeleteService::start_selected(const char *base_path,
                                           uint32_t *id_out,
                                           char *error_out,
                                           size_t error_out_size,
-                                          uint64_t stop_at_free_bytes) {
+                                          uint64_t stop_at_free_bytes,
+                                          StoragePathChange change) {
     if (id_out) *id_out = 0;
     copy_cstr(error_out, error_out_size, "");
     if (!ready()) {
@@ -312,6 +308,7 @@ bool StorageDeleteService::start_selected(const char *base_path,
     base_checked_ = false;
     cancel_requested_ = false;
     stop_at_free_bytes_ = stop_at_free_bytes;
+    change_ = change;
     path_bytes_len_ = 0;
     current_root_ = 0;
     memset(root_offsets_, 0, sizeof(root_offsets_));
@@ -501,7 +498,7 @@ bool StorageDeleteService::delete_next_locked() {
         if (!push_dir_locked(path)) return false;
         return true;
     }
-    if (!Storage::remove(path)) {
+    if (!Storage::remove(path, change_)) {
         set_error_locked("remove_failed");
         return false;
     }
@@ -517,7 +514,12 @@ bool StorageDeleteService::delete_dir_step_locked() {
     if (!ensure_dir_open_locked(frame)) return false;
 
     StorageDirChild child;
-    if (!storage_read_next_dir_child(frame.dir, child)) {
+    const auto result = frame.dir.next(&child);
+    if (result == DirectoryRead::Error) {
+        set_error_locked("walk_read_failed");
+        return false;
+    }
+    if (result == DirectoryRead::End) {
         {
             frame.dir.close();
             frame.opened = false;
@@ -525,7 +527,7 @@ bool StorageDeleteService::delete_dir_step_locked() {
         char dir_path[AC_STORAGE_PATH_MAX] = {};
         copy_cstr(dir_path, sizeof(dir_path), frame.path);
         walk_depth_--;
-        if (!Storage::rmdir(dir_path)) {
+        if (!Storage::rmdir(dir_path, change_)) {
             set_error_locked("rmdir_failed");
             return false;
         }
@@ -557,7 +559,7 @@ bool StorageDeleteService::delete_dir_step_locked() {
         if (!push_dir_locked(child_path)) return false;
         return true;
     }
-    if (!Storage::remove(child_path)) {
+    if (!Storage::remove(child_path, change_)) {
         set_error_locked("remove_failed");
         return false;
     }

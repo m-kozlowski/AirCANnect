@@ -23,7 +23,7 @@ public:
     const char *first_state_path() const;
     std::shared_ptr<const LargeByteBuffer> build_file(
         const StorageExportInventoryView &inventory,
-        const char *state_path) const;
+        const char *state_path, const char *header = "") const;
     void erase_state_path(const char *state_path);
 
 private:

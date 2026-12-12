@@ -4,6 +4,7 @@
 
 #include <limits.h>
 #include <new>
+#include <optional>
 #include <stdio.h>
 #include <string.h>
 #include <vector>
@@ -218,6 +219,19 @@ struct EdfRecorderManager::ColdState {
     uint32_t stream_block_count = 0;
     uint32_t stream_block_ms = 0;
     bool stream_loss_logged = false;
+    bool session_had_numeric_frames = false;
+    struct BrokerState {
+        explicit BrokerState(const StreamBroker &broker)
+            : active(broker.actual_active()), pending(broker.pending()),
+              error(broker.error_command()), command_errors(broker.command_errors()),
+              payloads(broker.published_payloads()) {}
+        bool active;
+        bool pending;
+        StreamCommandType error;
+        uint32_t command_errors;
+        uint32_t payloads;
+    };
+    std::optional<BrokerState> last_detach;
 };
 
 void EdfRecorderManager::begin(EventBroker &events,
@@ -922,7 +936,17 @@ bool EdfRecorderManager::close_recording_segment() {
     finish_stream_block();
     drain_local_sa2();
 
-    if (!assembler_.end_session()) {
+    int64_t end_ms = 0;
+    if (active_sa2_input_ == EdfSa2Input::LocalOximetry) {
+        const char *end = status_.recording_end_time;
+        if (!*end && session_ && session_->status().session_id == status_.session_id &&
+            session_->status().state != SessionState::Active) {
+            end = session_->status().end_device_time;
+        }
+        if (*end) (void)parse_session_utc_time(end, end_ms);
+    }
+
+    if (!assembler_.end_session(end_ms)) {
         if (!numeric_open_synced_) {
             const uint32_t now_ms = millis();
             if (ensure_annotation_files_open(now_ms) &&
@@ -1245,6 +1269,8 @@ void EdfRecorderManager::start_session(const SessionStatus &session,
     cold_->stream_block_count = 0;
     cold_->stream_block_ms = 0;
     cold_->stream_loss_logged = false;
+    cold_->session_had_numeric_frames = false;
+    cold_->last_detach.reset();
 
     status_ = {};
     restore_status_carryover(status_, carryover);
@@ -1397,6 +1423,19 @@ void EdfRecorderManager::end_session(const SessionStatus &session,
         status_.frame_drops >= status_.numeric_open_buffer_drops
             ? status_.frame_drops - status_.numeric_open_buffer_drops
             : status_.frame_drops;
+
+    if (!cold_->session_had_numeric_frames && !assembler_.status().frames) {
+        const auto broker = cold_->last_detach ? *cold_->last_detach : ColdState::BrokerState(*stream_);
+        Log::logf(CAT_EDF, LOG_WARN,
+                  "session ended without numeric frames id=%lu gate_seen=%s attach_failures=%lu "
+                  "broker_at=%s active=%u pending=%u error_cmd=%s command_errors=%lu payloads=%lu\n",
+                  static_cast<unsigned long>(status_.session_id), recording_gate_seen ? "yes" : "no",
+                  static_cast<unsigned long>(status_.attach_failures), cold_->last_detach ? "detach" : "end",
+                  unsigned(broker.active), unsigned(broker.pending),
+                  broker.error == StreamCommandType::Start ? "start" :
+                  broker.error == StreamCommandType::Stop ? "stop" : "none",
+                  static_cast<unsigned long>(broker.command_errors), static_cast<unsigned long>(broker.payloads));
+    }
 
     Log::logf(CAT_EDF, LOG_DEBUG,
               "recorder session end id=%lu reason=%s frames=%lu events=%lu\n",
@@ -1567,7 +1606,7 @@ bool EdfRecorderManager::enqueue_numeric_file_open(
         return false;
     }
 
-    if (!StorageService::enqueue_edf_open_numeric(path, schema, info,
+    if (!StorageService::enqueue_edf_open_numeric(path, schema, info, status_.session_id,
                                                   &handle)) {
         char error[80] = {};
         snprintf(error, sizeof(error), "open_queue_%s",
@@ -1849,7 +1888,7 @@ bool EdfRecorderManager::enqueue_annotation_file_open(
         return false;
     }
 
-    if (!StorageService::enqueue_edf_open_annotation(path, kind, info,
+    if (!StorageService::enqueue_edf_open_annotation(path, kind, info, status_.session_id,
                                                      &handle)) {
         char error[80] = {};
         snprintf(error, sizeof(error), "open_queue_%s",
@@ -2964,6 +3003,7 @@ void EdfRecorderManager::release_stream() {
     if (status_.stream_handle != STREAM_CONSUMER_INVALID &&
         stream_->consumer_active(status_.stream_handle)) {
         update_stream_queue_drops();
+        if (status_.active) cold_->last_detach.emplace(*stream_);
         stream_->release(status_.stream_handle);
     }
     status_.stream_handle = STREAM_CONSUMER_INVALID;
@@ -3103,7 +3143,9 @@ void EdfRecorderManager::drain_stream(uint32_t now_ms) {
             finish_stream_block();
             continue;
         }
-        if (!assembler_.ingest_frame(*frame)) {
+        const bool consumed = assembler_.ingest_frame(*frame);
+        cold_->session_had_numeric_frames |= assembler_.status().frames != 0;
+        if (!consumed) {
             pending_stream_frame_ = frame;
             note_stream_block(*frame, assembler_.status().blocked_reason);
             break;
@@ -3262,7 +3304,7 @@ bool EdfRecorderManager::roll_segment_if_needed(
 
     if (!advance_str_day(boundary)) return false;
 
-    if (!assembler_.end_session()) return false;
+    if (!assembler_.end_session(boundary_ms)) return false;
 
     if (!close_session_files()) return false;
 

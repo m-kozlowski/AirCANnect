@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include <array>
 #include <atomic>
 #include <memory>
 #include <stdint.h>
@@ -61,6 +62,8 @@ struct SleepHqSyncStatus {
     uint32_t last_sync_files_uploaded = 0;
     uint32_t last_sync_files_failed = 0;
     uint64_t last_sync_bytes_uploaded = 0;
+    uint32_t rejected_days = 0;
+    uint32_t first_rejected_day = 0;
     uint64_t last_failure_epoch = 0;
     uint32_t retry_due_ms = 0;
     uint8_t retry_attempt = 0;
@@ -115,12 +118,12 @@ public:
     bool request_check(const char *reason = "manual");
     bool request_sync(const char *reason = "manual");
     bool request_sync_day(const char *day, const char *reason = "manual_day");
-    bool request_post_therapy_sync();
+    bool request_post_therapy_sync(std::shared_ptr<const StorageScanChildren> days);
     bool request_oximetry(const char *day = nullptr);
-    void set_oximetry_sources(SleepHqOximetryPlan::CatalogProvider catalog,
-                              SleepHqOximetryPlan::MemoryEnabled memory_enabled) {
-        oximetry_catalog_ = catalog;
-        memory_enabled_ = memory_enabled;
+    void set_oximetry_sources(SleepHqOximetryPlan::DayProvider day,
+                              SleepHqOximetryPlan::SavedSensor saved_sensor) {
+        oximetry_day_ = day;
+        saved_sensor_ = saved_sensor;
     }
     void cancel_post_therapy_sync();
 
@@ -139,6 +142,9 @@ private:
         LoadInflight,
         NextFile,
         ResolveDatalogDay,
+        VerifyDayFiles,
+        FingerprintDay,
+        WriteRejection,
         ReadRebuildMarker,
         CreateImport,
         OpenLocal,
@@ -182,17 +188,17 @@ private:
     struct StagedFile {
         char path[AC_STORAGE_PATH_MAX] = {};
         char state_path[AC_SLEEPHQ_SYNC_STATE_PATH_MAX] = {};
+        char upload_name[SleepHqOximetryPlan::UploadNameSize] = {};
         char content_hash[AC_SLEEPHQ_CONTENT_HASH_MAX] = {};
         uint64_t size = 0;
         uint64_t mtime = 0;
         uint32_t import_id = 0;
         bool remote_present = false;
         bool confirmed = false;
-    };
 
-    struct RemoteMachineDateCache {
-        char day[9] = {};
-        bool exists = false;
+        const char *remote_name() const {
+            return upload_name[0] ? upload_name : storage_basename_from_path(path);
+        }
     };
 
     struct MachineListContext {
@@ -258,6 +264,10 @@ private:
                                      size_t error_out_size);
     bool queue_datalog_day_load_locked(const char *day,
                                        WorkPhase resume_phase);
+    bool identify_submission_day_locked();
+    bool remember_rejected_day_locked();
+    ExportStep step_fingerprint_day_locked();
+    ExportStep step_write_rejection_locked();
     void reset_import_batch_locked();
     void complete_import_batch_reset_locked();
     ExportStep finish_import_or_sync_locked();
@@ -302,7 +312,7 @@ private:
     void continue_after_state_flush_locked();
     uint32_t next_storage_generation_locked();
     bool reserve_staged_locked(size_t needed);
-    bool add_staged_locked(const SleepHqUploadResult &upload);
+    bool add_staged_locked(const char *hash);
     void clear_staged_locked();
 
     // remote file cache
@@ -310,14 +320,11 @@ private:
     void clear_remote_files_locked();
 
     // remote machine/date reconcile
-    bool reserve_remote_dates_locked(size_t needed);
-    bool cache_remote_date_locked(const char *day, bool exists);
-    bool cached_remote_date_exists_locked(const char *day,
-                                          bool &exists) const;
-    void clear_remote_dates_locked();
+    void reset_remote_reconcile_locked();
     bool build_datalog_rebuild_marker_path_locked(const char *day,
                                                   char *out,
                                                   size_t out_size) const;
+    bool begin_day_file_verification_locked(char *error, size_t error_size);
     bool begin_remote_missing_datalog_day_locked(char *error,
                                                  size_t error_size);
     bool resolve_remote_missing_datalog_day_locked(bool marker_recent,
@@ -331,7 +338,6 @@ private:
         const BackgroundOperationControl &operation,
         char *error,
         size_t error_size);
-    bool prepare_remote_reconcile_locked(char *error, size_t error_size);
     void note_remote_machine_missing_locked();
 
     // work phases
@@ -342,6 +348,8 @@ private:
     BackgroundOperationControl operation_control(uint32_t timeout_ms) const;
     void request_operation_abort();
 
+    ExportStep step_verify_day_files_locked();
+    ExportStep import_partial_day_locked(const char *reason, const char *name = nullptr);
     ExportStep step_resolve_remote_file_locked();
     ExportStep step_wait_import_locked();
     ExportStep step_work_phase_locked();
@@ -365,6 +373,7 @@ private:
     bool pending_config_valid_ = false;
     WorkPhase phase_ = WorkPhase::Idle;
     WorkPhase day_load_resume_phase_ = WorkPhase::NextFile;
+    std::shared_ptr<const StorageScanChildren> session_days_;
     RunKind pending_run_kind_ = RunKind::Check;
     RunKind current_run_kind_ = RunKind::Check;
     SleepHqClient client_;
@@ -388,8 +397,8 @@ private:
     // active export/import
     StorageExportInventorySession inventory_session_;
     SleepHqOximetryPlan oximetry_plan_;
-    SleepHqOximetryPlan::CatalogProvider oximetry_catalog_ = nullptr;
-    SleepHqOximetryPlan::MemoryEnabled memory_enabled_ = nullptr;
+    SleepHqOximetryPlan::DayProvider oximetry_day_ = nullptr;
+    SleepHqOximetryPlan::SavedSensor saved_sensor_ = nullptr;
     const char *oximetry_source_ = nullptr;
     const ReportOximetryRecording *ring_header_check_ = nullptr;
     uint32_t oximetry_generation_ = 0;
@@ -407,6 +416,10 @@ private:
     size_t staged_capacity_ = 0;
     SleepHqRemoteFileCache remote_files_;
     char remote_file_prefix_[AC_STORAGE_PATH_MAX] = {};
+    // Hashes are indexed by the immutable inventory used for this probe.
+    using FileHash = std::array<char, AC_SLEEPHQ_CONTENT_HASH_MAX>;
+    std::weak_ptr<const StorageExportInventory> probed_inventory_;
+    std::vector<FileHash, LargeAllocator<FileHash>> probed_hashes_;
     uint32_t remote_file_next_page_ = 1;
     bool remote_file_cache_complete_ = false;
     bool remote_file_lookup_failed_ = false;
@@ -425,9 +438,6 @@ private:
         deferred_files_;
 
     // remote reconcile
-    RemoteMachineDateCache *remote_dates_ = nullptr;
-    size_t remote_date_count_ = 0;
-    size_t remote_date_capacity_ = 0;
     uint32_t remote_machine_id_ = 0;
     uint32_t remote_machine_next_page_ = 1;
     uint32_t remote_machine_pages_loaded_ = 0;
@@ -435,8 +445,19 @@ private:
     bool remote_reconcile_all_missing_ = false;
     char remote_serial_[AC_SLEEPHQ_SERIAL_MAX] = {};
 
+    // Rejected CPAP dates in the current or last pass.
+    std::vector<uint32_t, LargeAllocator<uint32_t>> rejected_days_;
+
     // day/state tracking
     char pending_rebuild_day_[9] = {};
+    StorageExportPlannerItem first_submission_file_{};
+    size_t fingerprint_index_ = 0;
+    uint64_t fingerprint_ = 0;
+    char submission_day_[9]{};
+    char submission_key_[StorageDayReceipt::SubmissionKeySize]{};
+    SleepHqImportInfo::Text rejection_reason_;
+    bool discarded_done_ = false;
+    bool check_rejected_receipt_ = false;
     char pending_done_day_[9] = {};
     char pending_remote_day_[9] = {};
     bool pending_remote_day_local_complete_ = false;
@@ -463,6 +484,7 @@ private:
     size_t inflight_read_offset_ = 0;
     size_t inflight_line_length_ = 0;
     bool inflight_header_seen_ = false;
+    bool legacy_oximetry_journal_ = false;
     bool inflight_parse_failed_ = false;
     char inflight_line_[AC_STORAGE_PATH_MAX * 2 + 160] = {};
 

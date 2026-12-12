@@ -6,6 +6,7 @@
 
 #include "storage_export_inventory.h"
 #include "storage_export_planner.h"
+#include "storage_file_client.h"
 
 namespace aircannect {
 
@@ -22,13 +23,16 @@ public:
 
     StorageExportInventoryLoadResult poll_catalog(
         const char *state_dir, char *error_out, size_t error_out_size,
-        const char *oximetry_source = nullptr, bool discover_oximetry = false);
+        const char *oximetry_source = nullptr, bool discover_oximetry = false,
+        const char *only_day = nullptr,
+        const StorageScanChildren *session_days = nullptr);
     StorageExportDayRequestResult request_datalog_day(
         const char *day,
         StorageExportPlanner &planner,
         char *error_out,
         size_t error_out_size);
     StorageExportInventoryLoadResult poll_datalog_day(
+        const char *state_dir, const char *oximetry_source,
         StorageExportPlanner &planner,
         char *error_out,
         size_t error_out_size);
@@ -41,6 +45,9 @@ public:
     }
     const StorageExportInventoryView *inventory_for_state_path(
         const char *state_dir, const char *state_path) const;
+    OperationAdmission replace_receipt(StorageFileClient &writer, const char *key,
+                                       std::shared_ptr<const LargeByteBuffer> bytes,
+                                       uint32_t generation) const;
 
 private:
     void advance_generation();

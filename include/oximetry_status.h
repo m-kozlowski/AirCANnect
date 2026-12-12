@@ -29,6 +29,23 @@ struct OximetrySensorDevice {
     bool autoconnect = true;
     bool recordings = false;
 
+    std::string_view number_in_name() const {
+        const std::string_view n(name);
+        const auto sep = n.rfind(' ');
+        if (sep == n.npos) return {};
+        const auto model = n.substr(0, sep);
+        auto number = n.substr(sep + 1);
+        if (model == "O2Ring S" || model == "O2Ring-S") {
+            // E.g. O2Ring S A00513 advertises the same 0513 as the INFO serial.
+            if (number.size() == 6 && number.front() == 'A' &&
+                number.find_first_not_of("0123456789", 1) == n.npos) number.remove_prefix(2);
+        } else if (model != "O2Ring" && model != "O2" && model != "O2M" &&
+                   model != "Checkme O2" && model != "Checkme O2 Max") return {};
+
+        return number.size() == 4 && number.find_first_not_of("0123456789") == n.npos
+            ? number : std::string_view{};
+    }
+
     bool oxyii_ring() const {
         const std::string_view n(name);
         for (const auto model : {std::string_view("O2Ring S"), std::string_view("O2Ring-S"),
@@ -41,10 +58,10 @@ struct OximetrySensorDevice {
 
     bool supports_recordings() const {
         const std::string_view n(name);
-        const bool checkme_max = n.size() == 8 && n.substr(0, 4) == "O2M " &&
-                                 n.find_first_not_of("0123456789", 4) == n.npos;
+        const bool checkme = (n.substr(0, 3) == "O2 " || n.substr(0, 4) == "O2M ") &&
+                             !number_in_name().empty();
         return AC_STORAGE_HAS_SDCARD &&
-               (oxyii_ring() || checkme_max || std::strcmp(name, "O2Ring") == 0 ||
+               (oxyii_ring() || checkme || std::strcmp(name, "O2Ring") == 0 ||
                 (std::strncmp(name, "O2Ring ", 7) == 0 && name[7] >= '0' && name[7] <= '9'));
     }
 };

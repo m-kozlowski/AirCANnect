@@ -87,7 +87,7 @@ public:
                        bool awaiting_file_records = false);
     void set_current_records(
         const uint32_t (&records)[AC_EDF_NUMERIC_SERIES_COUNT]);
-    bool end_session();
+    bool end_session(int64_t end_epoch_ms = 0);
 
     EdfFramePrepareStatus prepare_frame(const StreamFrameData &frame,
                                         size_t max_records_to_publish);
@@ -162,8 +162,12 @@ private:
                            size_t *publish_budget = nullptr);
     bool advance_sparse_to_record(SeriesBuffer &series,
                                   uint32_t new_record,
-                                  size_t publish_budget);
+                                  size_t &publish_budget);
     bool flush_partial_records();
+
+    bool complete_local_sa2_second(int64_t through_ms, size_t &budget);
+    EdfSa2IngestStatus store_local_sa2(const EdfSa2Sample &sample,
+                                       uint64_t relative_ms, size_t &budget);
 
     void store_sample(SeriesBuffer &series,
                       uint8_t signal_index,
@@ -192,6 +196,7 @@ private:
     bool initial_epoch_rebase_allowed_ = false;
     bool awaiting_file_records_ = false;
     EdfSa2Input sa2_input_ = EdfSa2Input::As11Stream;
+    EdfSa2Sample last_local_sa2_;
     As11ClockTransform clock_transform_;
 
     // Cursor into the frame retained by the recorder during storage pressure.

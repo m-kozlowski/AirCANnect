@@ -24,7 +24,7 @@ public:
     bool request(const String &url,
                  OtaUploadEncoding encoding = OtaUploadEncoding::Auto,
                  size_t image_size = 0,
-                 size_t wire_size = 0);
+                 size_t wire_size = 0, bool force = false);
     void request_abort(const char *reason);
 
     bool active() const;

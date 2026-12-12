@@ -143,12 +143,12 @@ bool build_status_json(LargeTextBuffer &json,
     json_add_bool(json, "valid", oxi.reading.valid);
     json_add_bool(json, "contact_known", oxi.reading.contact_known);
     json_add_bool(json, "contact_present", oxi.reading.contact_present);
-    if (oxi.reading.valid) {
-        json_add_int(json, "spo2", oxi.reading.spo2);
-        json_add_int(json, "pulse_bpm", oxi.reading.pulse_bpm);
-    } else {
-        json += ",\"spo2\":null,\"pulse_bpm\":null";
-    }
+    if (oxi.reading.spo2 >= 0) json_add_int(json, "spo2", oxi.reading.spo2);
+    else json += ",\"spo2\":null";
+
+    if (oxi.reading.pulse_bpm >= 0) json_add_int(json, "pulse_bpm", oxi.reading.pulse_bpm);
+    else json += ",\"pulse_bpm\":null";
+
     if (oxi.reading.pi_percent >= 0) {
         json_add_float(json, "pi_percent", oxi.reading.pi_percent);
     }

@@ -64,6 +64,7 @@
 #include "report_preferences_service.h"
 #include "report_spool_service.h"
 #include "report_task.h"
+#include "report_fallback_cleanup.h"
 #include "resmed_firmware_http_controller.h"
 #include "resmed_firmware_preparer.h"
 #include "resmed_firmware_repository.h"
@@ -585,10 +586,8 @@ static void observe_summary_transfer(void *, const ReportSpoolFetchCommand &comm
     observation.payload = LargeByteBuffer::copy_and_freeze(
         result->payload.data(), result->payload.size());
 
-    if (!report_task.publish_summary_observation(std::move(observation))) {
-        Log::logf(CAT_REPORT, LOG_WARN,
-                  "Summary archive observation not queued (identity, memory or storage admission)");
-    }
+    if (const char *reason = report_task.publish_summary_observation(std::move(observation)))
+        Log::logf(CAT_REPORT, LOG_WARN, "Summary archive observation not queued: %s", reason);
     observation = {};
 }
 
@@ -600,10 +599,17 @@ static OperationAdmission route_report_source_change(
     const OperationAdmission admission = task->publish_source_change(change);
     if (admission == OperationAdmission::Accepted && (change.removals.owners & RemovedStorageFiles::Firmware))
         resmed_firmware_repository.notify_removal();
-    if (admission == OperationAdmission::Accepted && change.oximetry.file_published)
-        export_coordinator.oximetry_published(change.oximetry);
     return admission == OperationAdmission::Rejected
         ? OperationAdmission::Busy : admission;
+}
+
+static OperationAdmission route_storage_source_change(
+    void *context, const ReportSourceChange &change, const OximetryPublicationDays &days) {
+    const auto admission = route_report_source_change(context, change);
+    if (admission == OperationAdmission::Accepted && days.pending())
+        export_coordinator.oximetry_published(change.oximetry, days);
+
+    return admission;
 }
 
 static bool history_transfer_active(void *context) {
@@ -1009,7 +1015,13 @@ static bool configure_as11_transport(const AppConfigData &config) {
         config.as11_ble_client_id.c_str(),
         config.as11_ble_master_key.c_str());
 
+    const As11Transport previous_transport = rpc_link_selector.selected();
     const bool selected = rpc_link_selector.select(config.as11_transport);
+    if (rpc_link_selector.selected() != previous_transport) {
+        // The new peer may be the same model with different applied patches.
+        as11_settings_manager.set_device_model(ResmedDeviceModel::Unknown);
+    }
+
     time_sync_service.note_as11_connection_reset();
     if (use_ble) {
         resmed_ota_manager.set_can_available(false);
@@ -1288,7 +1300,7 @@ static void refresh_status_presentations(uint32_t now_ms) {
             therapy_telemetry_broker.snapshot(snapshot.now_ms),
             export_coordinator.status_snapshot(),
             therapy_mode,
-            report_task.display_summary_snapshot());
+            report_task.request_latest_summary());
         display_manager.publish(display_snapshot, now_ms);
     }
 
@@ -1486,16 +1498,18 @@ void setup() {
         StorageService::stream_port(),
         StorageService::atomic_write_port(),
         StorageService::path_port(),
-        [] { return report_task.oximetry_originals(); },
+        [](std::string_view preference, std::string_view day, std::string_view after) {
+            return report_task.oximetry_export_day(preference, day, after);
+        },
         [](const char *ble_source_id) {
             OximetrySensorDevice known[AC_OXIMETRY_SENSOR_MAX_KNOWN];
             const auto count = oximetry_sensor_source.known_sensors(known, AC_OXIMETRY_SENSOR_MAX_KNOWN);
             for (size_t i = 0; i < count; ++i) {
                 char id[17];
-                if (known[i].recordings && oximetry_ble_source(known[i].addr, id) &&
-                    !strcmp(id, ble_source_id)) return true;
+                if (oximetry_ble_source(known[i].addr, id) && !strcmp(id, ble_source_id))
+                    return known[i];
             }
-            return false;
+            return OximetrySensorDevice{};
         });
     if (!export_started) {
         Log::logf(CAT_GENERAL, LOG_ERROR,
@@ -1652,7 +1666,8 @@ void setup() {
         Log::logf(CAT_BLE, LOG_ERROR,
                   "AS11 reconnect recovery failed to start\n");
     }
-    report_task.set_oximetry_catalog_consumer(OximetryCsv::publish_catalog);
+    report_task.set_oximetry_csv_consumer(OximetryCsv::convert_day);
+    report_task.set_fallback_cleanup_request(ReportFallbackCleanup::request);
     if (!report_task.begin(StorageService::read_port(),
                            StorageService::atomic_write_port(),
                            StorageService::scan_port(),
@@ -1666,7 +1681,7 @@ void setup() {
     }
     report_spool_service.set_summary_observer(observe_summary_transfer, nullptr);
     if (!StorageService::set_report_source_change_callback(
-            route_report_source_change, &report_task)) {
+            route_storage_source_change, &report_task)) {
         Log::logf(CAT_REPORT, LOG_ERROR,
                   "report source change callback registration failed\n");
     }
@@ -1814,7 +1829,8 @@ void setup() {
 static void poll_usb_storage() {
     static bool suspended = false;
     if (!suspended && !StorageUsb::suspended()) return;
-    const StorageUsbState state = StorageUsb::status().state;
+    const auto usb = StorageUsb::status();
+    const StorageUsbState state = usb.state;
     if (state == StorageUsbState::Preparing && !suspended &&
         (session_manager.status().state == SessionState::Active ||
          as11_device_service.state().therapy_state() == As11TherapyState::Running ||
@@ -1825,13 +1841,17 @@ static void poll_usb_storage() {
         return;
     }
 
-    if (state == StorageUsbState::Restoring) StorageUsb::resume_local();
+    if (state == StorageUsbState::Restoring) {
+        StorageUsb::resume_local();
+        export_coordinator.storage_returned();
+    }
+
     const bool requested = StorageUsb::suspended();
     if (!requested && !suspended) return;
 
     edf_recorder_manager.set_storage_suspended(requested);
     if (requested) settings_backup_service.set_storage_available(false);
-    report_task.set_storage_suspended(requested);
+    report_task.set_storage_suspended(requested, !requested && usb.returned_unchanged);
     export_task.set_storage_suspended(requested);
     report_preferences_service.set_storage_suspended(requested);
     const bool repository = resmed_firmware_repository.set_storage_suspended(requested);
@@ -1973,7 +1993,9 @@ void loop() {
     poll_as11_ble_recovery(now_ms);
     drain_can_rx();
 
-    resmed_ota_manager.poll();
+    const bool fgbl_service_reported =
+        as11_rpc_available && as11_settings_manager.state().fgbl_service_reported();
+    resmed_ota_manager.poll(fgbl_service_reported);
     drain_can_rx();
 
     // Oximetry samples must reach the recorder before a closing ZLE event.
@@ -2079,11 +2101,14 @@ void loop() {
 
     drain_can_rx();
 
-    resmed_ota_manager.poll();
+    resmed_ota_manager.poll(fgbl_service_reported);
     drain_can_rx();
 
     // Storage and exports
     ExportReportActivity report_activity;
+    if (export_coordinator.post_therapy_pending()) {
+        report_activity.session_days = StorageService::edf_session_directories(session_manager.status().session_id);
+    }
     report_activity.foreground_active = report_status.foreground_active;
     report_activity.background_active = report_status.background_active;
     report_activity.post_therapy_settle_pending =

@@ -473,16 +473,50 @@ bool exists(const char *path) {
     return file_stat(path, info);
 }
 
+// Arduino keeps the disk number assigned by FatFs on each mounted SD object.
+template <class Card> struct FatDriveAccess : Card {
+    static int drive(const Card &card) { return card.*(&FatDriveAccess::_pdrv); }
+    static const auto *descriptor(const Card &card) { return card.*(&FatDriveAccess::_card); }
+};
+
+uint64_t mounted_sd_identity() {
+#if AC_STORAGE_SDMMC_ENABLED && SOC_SDMMC_HOST_SUPPORTED
+    if (owner_status.mounted && owner_status.type == StorageType::SdMmc) {
+        const auto *card = FatDriveAccess<fs::SDMMCFS>::descriptor(SD_MMC);
+        if (card && card->cid.serial)
+            return (uint64_t(uint8_t(card->cid.mfg_id)) << 48) |
+                   (uint64_t(uint16_t(card->cid.oem_id)) << 32) | uint32_t(card->cid.serial);
+    }
+#endif
+    return 0;
+}
+
+int mounted_fat_drive() {
+    if (!owner_status.mounted) return -1;
+#if AC_STORAGE_SDMMC_ENABLED && SOC_SDMMC_HOST_SUPPORTED
+    if (owner_status.type == StorageType::SdMmc) return FatDriveAccess<fs::SDMMCFS>::drive(SD_MMC);
+#endif
+#if AC_STORAGE_SPI_SD_ENABLED
+    if (owner_status.type == StorageType::SpiSd) return FatDriveAccess<fs::SDFS>::drive(SD);
+#endif
+    return -1;
+}
+
 bool file_stat(const char *path, struct stat &info) {
-    if (!initialized || !path || path[0] != '/') return false;
+    if (!path || path[0] != '/') { errno = EINVAL; return false; }
+    if (!initialized) { errno = ENODEV; return false; }
     fs::FS *fs = active_fs();
-    if (!fs) return false;
+    if (!fs) { errno = ENODEV; return false; }
 
     char full_path[AC_STORAGE_PATH_MAX + sizeof(AC_STORAGE_MOUNT_POINT)] = {};
     if (!native_path(path, full_path, sizeof(full_path))) return false;
 
     const bool ok = ::stat(full_path, &info) == 0;
-    if (!ok) log_io_error("stat", path, errno);
+    if (!ok) {
+        const int error = errno;
+        log_io_error("stat", path, error);
+        errno = error;
+    }
     return ok;
 }
 
@@ -518,7 +552,7 @@ bool release_read_handle(const char *path) {
     return read_release_callback && read_release_callback(path);
 }
 
-bool remove(const char *path) {
+bool remove(const char *path, StoragePathChange change) {
     if (!initialized || !path || !*path) return false;
     fs::FS *fs = active_fs();
     if (!fs) return false;
@@ -526,7 +560,7 @@ bool remove(const char *path) {
     release_read_handle(path);
     release_write_handle(path);
     if (fs->remove(path)) {
-        if (path_change_callback) path_change_callback(path, true);
+        if (path_change_callback) path_change_callback(path, change);
         return true;
     }
     const int error = errno;
@@ -534,7 +568,7 @@ bool remove(const char *path) {
     return !fs->exists(path);
 }
 
-bool rmdir(const char *path) {
+bool rmdir(const char *path, StoragePathChange change) {
     if (!initialized || !path || !*path) return false;
     fs::FS *fs = active_fs();
     if (!fs) return false;
@@ -542,7 +576,7 @@ bool rmdir(const char *path) {
     release_read_handle(path);
     release_write_handles();
     if (fs->rmdir(path)) {
-        if (path_change_callback) path_change_callback(path, true);
+        if (path_change_callback) path_change_callback(path, change);
         return true;
     }
     const int error = errno;
@@ -550,7 +584,7 @@ bool rmdir(const char *path) {
     return !fs->exists(path);
 }
 
-bool rename(const char *from, const char *to, bool refresh_catalogs) {
+bool rename(const char *from, const char *to, StoragePathChange change) {
     if (!initialized || !from || !*from || !to || !*to) return false;
     fs::FS *fs = active_fs();
 
@@ -581,14 +615,14 @@ bool rename(const char *from, const char *to, bool refresh_catalogs) {
     }
 
     if (path_change_callback) {
-        path_change_callback(from, refresh_catalogs);
-        path_change_callback(to, refresh_catalogs);
+        path_change_callback(from, change);
+        path_change_callback(to, change);
     }
     return true;
 }
 
 static File open_file(const char *path, const char *mode, struct stat *opened_stat,
-                      bool sequential) {
+                      bool sequential, ShortReadStatus *short_read = nullptr) {
     if (opened_stat) *opened_stat = {};
 
     if (!initialized || !path || !*path || !mode || !*mode) return File();
@@ -601,11 +635,11 @@ static File open_file(const char *path, const char *mode, struct stat *opened_st
     } else release_write_handle(path);
 
     File file = open_observed_file(AC_STORAGE_MOUNT_POINT, path, mode,
-                                   opened_stat, sequential);
+                                   opened_stat, sequential, short_read);
     if (!file && (errno == ENFILE || errno == EMFILE || errno == ENOMEM) &&
         (release_read_handle() | release_write_handles())) {
         file = open_observed_file(AC_STORAGE_MOUNT_POINT, path, mode,
-                                  opened_stat, sequential);
+                                  opened_stat, sequential, short_read);
     }
 
     if (!file) log_io_error("open", path, errno);
@@ -620,8 +654,8 @@ File open(const char *path, const char *mode, struct stat *opened_stat) {
     return open_file(path, mode, opened_stat, false);
 }
 
-File open_sequential(const char *path) {
-    return open_file(path, "r", nullptr, true);
+File open_sequential(const char *path, ShortReadStatus *short_read) {
+    return open_file(path, "r", nullptr, true, short_read);
 }
 
 const char *type_name(StorageType type) {

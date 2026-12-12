@@ -5,6 +5,7 @@
 
 #include "checked_size.h"
 #include "little_endian.h"
+#include "report_signal_tile.h"
 
 namespace aircannect {
 namespace {
@@ -594,6 +595,12 @@ ReportSignalStoreMetadata ReportSignalStoreNightCodec::repair_date(
     view.night.generation = generation;
     view.night.timezone_offset_minutes -= 1440;
     view.night.flags &= ~REPORT_SIGNAL_STORE_NIGHT_TIME_UNRESOLVED;
+    if (revision != saved.view.night.source_revision &&
+        view.night.compression_version > ReportSignalTile::FlatOverviewVersion) {
+        view.night.compression_version = REPORT_SIGNAL_STORE_PLANES_ONLY;
+        put_le16(bytes->data() + 94, view.night.compression_version);
+    }
+
     put_le32(bytes->data() + 16, day.epoch_days());
     put_le32(bytes->data() + 20, generation);
     put_le64(bytes->data() + 24, revision.value());

@@ -341,6 +341,44 @@
       return wrapper;
     }
 
+    function updateChannelHelper(input) {
+      const feed = "https://aircannect.empeka.pl/ota/";
+      const manifest = "aircannect-release.json";
+      const select = document.createElement("select");
+      const i18n = AirCANnect.i18n;
+      i18n.text(select, i18n.message("config.update_channel"), "aria-label");
+      i18n.text(input, i18n.message("config.field.update_url.label"), "aria-label");
+
+      const choices = [
+        [feed + manifest, "config.update_stable"],
+        [feed + "dev/" + manifest, "config.update_dev"],
+        ["", "ui.off"],
+        ["custom", "config.update_custom"],
+      ];
+      for (const [value, key] of choices) {
+        const option = new Option("", value);
+        i18n.text(option, i18n.message(key));
+        select.add(option);
+      }
+
+      select.value = choices.some(([value]) => value === input.value)
+        ? input.value : "custom";
+      input.hidden = select.value !== "custom";
+      let customUrl = input.hidden ? "" : input.value;
+      select.onchange = () => {
+        if (!input.hidden) customUrl = input.value;
+        input.hidden = select.value !== "custom";
+        input.value = input.hidden ? select.value : customUrl;
+        if (!input.hidden) input.focus();
+      };
+
+      const wrapper = document.createElement("div");
+      wrapper.className = "config-helper";
+      wrapper.append(select, input);
+      return wrapper;
+    }
+
+    AirCANnect.forms.register("update_url", {decorate: updateChannelHelper});
     AirCANnect.forms.register("tz", {
       decorate: timezoneHelper,
       setDefault: (input) => {

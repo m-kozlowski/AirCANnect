@@ -167,7 +167,7 @@ struct NightCatalogBuildStatus {
 };
 
 class NightCatalogBuilder {
-    enum class Projection { Index, Night, Upsert, WithoutNight };
+    enum class Projection { Index, RevisionIndex, Night, Upsert, WithoutNight, ApplyChanges };
 
 public:
     NightCatalogBuilder() = default;
@@ -181,6 +181,10 @@ public:
     // Merge selected days in descending order. Catalogs and days are borrowed.
     bool begin_merge(const NightCatalog &catalog, const NightCatalog &replacement,
                      const SleepDayId *days, size_t day_count);
+    // Only the listed dates are authoritative; a listed date absent in
+    // replacement is an explicit removal, not a cache miss.
+    bool begin_changes(const NightCatalog &catalog, const NightCatalog &replacement,
+                       const SleepDayId *days, size_t day_count);
 
     // Collect unordered compact nights into months; pack each month on finish.
     bool begin_index();
@@ -201,7 +205,7 @@ public:
 
     // Retain descriptive state while externalizing every record's sources.
     static std::shared_ptr<const NightCatalog> index(
-        const NightCatalog &catalog);
+        const NightCatalog &catalog, bool revision_sources = false);
     // Preserve the selected record's full or external source state.
     static std::shared_ptr<const NightCatalog> select_night(
         const NightCatalog &catalog,

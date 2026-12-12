@@ -36,15 +36,19 @@
 #include "storage_browser_service.h"
 #include "storage_delete_service.h"
 #include "storage_file_log_sink.h"
+#include "storage_export_plan.h"
 #include "storage_oximetry_csv.h"
 #include "storage_internal.h"
 #include "storage_io_diagnostics.h"
 #include "storage_path.h"
 #include "storage_path_service.h"
 #include "storage_range_write_service.h"
+#include "storage_receipt_migration.h"
+#include "report_fallback_cleanup.h"
 #include "storage_read_file.h"
 #include "storage_scan_service.h"
 #include "storage_stream_service.h"
+#include "storage_slot_releases.h"
 #include "storage_space_policy.h"
 #include "storage_upload_service.h"
 #include "string_util.h"
@@ -96,6 +100,7 @@ struct JobSlot {
     JobType type = JobType::Record;
     StoredFileKind kind = StoredFileKind::Brp;
     uint32_t request_id = 0;
+    uint32_t session_id = 0;
     OperationTicket str_ticket;
     uint32_t admitted_ms = 0;
     char path[AC_STORAGE_WRITE_PATH_MAX] = {};
@@ -153,8 +158,6 @@ struct OpenRequestResult {
 struct ReadJob {
     bool used = false;
     bool started = false;
-    bool cancel_requested = false;
-    bool abandon_requested = false;
     bool retain_handle = false;
     bool whole_file_size_only = false;
     OperationTicket ticket;
@@ -230,10 +233,11 @@ std::shared_ptr<const EdfStorageProgress> published_edf_progress;
 ReportSourceChange pending_report_source_changes[
     AC_REPORT_SOURCE_CHANGE_CAPACITY] = {};
 size_t pending_report_source_change_count = 0;
-ReportSourceChangeCallback report_source_change_callback = nullptr;
+StorageSourceChangeCallback report_source_change_callback = nullptr;
 void *report_source_change_context = nullptr;
 portMUX_TYPE oximetry_change_lock = portMUX_INITIALIZER_UNLOCKED;
 ReportOximetryChange pending_oximetry_change;
+OximetryPublicationDays pending_publication_days;
 ReportSourceChange pending_removed_files;
 std::atomic<void (*)()> completion_callback{nullptr};
 
@@ -243,6 +247,8 @@ void notify_completion() {
     }
 }
 
+StorageSlotReleases<AC_STORAGE_PREPARED_READ_CAPACITY> read_releases;
+StorageSlotReleases<AC_STORAGE_PREPARED_READ_CAPACITY> prepared_releases;
 ReadJob read_jobs[AC_STORAGE_PREPARED_READ_CAPACITY];
 PreparedReadSlot prepared_reads[AC_STORAGE_PREPARED_READ_CAPACITY];
 ReadCompletionSlot read_completions[AC_STORAGE_PREPARED_READ_CAPACITY];
@@ -472,9 +478,10 @@ void queue_report_source_change(const JobSlot &job) {
 }
 
 // Fold both ends of a user move or the removed children of a delete into one notice.
-void storage_path_changed(const char *path, bool refresh_catalogs) {
+void storage_path_changed(const char *path, StoragePathChange change) {
+    ReceiptMigration::path_changed(path);
     edf_overview.path_changed(path);
-    if (!refresh_catalogs) return;
+    if (change == StoragePathChange::InternalMove) return;
 
     const std::string_view name(path);
     const auto below = [&](std::string_view root) {
@@ -486,9 +493,22 @@ void storage_path_changed(const char *path, bool refresh_catalogs) {
     };
 
     RemovedStorageFiles removed_files;
+    removed_files.note_monthly_index_change(path, change);
     auto &owners = removed_files.owners;
     ReportOximetryChange ox;
-    if (below("/DATALOG") || name == "/STR.edf" || below(EDF_SESSION_METADATA_ROOT) ||
+    SleepDayId directory_day;
+    const char *root = storage_path_in_tree(path, "/DATALOG", false) ? "/DATALOG" :
+        storage_path_in_tree(path, EDF_SESSION_METADATA_ROOT, false) ? EDF_SESSION_METADATA_ROOT : nullptr;
+    if (root && name.size() > strlen(root) + 1) {
+        auto component = name.substr(strlen(root) + 1);
+        component = component.substr(0, component.find('/'));
+        if (component.size() == 8) {
+            char date[9]{};
+            component.copy(date, 8);
+            SleepDayId::from_yyyymmdd(date, directory_day);
+        }
+    }
+    if ((root && name.size() <= strlen(root) + 1) || name == "/STR.edf" ||
         below(REPORT_FALLBACK_ARTIFACT_ROOT)) owners |= RemovedStorageFiles::NightSources;
     if (name == NIGHT_CATALOG_STORE_PATH) owners |= RemovedStorageFiles::NightStore;
     if (below(REPORT_SIGNAL_STORE_ROOT) && ends("/sources.bin")) {
@@ -518,8 +538,14 @@ void storage_path_changed(const char *path, bool refresh_catalogs) {
         else if (suffix.substr(0, 6) == "clock/" && ends(".json"))
             ox = ReportOximetryChange::published(true, source);
     }
-    if (!owners && !ox.pending) return;
+    if (!owners && !ox.pending && !directory_day.valid()) return;
 
+    if (directory_day.valid()) {
+        ReportSourceChange dated{directory_day, directory_day};
+        dated.datalog_directory = true;
+        merge_report_source_change(pending_report_source_changes, pending_report_source_change_count,
+                                   dated);
+    }
     portENTER_CRITICAL(&oximetry_change_lock);
     pending_removed_files.removals.merge(removed_files);
     pending_removed_files.oximetry.merge(ox);
@@ -530,6 +556,8 @@ bool deliver_report_source_change() {
     const bool deleting = delete_service.active();
     portENTER_CRITICAL(&oximetry_change_lock);
     const auto publication = pending_oximetry_change;
+    const auto days = pending_publication_days;
+    pending_publication_days = {};
     pending_oximetry_change = {};
     const auto removed = deleting ? ReportSourceChange{} : pending_removed_files;
     if (!deleting) pending_removed_files = {};
@@ -537,9 +565,10 @@ bool deliver_report_source_change() {
 
     auto notice = removed;
     notice.oximetry.merge(publication);
-    if (!notice.removals.owners && !notice.oximetry.pending && !pending_report_source_change_count) return false;
+    if (!notice.removals.owners && !notice.oximetry.pending &&
+        (deleting || !pending_report_source_change_count)) return false;
 
-    ReportSourceChangeCallback callback = nullptr;
+    StorageSourceChangeCallback callback = nullptr;
     void *context = nullptr;
     if (lock_queue(0)) {
         callback = report_source_change_callback;
@@ -548,26 +577,23 @@ bool deliver_report_source_change() {
     }
 
     if (notice.removals.owners || notice.oximetry.pending) {
-        if (callback && callback(context, notice) == OperationAdmission::Accepted) return true;
+        if (callback && callback(context, notice, days) == OperationAdmission::Accepted) return true;
 
         portENTER_CRITICAL(&oximetry_change_lock);
         pending_oximetry_change.merge(publication);
+        pending_publication_days.merge(days);
         pending_removed_files.removals.merge(removed.removals);
         pending_removed_files.oximetry.merge(removed.oximetry);
         portEXIT_CRITICAL(&oximetry_change_lock);
         return false;
     }
 
-    if (!callback || callback(context, pending_report_source_changes[0]) !=
+    if (!callback || callback(context, pending_report_source_changes[0], days) !=
                          OperationAdmission::Accepted) {
         return false;
     }
-
-    // Only this storage worker appends and consumes pending notices.
-    for (size_t i = 1; i < pending_report_source_change_count; ++i) {
-        pending_report_source_changes[i - 1] =
-            pending_report_source_changes[i];
-    }
+    for (size_t i = 1; i < pending_report_source_change_count; ++i)
+        pending_report_source_changes[i - 1] = pending_report_source_changes[i];
     pending_report_source_changes[--pending_report_source_change_count] = {};
     return true;
 }
@@ -858,15 +884,17 @@ uint8_t read_lane_priority(StorageReadLane lane) {
     }
 }
 
-ReadJob *find_read_job_locked(OperationTicket ticket) {
-    for (ReadJob &job : read_jobs) {
-        if (job.used && job.ticket == ticket) return &job;
-    }
-    return nullptr;
+OperationTicket prepared_key(StoragePreparedRead handle) {
+    // All prepared lengths fit the bounded storage read command.
+    return {handle.id, static_cast<uint32_t>(handle.length)};
 }
 
 PreparedReadSlot *find_prepared_read_locked(StoragePreparedRead prepared) {
-    if (!prepared.valid()) return nullptr;
+    if (!prepared.valid() ||
+        prepared_releases.action(prepared_key(prepared)) != StorageSlotAction::None) {
+        return nullptr;
+    }
+
     for (PreparedReadSlot &slot : prepared_reads) {
         if (slot.used && slot.handle.id == prepared.id &&
             slot.handle.length == prepared.length) {
@@ -908,7 +936,7 @@ size_t select_read_job_locked() {
         const ReadJob &job = read_jobs[i];
         if (!job.used) continue;
 
-        if (job.cancel_requested) return i;
+        if (read_releases.action(job.ticket) != StorageSlotAction::None) return i;
 
         const uint8_t priority = read_lane_priority(job.lane);
         if (selected == SIZE_MAX || priority < selected_priority ||
@@ -991,6 +1019,7 @@ OperationSubmission submit_prepared_read(const StorageReadCommand &command) {
     free_job->whole_file_size_only = command.whole_file_size_only &&
         command.mode == StorageReadMode::Range && command.offset == 0;
     copy_cstr(free_job->path, sizeof(free_job->path), command.path.c_str());
+    read_releases.admit(ticket);
     read_job_count++;
     unlock_queue();
 
@@ -999,51 +1028,14 @@ OperationSubmission submit_prepared_read(const StorageReadCommand &command) {
 }
 
 bool cancel_prepared_read(OperationTicket ticket) {
-    if (!ticket.valid() || !lock_queue()) return false;
-
-    ReadJob *job = find_read_job_locked(ticket);
-    if (!job) {
-        unlock_queue();
-        return false;
-    }
-    job->cancel_requested = true;
-    unlock_queue();
-
+    if (!read_releases.request(ticket, StorageSlotAction::Cancel)) return false;
     wake_service_task();
     return true;
 }
 
 bool abandon_prepared_read(OperationTicket ticket) {
-    if (!ticket.valid() || !lock_queue()) return false;
-
-    ReadJob *job = find_read_job_locked(ticket);
-    if (job) {
-        job->cancel_requested = true;
-        job->abandon_requested = true;
-        unlock_queue();
-        wake_service_task();
-        return true;
-    }
-
-    ReadCompletionSlot *completion =
-        find_read_completion_locked(ticket);
-    if (!completion) {
-        unlock_queue();
-        return false;
-    }
-
-    uint8_t *bytes = nullptr;
-    PreparedReadSlot *prepared =
-        find_prepared_read_locked(completion->completion.prepared);
-    if (prepared) {
-        bytes = prepared->bytes;
-        *prepared = {};
-        if (prepared_read_count > 0) prepared_read_count--;
-    }
-    *completion = {};
-    unlock_queue();
-
-    Memory::free(bytes);
+    if (!read_releases.request(ticket)) return false;
+    wake_service_task();
     return true;
 }
 
@@ -1052,7 +1044,7 @@ bool take_read_completion(OperationTicket ticket,
     if (!ticket.valid() || !lock_queue(0)) return false;
 
     ReadCompletionSlot *slot = find_read_completion_locked(ticket);
-    if (!slot) {
+    if (!slot || !read_releases.remove(ticket, StorageSlotAction::None)) {
         unlock_queue();
         return false;
     }
@@ -1114,20 +1106,32 @@ StoragePreparedReadView view_prepared_read(StoragePreparedRead prepared) {
 }
 
 void free_prepared_read(StoragePreparedRead prepared) {
-    if (!prepared.valid() || !lock_queue()) return;
+    if (prepared_releases.request(prepared_key(prepared))) wake_service_task();
+}
 
-    PreparedReadSlot *slot = find_prepared_read_locked(prepared);
-    if (!slot) {
-        unlock_queue();
-        return;
+void reclaim_released_reads() {
+    if (!prepared_releases.counts().pending && !read_releases.counts().pending) return;
+    if (!lock_queue(0)) return;
+
+    for (ReadCompletionSlot &slot : read_completions) {
+        if (slot.used && read_releases.remove(slot.completion.ticket, StorageSlotAction::Abandon)) {
+            prepared_releases.request(prepared_key(slot.completion.prepared));
+            slot = {};
+        }
     }
 
-    uint8_t *bytes = slot->bytes;
-    *slot = {};
-    if (prepared_read_count > 0) prepared_read_count--;
+    uint8_t *buffers[AC_STORAGE_PREPARED_READ_CAPACITY];
+    size_t count = 0;
+    for (PreparedReadSlot &slot : prepared_reads) {
+        if (slot.used && prepared_releases.remove(prepared_key(slot.handle), StorageSlotAction::Abandon)) {
+            buffers[count++] = slot.bytes;
+            slot = {};
+            --prepared_read_count;
+        }
+    }
     unlock_queue();
 
-    Memory::free(bytes);
+    for (size_t i = 0; i < count; ++i) Memory::free(buffers[i]);
 }
 
 EdfStorageOpenHandle reserve_open_handle(StoredFileKind kind) {
@@ -1150,6 +1154,34 @@ void store_open_result(const OpenRequestResult &result,
     unlock_queue();
 }
 
+// The storage worker publishes a new immutable set only when a file opens
+// in another directory or session. A failed open never adds a directory.
+struct SessionDirectories {
+    uint32_t session_id = 0;
+    StorageScanChildren days;
+};
+
+std::atomic<std::shared_ptr<const SessionDirectories>> published_session_directories;
+
+void note_session_directory(uint32_t session_id, const char *path) try {
+    char day[9];
+    if (!storage_export_datalog_day_from_descendant(path, day, sizeof(day))) return;
+
+    const auto previous = published_session_directories.load();
+    const bool same = previous && previous->session_id == session_id;
+    if (same && std::find(previous->days.begin(), previous->days.end(),
+                          day) != previous->days.end()) return;
+
+    auto next = std::allocate_shared<SessionDirectories>(LargeAllocator<SessionDirectories>());
+    next->session_id = session_id;
+    if (same) next->days = previous->days;
+    next->days.emplace_back(day);
+
+    published_session_directories.store(std::move(next));
+} catch (const std::bad_alloc &) {
+    Log::logf(CAT_STORAGE, LOG_WARN, "session export deferred to idle path=%s\n", path);
+}
+
 void mark_open_result(const JobSlot &job,
                       bool success,
                       const OpenFile *state,
@@ -1169,6 +1201,7 @@ void mark_open_result(const JobSlot &job,
     if (!success) {
         copy_cstr(result.error, sizeof(result.error), error);
     }
+    if (success && result.open) note_session_directory(job.session_id, result.path);
     store_open_result(result, job.kind);
 }
 
@@ -2188,16 +2221,18 @@ void finish_read_job(size_t index,
         return;
     }
 
+    const auto release = read_releases.finish(job.ticket);
+    const bool abandoned = release == StorageSlotAction::Abandon;
+    if (release == StorageSlotAction::Cancel) outcome = OperationOutcome::cancelled();
+
     StorageReadCompletion completion;
     completion.ticket = job.ticket;
     completion.outcome = outcome;
     completion.modified = job.modified;
     completion.file_size = job.file_size;
     copy_cstr(completion.error, sizeof(completion.error), error ? error : "");
-    const bool abandoned = job.abandon_requested;
     const bool owns_file = active_read_index == index;
     const bool retain = owns_file && job.retain_handle && !abandoned &&
-        !job.cancel_requested &&
         outcome.disposition == OperationDisposition::Succeeded &&
         read_retention_allowed.load(std::memory_order_acquire) &&
         !read_release_requested.load(std::memory_order_acquire) &&
@@ -2222,6 +2257,7 @@ void finish_read_job(size_t index,
             prepared_slot->used = true;
             prepared_slot->handle =
                 next_prepared_handle_locked(job.bytes_read);
+            prepared_releases.admit(prepared_key(prepared_slot->handle));
             prepared_slot->bytes = job.bytes;
             completion.prepared = prepared_slot->handle;
             job.bytes = nullptr;
@@ -2238,14 +2274,9 @@ void finish_read_job(size_t index,
     if (!abandoned) {
         completion_slot = find_free_read_completion_locked();
     }
-    if (!abandoned && !completion_slot) {
-        if (prepared_slot) {
-            bytes_to_free = prepared_slot->bytes;
-            *prepared_slot = {};
-            if (prepared_read_count > 0) prepared_read_count--;
-        }
-        set_error("read_completion_queue_full");
-    } else if (completion_slot) {
+    // Admission reserves completion capacity for every live job.
+    if (!abandoned) {
+        assert(completion_slot);
         completion_slot->used = true;
         completion_slot->completion = completion;
     }
@@ -2451,7 +2482,7 @@ bool process_read_step() {
         return false;
     }
     processing_read = true;
-    const bool cancelled = read_jobs[index].cancel_requested;
+    const bool cancelled = read_releases.action(read_jobs[index].ticket) != StorageSlotAction::None;
     unlock_queue();
 
     if (cancelled) {
@@ -2687,6 +2718,9 @@ bool process_usb_mode() {
         if (!edf_drained) return false;
 
         if (!OximetryCsv::release_media()) return true;
+        published_session_directories.store({});
+        ReceiptMigration::release_media();
+        ReportFallbackCleanup::release_media();
 
         if (!released) {
             (void)process_close_all();
@@ -2787,6 +2821,13 @@ void task_entry(void *) {
         const bool capture_running = storage_therapy_active.load() &&
                                       !capture_paused.load();
         delete_service.set_paused(!delete_work_allowed.load() || capture_running);
+        if (!Storage::mounted()) {
+            ReceiptMigration::release_media();
+            ReportFallbackCleanup::release_media();
+        }
+        else if (!delete_work_allowed.load() || capture_running) ReceiptMigration::pause();
+
+        reclaim_released_reads();
 
         if (read_release_requested.exchange(false, std::memory_order_acq_rel)) {
             if (active_read_index != SIZE_MAX) {
@@ -2925,6 +2966,10 @@ void task_entry(void *) {
                     did_work = true;
                 } else if (Storage::poll(capacity_update_allowed.load() &&
                                          !capture_running)) {
+                    did_work = true;
+                } else if (storage_mounted && !capture_running && !StorageUsb::suspended() &&
+                           delete_work_allowed.load() &&
+                           (ReceiptMigration::step(now_ms) || ReportFallbackCleanup::step(now_ms))) {
                     did_work = true;
                 }
             }
@@ -3192,11 +3237,12 @@ void begin() {
 void notify_oximetry_publication(const ReportOximetryChange &change) {
     portENTER_CRITICAL(&oximetry_change_lock);
     pending_oximetry_change.merge(change);
+    if (change.file_published) pending_publication_days.add(change.source, change.directory_day);
     portEXIT_CRITICAL(&oximetry_change_lock);
     wake_service_task();
 }
 
-bool set_report_source_change_callback(ReportSourceChangeCallback callback,
+bool set_report_source_change_callback(StorageSourceChangeCallback callback,
                                        void *context) {
     if (!service_state.initialized) begin();
     if (!service_state.initialized || !lock_queue(50)) return false;
@@ -3221,9 +3267,15 @@ bool request_mount() {
     return true;
 }
 
+std::shared_ptr<const StorageScanChildren> edf_session_directories(uint32_t session_id) {
+    const auto snapshot = published_session_directories.load();
+    if (!snapshot || snapshot->session_id != session_id) return {};
+    return {snapshot, &snapshot->days};
+}
+
 bool enqueue_edf_open_numeric(const char *path,
                               const EdfFileSchema &schema,
-                              const EdfHeaderInfo &info,
+                              const EdfHeaderInfo &info, uint32_t session_id,
                               EdfStorageOpenHandle *handle) {
     if (handle) *handle = {};
     if (!valid_path(path) || schema.signal_count == 0) return false;
@@ -3240,6 +3292,7 @@ bool enqueue_edf_open_numeric(const char *path,
             job.type = JobType::Open;
             job.kind = kind;
             job.request_id = reserved.request_id;
+            job.session_id = session_id;
             job.record_count = info.record_count;
             job.record_size = edf_record_size(schema);
             copy_cstr(job.path, sizeof(job.path), path);
@@ -3262,7 +3315,7 @@ bool enqueue_edf_open_numeric(const char *path,
 
 bool enqueue_edf_open_annotation(const char *path,
                                  EdfAnnotationKind kind,
-                                 const EdfHeaderInfo &info,
+                                 const EdfHeaderInfo &info, uint32_t session_id,
                                  EdfStorageOpenHandle *handle) {
     if (handle) *handle = {};
     if (!valid_path(path)) return false;
@@ -3277,6 +3330,7 @@ bool enqueue_edf_open_annotation(const char *path,
             job.type = JobType::Open;
             job.kind = stored;
             job.request_id = reserved.request_id;
+            job.session_id = session_id;
             job.record_count = info.record_count;
             job.record_size = edf_annotation_record_size();
             job.recording_start = true;
@@ -3469,6 +3523,17 @@ void publish_activity(const ActivitySnapshot &activity,
         !activity.ota_install_active && !activity.foreground_report_demand &&
         !activity.manual_update_check_active && !activity.export_work_claimed);
     wake_service_task();
+}
+
+StorageSlotSnapshot slot_snapshot() {
+    const auto reads = read_releases.counts();
+    const auto prepared = prepared_releases.counts();
+    const auto scans = scan_service.slot_counts();
+    const auto paths = path_service.slot_counts();
+
+    return {reads.active, prepared.active, reads.completed,
+            scans.active, scans.completed, paths.active, paths.completed,
+            reads.pending + prepared.pending + scans.pending + paths.pending};
 }
 
 StorageWorkloadSnapshot workload_snapshot() {

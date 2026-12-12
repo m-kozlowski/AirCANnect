@@ -14,6 +14,11 @@
 namespace aircannect {
 
 struct NightCatalogLayoutIssues;
+struct ReportCalendarDays;
+class NightCatalogStoreService;
+class NightCatalogPageStorage;
+class NightCatalogMonthGroups;
+class SummaryArchive;
 
 enum class NightCatalogRefreshState : uint8_t {
     Idle,
@@ -41,7 +46,9 @@ struct NightCatalogRefreshStatus {
     uint32_t empty_numeric_files = 0;
     uint32_t recorded_numeric_files = 0;
     uint32_t preserved_nights = 0;
+    uint32_t warnings = 0;
     bool retryable = false;
+    bool scan_rejected = false;
     char current_path[AC_STORAGE_PATH_MAX] = {};
     char warning[AC_STORAGE_ERROR_MAX] = {};
     char error[AC_STORAGE_ERROR_MAX] = {};
@@ -52,6 +59,8 @@ struct NightCatalogRefreshTarget {
     char datalog_sleep_day[9] = {};
     // Scan a wider inventory, but read only raw days in this night's sources.
     bool all_datalog_days = false;
+    // A paged source update stages this directory and any raw-clock counterpart.
+    SleepDayId directory_day;
 
     bool valid() const {
         return sleep_day.valid() && datalog_sleep_day[0] != '\0';
@@ -78,8 +87,27 @@ public:
         uint32_t generation,
         std::shared_ptr<const NightCatalog> previous_catalog = {},
         const NightCatalogRefreshTarget &target = {},
-        std::shared_ptr<const NightCatalogLayoutIssues> layout_issues = {});
+        std::shared_ptr<const NightCatalogLayoutIssues> layout_issues = {},
+        const SummaryArchive *archive = nullptr,
+        bool discover_saved_summary = false,
+        std::shared_ptr<const ReportCalendarDays> indexed_days = {},
+        bool fresh_summary = false, bool resume_history = false,
+        std::shared_ptr<const LargeByteBuffer> queued_session_summary = {},
+        const NightCatalogPageStorage *committed = nullptr);
     bool poll();
+    // Collect only I/O already submitted; keep the private discovery cursor.
+    bool drain_io();
+    bool park_history();
+    const NightCatalogMonthGroups *completed_month_groups() const;
+    void release_discovery();
+    // Reuse only the compact FAT listing, never the old Summary or month rows.
+    void resume_media(bool unchanged);
+    void forget_history();
+    void revisit_parked_month(SleepDayId day, NightCatalogStoreService &store);
+    bool history_touches(SleepDayId first, SleepDayId last, bool parked) const;
+    bool history_matches(const std::shared_ptr<const NightCatalogSummarySnapshot> &summary,
+                         bool fresh, bool offset_valid, int32_t offset_minutes,
+                         NightCatalogStoreService *parked_store = nullptr);
     void cancel();
 
     bool active() const;
@@ -89,14 +117,22 @@ public:
     }
     std::shared_ptr<const NightCatalog> take_snapshot();
 
+    // A paged reconciliation requests its baseline only on the report worker.
+    // It yields upserts, never deletions or a complete snapshot.
+    SleepDayId requested_scope_day() const;
+    bool supply_month(std::shared_ptr<const NightCatalog> month);
+
     // Full refresh yields one night until its sources have been staged.
     std::shared_ptr<const NightCatalog> pending_night() const;
+    OperationAdmission stage_pending_night(NightCatalogStoreService &store,
+                                            std::shared_ptr<const NightCatalog> empty_scope = {}) const;
     bool accept_night();
 
 private:
     void reset_transient();
     bool poll_cancel();
     void fail(const char *error, bool retryable = false);
+    bool accept_scan(const StorageScanCompletion &completion);
 
     StorageScanPort *scan_port_ = nullptr;
     StorageReadPort *read_port_ = nullptr;

@@ -24,6 +24,8 @@ static constexpr size_t REPORT_SIGNAL_STORE_MAX_BLOCKS = 128;
 static constexpr size_t REPORT_SIGNAL_STORE_BLOCK_BITMAP_BYTES =
     REPORT_SIGNAL_STORE_MAX_BLOCKS / 8;
 static constexpr int16_t REPORT_SIGNAL_STORE_MISSING_S16 = INT16_MIN;
+// Zero in historical metadata may describe a partially written tile set.
+static constexpr uint16_t REPORT_SIGNAL_STORE_PLANES_ONLY = UINT16_MAX;
 
 enum class ReportSignalStoreEncoding : uint8_t {
     Signed16 = 1,

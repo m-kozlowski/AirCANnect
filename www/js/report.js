@@ -40,25 +40,8 @@
         AirCANnect.format.pad2(date.getDate());
     }
 
-    function reportNightsNewestFirst() {
-      const nights = reportSummary && Array.isArray(reportSummary.nights) ?
-        reportSummary.nights.slice() : [];
-      if (reportViewMode === "night") {
-        const known = new Set(nights.map(n => n.id));
-        for (const r of reportSummary?.oximetry || []) {
-          if (known.has(r.day)) continue;
-          known.add(r.day);
-          nights.push({id:r.day, start:r.noon, end:r.next_noon, sessions:[], oximetryOnly:true});
-        }
-      }
-      nights.sort((a, b) => Number(b.start || 0) - Number(a.start || 0));
-      return nights;
-    }
-
     function selectedReportNight() {
-      const nights = reportNightsNewestFirst();
-      return nights.find((night) => String(night.id) === reportSelectedNightId) ||
-        nights[0] || null;
+      return reportSummary?.nights[0] || null;
     }
 
     function startOfMonth(ms) {
@@ -68,24 +51,23 @@
 
     function pickReportNight(id) {
       reportSelectedNightId = String(id);
+      cancelReportRequests();
       closeReportCalendar();
-      loadSelectedReportNight();
+      resetReportData();
+      const preview = reportTrendByDay.get(reportSelectedNightId);
+      reportSummary = {nights: [{id: reportSelectedNightId, ...preview}], oximetry: []};
+      renderReportSummary();
+      updateReportZoomControls();
+      loadReportSummary(true);
     }
 
     function stepReportNight(delta) {
-      const nights = reportNightsNewestFirst();
-      if (!nights.length) return;
-      const current = selectedReportNight();
-      let index = nights.findIndex((night) => night.id === current?.id);
-      if (index < 0) index = 0;
-      const next = index + delta;
-      if (next < 0 || next >= nights.length) return;
-      pickReportNight(nights[next].id);
+      const next = delta > 0 ? reportSummary?.older : reportSummary?.newer;
+      if (next) pickReportNight(next);
     }
 
     function selectLatestReportNight() {
-      const nights = reportNightsNewestFirst();
-      if (nights.length) pickReportNight(nights[0].id);
+      if (reportSummary?.latest) pickReportNight(reportSummary.latest);
     }
 
     function normalizeReportChartPreferences(stored) {
@@ -296,7 +278,8 @@
         if (reportChartIsHidden(key)) return false;
         const definition = definitions.get(key);
         if (!definition) return false;
-        if (reportResult?.oximetryOnly || (oximetryView.source && oximetryChannels.includes(key)))
+        if (onlyOximetryPlots() && !oximetryChannels.includes(key)) return false;
+        if (onlyOximetryPlots() || (oximetryView.source && oximetryChannels.includes(key)))
           return reportSignalTracks(key).length > 0;
         if (definition.type === "events") {
           return !!((reportResult && reportResult.events_available) ||
@@ -481,7 +464,9 @@
         return;
       }
       const selected = selectedReportNight();
-      reportCalView = startOfMonth(selected ? selected.start : Date.now());
+      reportCalView = selected ? new Date(+selected.id.slice(0, 4), +selected.id.slice(4, 6) - 1, 1)
+        : startOfMonth(Date.now());
+      loadReportCalendar();
       renderReportCalendar();
       positionReportCalendar();
       pop.classList.add("open");
@@ -509,7 +494,31 @@
       if (!reportCalView) reportCalView = startOfMonth(Date.now());
       reportCalView = new Date(reportCalView.getFullYear(),
                               reportCalView.getMonth() + delta, 1);
+      loadReportCalendar();
       renderReportCalendar();
+    }
+
+    async function loadReportCalendar() {
+      const request = ++reportCalendarRequest;
+      const month = reportCalendarMonth();
+      const show = body => {
+        if (request !== reportCalendarRequest || !body?.calendar) return;
+        reportCalendarPage = {month, rows: body.calendar};
+        renderReportCalendar();
+      };
+
+      try {
+        const {body} = await fetchReportPage("?month=" + month + "01", saved => {
+          if (reportCalendarPage?.month !== month) show(saved);
+        });
+        show(body);
+      } catch (error) {
+        if (request === reportCalendarRequest) AirCANnect.ui.message("reportMsg", i18n.error(error), false, true);
+      }
+    }
+
+    function reportCalendarMonth() {
+      return String(reportCalView.getFullYear()) + AirCANnect.format.pad2(reportCalView.getMonth() + 1);
     }
 
     function renderReportCalendar() {
@@ -518,20 +527,32 @@
       if (!label || !grid || !reportCalView) return;
       const year = reportCalView.getFullYear();
       const month = reportCalView.getMonth();
-      i18n.text(label, new Intl.DateTimeFormat(i18n.language(), {
-        month: "long", year: "numeric",
-      }).format(reportCalView));
-
+      const prefix = reportCalendarMonth();
+      const rows = reportCalendarPage?.month === prefix ? reportCalendarPage.rows :
+        [...reportTrendByDay.values(), ...(reportSummary?.nights || [])];
       const byDay = {};
-      reportNightsNewestFirst().forEach((night) => {
-        const date = new Date(Number(night.start));
-        if (date.getFullYear() === year && date.getMonth() === month) {
-          byDay[date.getDate()] = night;
-        }
-      });
+      for (const night of rows) {
+        if (!night.id.startsWith(prefix)) continue;
+        const day = Number(night.id.slice(-2));
+        byDay[day] = {
+          id: night.id,
+          duration: night.duration_min,
+          cpap: night.has_sessions ?? (night.sessions ? night.sessions.length > 0 : night.duration_min > 0),
+          oxi: night.has_oximetry ?? Boolean(night.oximetryOnly ||
+            reportSummary?.oximetry?.some(file => file.day === night.id)),
+        };
+      }
       const selected = selectedReportNight();
       const selId = selected ? String(selected.id) : "";
 
+      const key = JSON.stringify([prefix, i18n.language(), selId,
+        byDay]);
+      if (key === reportCalendarRenderKey) return;
+      reportCalendarRenderKey = key;
+
+      i18n.text(label, new Intl.DateTimeFormat(i18n.language(), {
+        month: "long", year: "numeric",
+      }).format(reportCalView));
       i18n.text(grid, "");
       const weekday = new Intl.DateTimeFormat(i18n.language(), {weekday: "short"});
       for (let day = 0; day < 7; day++) {
@@ -554,7 +575,13 @@
         if (night) {
           cell.className = "np-day has" +
             (String(night.id) === selId ? " sel" : "");
-          i18n.text(cell, fmtMinutes(night.duration_min), "title");
+          cell.classList.toggle("cpap", night.cpap);
+          cell.classList.toggle("oximetry", night.oxi);
+          const details = [];
+          if (night.cpap) details.push("CPAP");
+          if (night.oxi) details.push(i18n.message("ui.oximetry"));
+          if (night.duration > 0) details.push(fmtMinutes(night.duration));
+          i18n.text(cell, i18n.join(details, " · "), "title");
           cell.onclick = () => pickReportNight(night.id);
         } else {
           cell.className = "np-day";
@@ -591,45 +618,117 @@
       return AirCANnect.format.pad2(date.getHours()) + ":" + AirCANnect.format.pad2(date.getMinutes());
     }
 
+    function reportSessionPreferences(id) {
+      let scope = "night", hidden = new Set(), oxi = new Set(), hiddenOxi = new Set();
+      try {
+        if (id && localStorage.getItem(REPORT_SCOPE_KEY + id) === "sessions") scope = "sessions";
+        const saved = id && JSON.parse(localStorage.getItem(REPORT_HIDDEN_KEY + id));
+        if (Array.isArray(saved)) hidden = new Set(saved);
+        else if (saved) {
+          if (Array.isArray(saved.hidden)) hidden = new Set(saved.hidden);
+          if (Array.isArray(saved.oxi)) oxi = new Set(saved.oxi);
+          if (Array.isArray(saved.hiddenOxi)) hiddenOxi = new Set(saved.hiddenOxi);
+        }
+      } catch (_) { /* Browser storage is optional. */ }
+      return {scope, hidden, oxi, hiddenOxi};
+    }
+
+    function effectiveHiddenSessions(sessions, saved, allowOxiOnly) {
+      const hidden = new Set(sessions.map(s => Number(s.start)).filter(start => saved.has(start)));
+      if (!allowOxiOnly && sessions.every(s => hidden.has(Number(s.start)))) hidden.clear();
+      return hidden;
+    }
+
+    function applyReportSessionPreferences(nightId, night) {
+      const key = nightId ? REPORT_HIDDEN_KEY + nightId : "";
+      if (key !== reportSessionPreferenceKey) {
+        reportSessionPreferenceKey = key;
+        ({scope: reportSavedScope, hidden: reportSavedHiddenStarts, oxi: reportSelectedOxi,
+          hiddenOxi: reportHiddenOxi} = reportSessionPreferences(nightId));
+      }
+      reportSummaryScope = canSelectReportSessions(night) ? reportSavedScope : "night";
+      reportHiddenSessions = effectiveHiddenSessions(night?.sessions || [], reportSavedHiddenStarts,
+        selectedOxiRecordings().length > 0);
+    }
+
+    function saveReportSessionVisibility() {
+      try {
+        if (reportSavedHiddenStarts.size || reportSelectedOxi.size || reportHiddenOxi.size) {
+          const hidden = [...reportSavedHiddenStarts];
+          const saved = reportSelectedOxi.size || reportHiddenOxi.size
+            ? {hidden, oxi: [...reportSelectedOxi], hiddenOxi: [...reportHiddenOxi]} : hidden;
+          localStorage.setItem(reportSessionPreferenceKey, JSON.stringify(saved));
+        } else {
+          localStorage.removeItem(reportSessionPreferenceKey);
+        }
+      } catch (_) {
+        AirCANnect.ui.message("reportMsg", i18n.message("report.preferences_failed"), false);
+      }
+    }
+
     function renderReportSessions(sessions) {
       const container = document.getElementById("reportSessions");
       if (!container) return;
       i18n.text(container, "");
-      if (!Array.isArray(sessions) || !sessions.length) return;
-      const toggleable = sessions.length > 1;
-      sessions.forEach((session) => {
-        const item = document.createElement(toggleable ? "button" : "span");
-        item.className = "report-session";
-        const start = Number(session.start || 0);
+      const recordings = oximetryView.selectors || [];
+      const selectedOxi = new Set(selectedOxiRecordings().map(r => r.key));
+      const choices = sessions.map(session => {
+        const start = Number(session.start);
         const minutes = Number(session.duration_min || 0);
-        const explicitEnd = Number(session.end || 0);
-        const end = explicitEnd > start ? explicitEnd : start + minutes * 60000;
-        i18n.text(item, fmtReportTime(start) + "-" + fmtReportTime(end) +
-          " " + fmtMinutes(minutes));
+        const end = session.end > start ? Number(session.end) : start + minutes * 60000;
+        return {start, end, minutes, selected: !reportHiddenSessions.has(start)};
+      });
+      for (const recording of recordings) {
+        choices.push({...recording, selected: selectedOxi.has(recording.key)});
+      }
+
+      const toggleable = choices.length > 1;
+      for (const choice of choices) {
+        const item = document.createElement(toggleable ? "button" : "span");
+        item.className = "report-session " + (choice.key ? "oximetry" : "cpap");
+        const source = choice.key ? i18n.message("ui.oximetry") : "CPAP";
+        const caption = fmtReportTime(choice.start) + "-" +
+          fmtReportTime(choice.end) + " " + (choice.key
+            ? AirCANnect.format.duration((choice.end - choice.start) / 1000)
+            : fmtMinutes(choice.minutes));
+        i18n.text(item, caption);
+        i18n.text(item, source, "title");
+        i18n.text(item, i18n.join([source, caption], " · "), "aria-label");
+
         if (toggleable) {
           item.type = "button";
-          item.setAttribute("aria-pressed", String(!reportHiddenSessions.has(start)));
+          item.setAttribute("aria-pressed", String(choice.selected));
           item.classList.add("toggle");
-          if (reportHiddenSessions.has(start)) item.classList.add("hidden");
+          item.classList.toggle("hidden", !choice.selected);
           item.onclick = () => {
-            if (reportHiddenSessions.has(start)) {
-              reportHiddenSessions.delete(start);
+            if (choice.selected && choices.filter(c => c.selected).length === 1) return;
+            reportSavedHiddenStarts = new Set(reportHiddenSessions);
+            if (choice.key && reportSummaryScope === "night") {
+              if (choice.selected) reportHiddenOxi.add(choice.key);
+              else reportHiddenOxi.delete(choice.key);
+            } else if (choice.key) {
+              // Materialize the default selection on an oximetry-only night.
+              for (const key of selectedOxi) reportSelectedOxi.add(key);
+              if (choice.selected) reportSelectedOxi.delete(choice.key);
+              else reportSelectedOxi.add(choice.key);
             } else {
-              if (sessions.filter((s) => !reportHiddenSessions.has(Number(s.start))).length <= 1) return;
-              reportHiddenSessions.add(start);
+              if (choice.selected) reportSavedHiddenStarts.add(choice.start);
+              else reportSavedHiddenStarts.delete(choice.start);
             }
-            renderReportSessions(sessions);
-            renderReportCharts();
-            if (reportSummaryScope === "sessions") {
+
+            saveReportSessionVisibility();
+            if (!choice.key) {
               cancelReportPeriodRequest();
               reportSelectionResult = null;
-              renderReportSummary();
-              loadReportPeriod(true);
             }
+            if (choice.key || selectedOxi.size) resetReportZoom();
+            renderReportSummary();
+            renderReportCharts();
+            if (!choice.key && reportSummaryScope === "sessions") loadReportPeriod(true);
           };
         }
         container.appendChild(item);
-      });
+      }
     }
 
     function renderReportEventCounts(result) {
@@ -663,8 +762,9 @@
     }
 
     function resetReportData() {
+      abortReportBlockRequests();
       clearOximetryView();
-      reportSummaryScope = "night";
+      cancelReportPeriodRequest();
       reportSelectionResult = null;
       reportFinishDrag(true, false);
       cancelReportRangeRequest();
@@ -718,11 +818,49 @@
         let settled = false;
         const finish = (db) => { settled = true; resolve(db); };
         try {
-          const request = window.indexedDB.open("aircannect-reports-v1", 1);
-          request.onupgradeneeded = () => {
-            const entries = request.result.createObjectStore("entries", {keyPath: "key"});
-            entries.createIndex("saved", "saved");
-            request.result.createObjectStore("size");
+          const request = window.indexedDB.open("aircannect-reports-v1", 2);
+          request.onupgradeneeded = (event) => {
+            const db = request.result;
+            const pages = db.createObjectStore("pages", {keyPath: "key"});
+            pages.createIndex("saved", "saved");
+
+            if (!event.oldVersion) {
+              db.createObjectStore("entries", {keyPath: "key"}).createIndex("saved", "saved");
+              db.createObjectStore("size");
+              return;
+            }
+
+            const entries = request.transaction.objectStore("entries");
+            const sizes = request.transaction.objectStore("size");
+            const readTotal = sizes.get("total");
+            readTotal.onsuccess = () => {
+              const total = readTotal.result || {bytes: 0, count: 0};
+              const moved = {bytes: 0, count: 0};
+              const remove = (row) => {
+                total.bytes -= row.bytes;
+                total.count--;
+                entries.delete(row.key);
+              };
+
+              const legacy = entries.get("summary");
+              legacy.onsuccess = () => { if (legacy.result) remove(legacy.result); };
+
+              const cursor = entries.openCursor(IDBKeyRange.bound("page:", "page;", false, true));
+              cursor.onsuccess = () => {
+                const item = cursor.result;
+                if (item) {
+                  const row = item.value;
+                  pages.put(row);
+                  moved.bytes += row.bytes;
+                  moved.count++;
+                  remove(row);
+                  item.continue();
+                } else {
+                  sizes.put(total, "total");
+                  sizes.put(moved, "pages");
+                }
+              };
+            };
           };
           request.onerror = request.onblocked = () => finish(null);
           request.onsuccess = () => {
@@ -737,7 +875,7 @@
       return reportCacheOpening;
     }
 
-    async function readReportCache(keys) {
+    async function readReportCache(keys, table = "entries") {
       const values = new Map();
       if (!keys.length) return values;
       const db = await openReportCache();
@@ -745,8 +883,8 @@
 
       return new Promise((resolve) => {
         try {
-          const tx = db.transaction("entries", "readonly");
-          const store = tx.objectStore("entries");
+          const tx = db.transaction(table, "readonly");
+          const store = tx.objectStore(table);
           keys.forEach((key) => {
             const request = store.get(key);
             request.onsuccess = () => {
@@ -759,7 +897,7 @@
       });
     }
 
-    async function writeReportCache(entries) {
+    async function writeReportCache(entries, table = "entries") {
       if (!entries.length) return;
       const db = await openReportCache();
       if (!db) return;
@@ -768,10 +906,14 @@
       // the same transaction so neither byte accounting nor the cap can race.
       return new Promise((resolve) => {
         try {
-          const tx = db.transaction(["entries", "size"], "readwrite");
-          const store = tx.objectStore("entries");
+          const pages = table === "pages";
+          const maxBytes = pages ? REPORT_PAGE_CACHE_MAX_BYTES : REPORT_CACHE_MAX_BYTES;
+          const maxEntries = pages ? REPORT_PAGE_CACHE_MAX_ENTRIES : REPORT_CACHE_MAX_ENTRIES;
+          const totalKey = pages ? "pages" : "total";
+          const tx = db.transaction([table, "size"], "readwrite");
+          const store = tx.objectStore(table);
           const sizeStore = tx.objectStore("size");
-          const sizeRequest = sizeStore.get("total");
+          const sizeRequest = sizeStore.get(totalKey);
           sizeRequest.onsuccess = () => {
             const total = sizeRequest.result || {bytes: 0, count: 0};
             let remaining = entries.length;
@@ -780,14 +922,13 @@
               const cursor = store.index("saved").openCursor();
               cursor.onsuccess = () => {
                 const row = cursor.result;
-                if (row && (total.bytes > REPORT_CACHE_MAX_BYTES ||
-                            total.count > REPORT_CACHE_MAX_ENTRIES)) {
+                if (row && (total.bytes > maxBytes || total.count > maxEntries)) {
                   total.bytes -= row.value.bytes;
                   total.count--;
                   row.delete();
                   row.continue();
                 } else {
-                  sizeStore.put(total, "total");
+                  sizeStore.put(total, totalKey);
                 }
               };
             };
@@ -813,9 +954,8 @@
     }
 
     function activateSignalStoreNight(nightId, revision, generation, store) {
+      abortReportBlockRequests();
       cancelReportRangeRequest();
-      if (reportViewMode === "night") cancelReportPeriodRequest();
-      reportSelectionResult = null;
 
       const nightPrefix = String(nightId) + ":";
       const generationPrefix = nightPrefix + generation + ":";
@@ -843,18 +983,19 @@
     }
 
     function reportRange() {
-      const ranges = reportVisibleSessionRanges();
+      return reportTimeBounds(selectedSignalRanges());
+    }
+
+    function reportTimeBounds(sessions, recordings) {
       let start = Infinity;
       let end = -Infinity;
-      ranges.forEach((range) => {
-        start = Math.min(start, range.start);
-        end = Math.max(end, range.end);
-      });
-      if (oximetryView.source && !reportHiddenSessions.size && reportSummaryScope !== "sessions") {
-        for (const r of oximetryView.files) {
-          start = Math.min(start, Math.max(r.start, oximetryView.night.start));
-          end = Math.max(end, Math.min(oximetryFileEnd(r), oximetryView.night.end));
-        }
+      for (const s of sessions) {
+        start = Math.min(start, s.start);
+        end = Math.max(end, s.end);
+      }
+      for (const r of recordings || []) {
+        start = Math.min(start, r.from);
+        end = Math.max(end, r.to);
       }
       if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
         start = Number(reportResult && reportResult.start || 0);
@@ -878,14 +1019,11 @@
         .sort((a, b) => a.start - b.start);
     }
 
-    // Session ranges minus any toggled-off sessions. If every session is
-    // hidden, fall back to all of them so the view is never stranded blank.
+    // An Oxi-only selection has no visible therapy ranges.
     function reportVisibleSessionRanges() {
       const all = reportSessionRanges();
       if (!reportHiddenSessions.size) return all;
-      const visible = all.filter(
-        (range) => !reportHiddenSessions.has(range.start));
-      return visible.length ? visible : all;
+      return all.filter(range => !reportHiddenSessions.has(range.start));
     }
 
     function reportPointRangeIndex(t, ranges) {
@@ -1079,9 +1217,7 @@
           y1: String(pad.top),
           x2: x.toFixed(1),
           y2: (pad.top + graphH).toFixed(1),
-          stroke: "#1f2633",
-          "stroke-width": "1",
-          "stroke-dasharray": "2 5",
+          class: "report-gridline",
         }));
 
         const half = label.length * REPORT_TICK_CHAR_PX / 2;
@@ -1175,9 +1311,7 @@
           y1: y.toFixed(1),
           x2: String(width - pad.right),
           y2: y.toFixed(1),
-          stroke: "#1f2633",
-          "stroke-width": "1",
-          "stroke-dasharray": "2 5",
+          class: "report-gridline",
         }));
       }
 
@@ -1327,8 +1461,9 @@
         }));
       });
 
-      drawReportEventMarkers(svg, events, start, end, ranges,
-        pad, graphW, graphH);
+      if (events.length && !onlyOximetryPlots()) {
+        drawReportEventMarkers(svg, events, start, end, reportVisibleSessionRanges(), pad, graphW, graphH);
+      }
 
       svg._geom = {pad, graphW, width, height};
       attachReportCursor(svg, pad, graphH);
@@ -1924,11 +2059,17 @@
       return reportSeriesExtent(series);
     }
 
-    function reportStatusBadge(text, title) {
-      const badge = document.createElement("span");
+    function reportStatusBadge(text, title, key) {
+      const retry = text === "unavailable";
+      const badge = document.createElement(retry ? "button" : "span");
       badge.className = "report-res-badge";
       badge.dataset.state = text;
-      i18n.text(badge, i18n.message("report.badge." + text, {}, text));
+      if (retry) {
+        badge.type = "button";
+        badge.dataset.action = "report.retry-chart";
+        badge.dataset.chart = key;
+      }
+      i18n.text(badge, i18n.message(retry ? "report.retry_chart" : "report.badge." + text));
       if (title) i18n.text(badge, title, "title");
       return badge;
     }
@@ -1956,7 +2097,7 @@
         item.loadingBadge = null;
       }
       if (!text || item.loadingBadge) return;
-      item.loadingBadge = reportStatusBadge(text, title);
+      item.loadingBadge = reportStatusBadge(text, title, item.key);
       item.name.appendChild(item.loadingBadge);
     }
 
@@ -2064,7 +2205,7 @@
           (pending || failure)) {
         loadingBadge = reportStatusBadge(
           failure ? "unavailable" : "loading",
-          failure ? i18n.error(failure) : "");
+          failure ? i18n.error(failure) : "", definition.key);
         name.appendChild(loadingBadge);
       }
       title.appendChild(name);
@@ -2156,7 +2297,7 @@
         if (reportChartIsHidden(key)) return;
         const def = chartByKey.get(key);
         if (!def) return;
-        if (reportResult.oximetryOnly && !reportSignalTracks(key).length) return;
+        if (onlyOximetryPlots() && (!oximetryChannels.includes(key) || !reportSignalTracks(key).length)) return;
         if (def.type === "events") {
           renderReportEventFlags(container, range, sessionRanges, def);
           return;
@@ -2186,7 +2327,7 @@
           cnote.className = "report-chart-note";
           if (!collapsed && failure) {
             cname.appendChild(reportStatusBadge(
-              "unavailable", i18n.error(failure)));
+              "unavailable", i18n.error(failure), def.key));
           } else if (!collapsed && availableParts.length &&
               !reportBaseLoadedCharts.has(def.key)) {
             i18n.text(cnote, i18n.message("report.badge.loading"));
@@ -2224,7 +2365,7 @@
         if (basePending || rangePending || (!collapsed && failure)) {
           loadingBadge = reportStatusBadge(
             failure ? "unavailable" : "loading",
-            failure ? i18n.error(failure) : "");
+            failure ? i18n.error(failure) : "", def.key);
           name.appendChild(loadingBadge);
         }
         if (!oximetryView.tracks?.[key] && seriesDefs.some((sd) => lowResByName[sd.key])) {
@@ -2339,45 +2480,87 @@
       oximetryView = {source:"", files:[], options:[], series:{}, night:null};
     }
 
+    function oximetryRecordingKey(file) {
+      return JSON.stringify([file.device, file.source, file.id, file.start]);
+    }
+
+    function selectedOxiRecordings() {
+      const records = oximetryView.selectors || [];
+      const chosen = reportSummaryScope === "night"
+        ? records.filter(r => !reportHiddenOxi.has(r.key))
+        : records.filter(r => reportSelectedOxi.has(r.key));
+      return !chosen.length && reportResult?.oximetryOnly ? records : chosen;
+    }
+
+    function mergeReportRanges(ranges) {
+      const merged = [];
+      for (const range of ranges.sort((a, b) => a.start - b.start)) {
+        const prev = merged.at(-1);
+        if (prev && prev.end >= range.start) prev.end = Math.max(prev.end, range.end);
+        else merged.push({start: range.start, end: range.end});
+      }
+      return merged;
+    }
+
+    function selectedSignalRanges() {
+      return mergeReportRanges([...reportVisibleSessionRanges(), ...selectedOxiRecordings()]);
+    }
+
+    function showingOnlyOximetry() {
+      return reportResult?.oximetryOnly || (reportSummaryScope === "sessions" && onlyOximetryPlots());
+    }
+
+    function onlyOximetryPlots() {
+      return reportResult?.oximetryOnly || (reportResult?.sessions?.length > 0 &&
+        reportHiddenSessions.size === reportResult.sessions.length);
+    }
+
     function sourceRanges(key) {
-      return oximetryView.source && oximetryChannels.includes(key) &&
-        !reportHiddenSessions.size && reportSummaryScope !== "sessions"
-        ? [oximetryView.night] : reportVisibleSessionRanges();
+      if (oximetryView.source && oximetryChannels.includes(key)) {
+        return selectedSignalRanges();
+      }
+      return reportVisibleSessionRanges();
     }
 
     function oximetryFileEnd(file) {
       return file.end ?? file.start + file.count * file.step;
     }
 
-    async function sourcePlane(track, args, signal) {
+    async function sourcePlane(track, args, signal, block) {
       const f = track.file;
       const params = new URLSearchParams({part:"signal", night:track.view.night.id,
         slice:f.day, noon:f.noon, end:f.next_noon, source:f.source, id:f.id, start:f.start, mtime:f.modified,
         size:f.size || f.csv_bytes || 40 + f.count * 5, ...args});
       const key = (f.csv_bytes ? "source-plane-live-ms:" : "source-plane-2:") + params;
-      const pending = track.view.pending;
-      if (pending.has(key)) return pending.get(key);
-      const fetch = (async () => {
+      if (track.view !== oximetryView) throw new DOMException("Source changed", "AbortError");
+      const url = "/api/report/plot?" + params;
+      const needed = (tracks, from, to) => tracks.some(t => {
+        if (t.file !== f || t.from >= to || t.to <= from) return false;
+        const raw = to - from <= SIGNAL_STORE_RAW_CURVE_MAX_SPAN_MS;
+        if (!raw) return args.level === "10s" && t.channel === args.channel;
+        return block && block[2] < Math.min(to, t.to) && block[3] > Math.max(from, t.from) &&
+          !t.fallback?.get(block)?.[t.channel];
+      });
+
+      return shareReportBlock(url, signal, needed, async signal => {
         const saved = (await readReportCache([key])).get(key)?.body;
-        if (signal.aborted || track.view !== oximetryView)
-          throw new DOMException("Source changed", "AbortError");
+        signal.throwIfAborted();
         if (saved instanceof ArrayBuffer) return saved;
-        const res = await AirCANnect.http.request("/api/report/plot?" + params, {signal});
+        const res = await AirCANnect.http.request(url, {signal});
         if (!res.ok) throw new Error(AirCANnect.http.responseError(await res.text(),res.status));
         const body = await res.arrayBuffer();
+        signal.throwIfAborted();
         void writeReportCache([{key,value:{body},bytes:body.byteLength}]);
         return body;
-      })();
-      pending.set(key,fetch);
-      try { return await fetch; }
-      finally { pending.delete(key); }
+      });
     }
 
     async function visitSourceRows(track, block, signal, visit) {
       const [first, count] = block;
       for (let offset = 0; offset < count; offset += 4096) {
         const n = Math.min(4096, count-offset);
-        const data = new DataView(await sourcePlane(track, {level:"raw",first:first+offset,count:n}, signal));
+        const data = new DataView(await sourcePlane(track, {level:"raw",first:first+offset,count:n}, signal, block));
+        signal.throwIfAborted();
         if (data.byteLength !== n*16) throw new Error("incomplete_signal_block");
         for (let i = 0; i < data.byteLength; i += 16) {
           const t = track.file.start + data.getUint32(i,true);
@@ -2525,7 +2708,7 @@
 
     function refreshSourceStatistics(view) {
       if (!view.ready) return;
-      const ranges = reportSummaryScope === "sessions" ? reportVisibleSessionRanges() : [view.night];
+      const ranges = reportSummaryScope === "sessions" ? selectedSignalRanges() : [view.night];
       const key = ranges.map(r => r.start+":"+r.end).join(",");
       if (view.statsKey === key) return;
       view.statsKey = key;
@@ -2683,11 +2866,12 @@
       }
       if (signal.aborted || token !== reportLoadToken) return;
       const options = sa2 && sources.length ? ["",...sources] : sources;
-      const preferred = requested ?? oximetryPreference.get(night.id);
+      const preferred = requested ?? oximetryPreference.get(night.id) ??
+        files.find(f => reportSelectedOxi.has(oximetryRecordingKey(f)))?.device;
       const source = options.includes(preferred) ? preferred : options[0] || "";
       const previous = oximetryView.source;
       const view = {night,source,sa2,files:files.filter(f=>f.device===source),options,records:[],
-        tracks:{},pending:new Map(),signal};
+        tracks:{},signal};
       oximetryView = view;
       const picker = document.getElementById("reportOximetrySource");
       if (picker) {
@@ -2708,14 +2892,27 @@
         reportBaseChartPromises.delete(key);
       }
 
+      const therapy = mergeReportRanges(reportSessionRanges());
+      const recordings = new Map();
       const covered = new Map();
       for (const f of view.files) {
-        const from = Math.max(covered.get(!!f.step) || night.start,f.start,f.noon), to = Math.min(night.end,oximetryFileEnd(f),f.next_noon);
+        const start = Math.max(night.start, f.start, f.noon);
+        const end = Math.min(night.end, oximetryFileEnd(f), f.next_noon);
+        if (start >= end) continue;
+        const key = oximetryRecordingKey(f);
+        const previous = recordings.get(key);
+        recordings.set(key, {key, start: Math.min(start, previous?.start ?? start),
+          end: Math.max(end, previous?.end ?? end)});
+
+        const from = Math.max(covered.get(!!f.step) ?? start, start), to = end;
         if (to<=from) continue;
         covered.set(!!f.step,to);
         const record = {file:f,view,from,to};
         view.records.push(record);
       }
+      view.selectors = [...recordings.values()].filter(r =>
+        !therapy.some(t => t.start <= r.start && t.end >= r.end));
+
       try { await runReportFetchJobs(view.records.map(record => async () => {
         const bytes = await sourcePlane(record,{level:"index"},signal);
         record.index = JSON.parse(new TextDecoder().decode(bytes));
@@ -2766,29 +2963,46 @@
       if (!selected || !/^\d{8}$/.test(selected.id)) return {points: [], mean: null, count: 0};
       const end = Date.UTC(+selected.id.slice(0, 4), +selected.id.slice(4, 6) - 1,
         +selected.id.slice(6, 8));
-      const nights = new Map((reportSummary && reportSummary.nights || []).map((night) => [night.id, night]));
+      const nights = reportTrendByDay;
       const metricIndex = reportMetricTiles.indexOf(metric) - 1;
+      const selection = reportSummaryScope === "sessions";
+      const overrides = reportSessionTrend?.points;
       const points = [];
       for (let ago = 13; ago >= 0; ago--) {
         const date = new Date(end - ago * 86400000);
         const iso = date.toISOString().slice(0, 10);
         const night = nights.get(iso.replace(/-/g, ""));
-        const saved = !night || night.active ? null : metric.key === "duration"
-          ? reportNumber(night.duration_min)
-          : reportNumber(night.means && night.means[metricIndex]);
-        points.push({date: iso, value: ago === 0 ? value : saved});
+        let point = null;
+        if (ago === 0) point = value;
+        else if (night && !night.active) {
+          if (selection && (!overrides || overrides.has(night.id))) {
+            const body = overrides?.get(night.id);
+            if (body) point = reportMetricValue(metric, body, null);
+          } else {
+            point = metric.key === "duration"
+              ? reportNumber(selection ? night.report_duration_min : night.duration_min)
+              : reportNumber(night.means?.[metricIndex]);
+          }
+        }
+        points.push({id: night?.id, date: iso, value: point});
       }
       const reference = points.slice(6, 13).map((point) => point.value).filter((v) => v !== null);
       return {points, count: reference.length,
         mean: reference.length ? reference.reduce((sum, v) => sum + v, 0) / reference.length : null};
     }
 
-    function drawReportTrend(svg, trend, metric, expanded, selectPoint) {
+    function drawReportTrend(svg, trend, metric, {openNights = false, selectPoint} = {}) {
       svg.replaceChildren();
+      const expanded = openNights || !!selectPoint;
       const width = expanded ? Math.max(260, svg.clientWidth || 600) : 48;
       const height = expanded ? 150 : 22;
       const left = expanded ? 50 : 2, right = expanded ? 24 : 2;
-      const top = expanded ? 16 : 2, bottom = expanded ? 28 : 2;
+      const last = Math.max(1, trend.points.length - 1);
+      const spacing = (width - left - right) / last;
+      // Allow 40 px for each MM-DD label, staggering rows on narrow night plots.
+      const dateRows = openNights ? Math.ceil(40 / spacing) : 1;
+      const rowHeight = 18;
+      const top = expanded ? 16 : 2, bottom = expanded ? 28 + (dateRows - 1) * rowHeight : 2;
       svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
       const values = trend.points.map((point) => point.value).filter((v) => v !== null);
       if (!values.length) return;
@@ -2797,8 +3011,20 @@
       const low = Math.min(...values), high = Math.max(...values);
       const padding = Math.max((high - low) * 0.12, metric.key === "duration" ? 1 : 0.01);
       const y = (v) => top + (high + padding - v) / (high - low + padding * 2) * (height - top - bottom);
-      const last = Math.max(1, trend.points.length - 1);
-      const x = (i) => left + i / last * (width - left - right);
+      const x = (i) => left + i * spacing;
+
+      if (openNights) {
+        const grid = svgNode("g", {class: "report-gridline", "pointer-events": "none", "aria-hidden": "true"});
+        trend.points.forEach((_, i) => grid.appendChild(svgNode("line", {
+          x1: x(i), x2: x(i), y1: top, y2: height - bottom,
+        })));
+        const levels = low === high ? [low] : [low, (low + high) / 2, high];
+        levels.forEach(v => grid.appendChild(svgNode("line", {
+          x1: left, x2: width - right, y1: y(v), y2: y(v),
+        })));
+        svg.appendChild(grid);
+      }
+
       let path = "", previous = false;
       trend.points.forEach((point, i) => {
         if (point.value === null) { previous = false; return; }
@@ -2816,18 +3042,31 @@
           x1: left, x2: width - right, y1: y(trend.mean), y2: y(trend.mean),
           stroke: "var(--muted)", "stroke-width": 1, "stroke-dasharray": "3 4",
         }));
-        [0, Math.floor(last / 2), last].forEach((i) => svg.appendChild(svgText(
-          trend.points[i].date.slice(5), x(i), height - 6,
-          {"text-anchor": i === 0 ? "start" : i === last ? "end" : "middle"})));
+        trend.points.forEach((point, i) => {
+          if (!openNights && i !== 0 && i !== Math.floor(last / 2) && i !== last) return;
+          const labelY = height - 6 - (dateRows - 1 - i % dateRows) * rowHeight;
+          const anchor = !openNights && i === 0 ? "start" : !openNights && i === last ? "end" : "middle";
+          svg.appendChild(svgText(point.date.slice(5), x(i), labelY, {"text-anchor": anchor}));
+        });
       }
       trend.points.forEach((point, i) => {
         if (point.value === null) return;
-        const dot = svgNode("circle", {cx: x(i), cy: y(point.value), r: expanded ? 3 : 1.3, fill: metric.color});
+        const center = {cx: x(i), cy: y(point.value)};
+        const dot = svgNode("circle", {...center, r: expanded ? 3 : 1.3, fill: metric.color});
+        svg.appendChild(dot);
+
+        let target = dot;
+        if (openNights && point.id) {
+          target = svgNode("circle", {...center, r: 12, fill: "transparent", role: "link", tabindex: 0});
+          target.dataset.action = target.dataset.enterAction = "report.open-night";
+          target.dataset.value = point.id;
+          svg.appendChild(target);
+        }
+
         const title = svgNode("title", {});
         i18n.text(title, i18n.join([point.date, ": ",
           formatReportMetric(metric, point.value), " ", metric.unit]));
-        dot.appendChild(title);
-        svg.appendChild(dot);
+        target.appendChild(title);
       });
 
       if (expanded) {
@@ -2877,16 +3116,16 @@
       return svg;
     }
 
-    function renderReportTiles(result, selected, period = false, selection = false) {
+    function renderReportTiles(result, selected, period = false) {
       const container = document.getElementById("reportMetricTiles");
       if (!container) return;
       container.replaceChildren();
       reportMetricTiles.forEach((metric) => {
         const value = period && metric.key === "duration"
           ? result?.nights ? result.duration_min / result.nights : null
-          : reportMetricValue(metric, result, selected);
-        const trend = selection ? {mean: null, count: 0, points: []} : reportTrend(metric, selected, value);
-        const button = document.createElement(period || selection ? "div" : "button");
+          : reportMetricValue(metric, result, reportSummaryScope === "sessions" ? null : selected);
+        const trend = reportTrend(metric, selected, value);
+        const button = document.createElement(period ? "div" : "button");
         button.type = "button";
         button.className = "report-metric";
         button.dataset.action = "report.metric";
@@ -2894,19 +3133,21 @@
         button.style.setProperty("--metric-color", metric.color);
         button.setAttribute("aria-expanded", String(reportHistoryMetric === metric.key));
         button.setAttribute("aria-controls", "reportMetricHistory");
-        i18n.text(button, i18n.message("report.metric_comparison", {
+        const comparison = i18n.message("report.metric_comparison", {
           label: metric.label, value: formatReportMetric(metric, trend.mean),
           unit: metric.unit, count: trend.count,
-        }), "title");
-        if (period || selection) {
+        });
+        i18n.text(button, !period && reportSummaryScope === "sessions"
+          ? i18n.join([i18n.message("report.selected_calculated"), comparison], "; ")
+          : comparison, "title");
+        if (period) {
           delete button.dataset.action;
           delete button.dataset.value;
           button.removeAttribute("aria-expanded");
           button.removeAttribute("aria-controls");
           const coverage = metric.key === "duration" ? result?.nights
             : metric.key === "ahi" ? result?.ahi_nights : result?.statistics?.[metric.key]?.nights;
-          i18n.text(button, selection ? i18n.message("report.selected_calculated")
-            : i18n.message("report.coverage", {
+          i18n.text(button, i18n.message("report.coverage", {
               count: coverage || 0, days: reportPeriodDays,
             }), "title");
         }
@@ -2919,9 +3160,9 @@
         i18n.text(button.querySelector(".report-metric-unit"), metric.unit);
         i18n.text(button.querySelector(".report-metric-delta"), formatReportMetric(metric,
           value === null || trend.mean === null ? null : value - trend.mean, true));
-        if (period || selection) {
+        if (period) {
           i18n.text(button.querySelector(".report-metric-delta"), "");
-          if (period && metric.key === "duration") {
+          if (metric.key === "duration") {
             i18n.text(button.querySelector(".report-metric-label"), i18n.message("report.therapy_mean"));
             i18n.text(button.querySelector(".report-metric-unit"), result?.nights
               ? i18n.message("report.total_duration", {
@@ -2931,11 +3172,11 @@
         }
 
         if (metric.key === "ahi") button.querySelector(".report-metric-main").appendChild(reportAhiPie(result));
-        else if (!period && !selection) {
+        else if (!period) {
           const spark = svgNode("svg", {class: "report-spark", "aria-hidden": "true"});
           (metric.key === "duration" ? button.querySelector(".report-metric-unit") :
             button.querySelector(".report-metric-main")).appendChild(spark);
-          drawReportTrend(spark, trend, metric, false);
+          drawReportTrend(spark, trend, metric);
         }
         container.appendChild(button);
       });
@@ -2949,11 +3190,13 @@
         button.setAttribute("aria-expanded", String(button.dataset.value === reportHistoryMetric));
       });
       const metric = reportMetricTiles.find((item) => item.key === reportHistoryMetric);
-      panel.hidden = !metric || reportViewMode === "period" || reportSummaryScope === "sessions";
+      panel.hidden = !metric || reportViewMode === "period" || showingOnlyOximetry();
       if (panel.hidden) return;
 
       const selected = selectedReportNight();
-      const trend = reportTrend(metric, selected, reportMetricValue(metric, reportResult, selected));
+      const selection = reportSummaryScope === "sessions";
+      const trend = reportTrend(metric, selected, reportMetricValue(metric,
+        selection ? reportSelectionResult : reportResult, selection ? null : selected));
       AirCANnect.ui.text("reportHistoryTitle", i18n.join([metric.label, metric.unit,
         i18n.message("report.comparison_nights", {count: trend.count}),
       ].filter(Boolean), " · "));
@@ -2965,7 +3208,7 @@
       i18n.text(plot, i18n.join([metric.label, ": ", i18n.join(trend.points.map(
         (p) => i18n.join([p.date, " ", formatReportMetric(metric, p.value)])), ", "),
       ]), "aria-label");
-      drawReportTrend(plot, trend, metric, true);
+      drawReportTrend(plot, trend, metric, {openNights: true});
     }
 
     function renderReportStatistics(result, period = false) {
@@ -2988,7 +3231,7 @@
         ["spo2", "SpO2", "%", 1], ["pulse", "Pulse", "bpm", 1],
         ["pi", "PI", "%", 1], ["movement", i18n.message("report.movement"), "", 1]];
       rows.forEach(([key, label, unit, scale]) => {
-        if (!period && reportResult?.oximetryOnly && !oximetryChannels.includes(key)) return;
+        if (!period && showingOnlyOximetry() && !oximetryChannels.includes(key)) return;
         if (oximetryChannels.includes(key) &&
             (!stats[key] || (period && !stats[key].nights))) return;
         const row = body.insertRow();
@@ -3083,18 +3326,26 @@
       return day ? day.slice(0, 4) + "-" + day.slice(4, 6) + "-" + day.slice(6, 8) : "--";
     }
 
-    function renderReportViewMode() {
+    function canSelectReportSessions(night) {
+      return !!(night?.sessions?.length || night?.has_sessions || night?.oximetryOnly) && !night.active;
+    }
+
+    function renderReportViewMode(night) {
       const period = reportViewMode === "period";
-      const oximetryOnly = !period && !!reportResult?.oximetryOnly;
+      const oximetryOnly = !period && (showingOnlyOximetry() || night?.oximetryOnly);
+      document.getElementById("reportOximetryPartial").hidden = period || !night?.oximetry_partial;
       const picker = document.getElementById("reportOximetryPicker");
-      if (picker) picker.hidden = period || !oximetryView.options.length;
+      if (picker) {
+        const pending = !period && night && !oximetryView.night && nightOximetryFiles(night).length > 0;
+        picker.hidden = period || (!pending && !oximetryView.options.length);
+        picker.style.visibility = pending ? "hidden" : "";
+      }
       for (const id of ["reportNightActions", "reportZoomTools", "reportCharts"]) {
         const element = document.getElementById(id);
         if (element) element.hidden = period;
       }
-      for (const id of ["reportTherapySettings", "reportSessions"]) {
-        document.getElementById(id).hidden = period || oximetryOnly;
-      }
+      document.getElementById("reportTherapySettings").hidden = period || oximetryOnly;
+      document.getElementById("reportSessions").hidden = period;
       document.getElementById("reportMetricTiles").hidden = oximetryOnly;
       document.querySelector(".report-event-strip").hidden = oximetryOnly;
       document.querySelector(".report-stat-strip").hidden = oximetryOnly;
@@ -3107,10 +3358,10 @@
       AirCANnect.ui.text("reportSummaryCaption", period ? i18n.message("report.period_summary") : i18n.message("ui.night.summary"));
       AirCANnect.ui.text("reportStatisticsScope", period ? i18n.message("report.full_period") : i18n.message("ui.full.night"));
       const scope = document.getElementById("reportSummaryScope");
-      if (scope) scope.hidden = period || !!reportResult?.oximetryOnly;
+      if (scope) scope.hidden = period;
       document.querySelectorAll('[data-action="report.scope"]').forEach((button) => {
         button.setAttribute("aria-pressed", String(button.dataset.value === reportSummaryScope));
-        button.disabled = !reportResult || (button.dataset.value === "sessions" && !!reportResult.active);
+        button.disabled = !reportResult || (button.dataset.value === "sessions" && !canSelectReportSessions(reportResult));
       });
       if (!period && reportSummaryScope === "sessions") {
         AirCANnect.ui.text("reportSummaryCaption", i18n.message("ui.selected.sessions"));
@@ -3131,7 +3382,7 @@
         button.setAttribute("aria-pressed", String(Number(button.dataset.value) === reportPeriodDays)));
       AirCANnect.ui.text("reportPeriodRange", reportDayLabel(reportPeriodFirst()) + " – " + reportDayLabel(reportPeriodEnd));
       const next = document.getElementById("reportPeriodNext");
-      if (next) next.disabled = !reportPeriodEnd || reportPeriodEnd >= (reportNightsNewestFirst()[0]?.id || "");
+      if (next) next.disabled = !reportPeriodEnd || reportPeriodEnd >= (reportSummary?.latest_cpap || "");
       AirCANnect.ui.text("reportPeriodCoverage", data ? i18n.message("report.coverage", {
         count: data.nights, days: data.days,
       }) : "");
@@ -3170,7 +3421,7 @@
         container.appendChild(section);
         const points = daily.map((night) => ({id: night.id, date: reportDayLabel(night.id),
           value: reportNumber(index === 0 ? night.duration_min : night.means[index - 1])}));
-        drawReportTrend(svg, {points, mean: null}, metric, true, (point) => {
+        const selectPoint = (point) => {
           const readout = document.getElementById("reportPeriodReadout");
           if (!readout) return;
           const caption = document.createElement("span");
@@ -3181,10 +3432,11 @@
           const button = document.createElement("button");
           button.className = "btn";
           i18n.text(button, i18n.message("report.open_night"));
-          button.dataset.action = "report.period-night";
+          button.dataset.action = "report.open-night";
           button.dataset.value = point.id;
           readout.appendChild(button);
-        });
+        };
+        drawReportTrend(svg, {points, mean: null}, metric, {selectPoint});
       });
     }
 
@@ -3195,10 +3447,78 @@
       reportPeriodWaiting = null;
     }
 
+    function reportSelectionRequest(id, result, hidden) {
+      const indices = result.sessions.flatMap((s, i) => hidden.has(Number(s.start)) ? [] : [i]).join(",");
+      const version = result.generation + "." + result.source_revision;
+      return {key: "sessions:v1:" + id + ":" + version + ":" + indices,
+        url: "/api/report/summary?night=" + id + "&sessions=" + indices + "&v=" + version};
+    }
+
+    async function reportAggregateBody(response, key, saved, signal) {
+      if (response.status === 304 && saved) return saved.body;
+      if (response.status !== 200) {
+        throw i18n.failure(AirCANnect.http.responseError(await response.text(), response.status));
+      }
+      const body = await response.json();
+      if (!signal.aborted) void writeReportCache([{key, value: {
+        body, etag: response.headers.get("ETag") || ""}, bytes: JSON.stringify(body).length * 2}]);
+      return body;
+    }
+
+    async function historicalReportPoint(night, prefs, signal) {
+      const response = await pollSignalStoreNight(reportLoadToken, night.id, signal, night);
+      const result = response?.result;
+      if (!result || result.active || signal.aborted) return null;
+      if (prefs.scope !== "sessions" || !result.sessions.length) return result;
+
+      const hidden = effectiveHiddenSessions(result.sessions, prefs.hidden, prefs.oxi.size > 0);
+      if (hidden.size === result.sessions.length) return null;
+      const {key, url} = reportSelectionRequest(night.id, result, hidden);
+      const saved = (await readReportCache([key])).get(key);
+      if (saved) return saved.body;
+      return pollReportFetch({
+        active: () => !signal.aborted, maxAttempts: REPORT_RESULT_POLL_MAX_ATTEMPTS,
+        request: () => AirCANnect.http.request(url, conditionalRequestOptions(null, signal)).catch(() => null),
+        handle: async reply => reply?.status === 202 ? {waitForReport: true}
+          : {done: true, value: reply && await reportAggregateBody(reply, key, null, signal)},
+      });
+    }
+
+    function updateSessionTrend(selected) {
+      const id = selected?.id;
+      if (reportSessionTrend?.id === id && reportSessionTrend?.index === reportSummary) return;
+      reportSessionTrend?.controller.abort();
+      reportSessionTrend = null;
+      if (!id) return;
+
+      const points = new Map();
+      const controller = new AbortController();
+      reportSessionTrend = {id, index: reportSummary, points, controller};
+      const first = reportDayOffset(id, -13);
+      const jobs = [];
+      for (const night of reportTrendByDay.values()) {
+        if (night.id < first || night.id >= id || night.active) continue;
+        const prefs = reportSessionPreferences(night.id);
+        if (prefs.scope === "night" && night.report_duration_min != null) continue;
+        points.set(night.id, null);
+        // Do not trigger a background rebuild of an unopened, unpublished night.
+        if (night.materialized === false && !night.report_revision) continue;
+        jobs.push(async () => {
+          if (controller.signal.aborted) return;
+          try {
+            points.set(night.id, await historicalReportPoint(night, prefs, controller.signal));
+          } catch (_) { /* Unavailable historical metrics remain gaps. */ }
+        });
+      }
+      if (jobs.length) void runReportFetchJobs(jobs, 1).then(() => {
+        if (!controller.signal.aborted) renderReportSummary();
+      });
+    }
+
     async function loadReportPeriod(retryFailed = false) {
       const selection = reportViewMode === "night" && reportSummaryScope === "sessions";
       if (reportViewMode !== "period" && !selection) return;
-      if (selection && !reportResult) return;
+      if (selection && (!reportResult || showingOnlyOximetry())) return;
       if (reportPeriodController) { reportPeriodReload = true; return; }
       if (!reportPeriodEnd) reportPeriodEnd = selectedReportNight()?.id || "";
       if (!reportPeriodEnd) return;
@@ -3207,19 +3527,19 @@
       reportPeriodController = controller;
       reportPeriodWaiting = null;
       const current = () => reportPeriodController === controller && !controller.signal.aborted;
-      const selected = selection ? reportResult.sessions.map((s, i) =>
-        reportHiddenSessions.has(Number(s.start)) ? null : i).filter((i) => i !== null) : null;
-      const version = reportCurrentGeneration + "." + reportCurrentRevision;
-      const key = selection ? "sessions:v1:" + reportCurrentNightId + ":" + version + ":" + selected.join(",")
-        : "period:v3:" + reportPeriodEnd + ":" + reportPeriodDays;
-      const url = selection ? "/api/report/summary?night=" + reportCurrentNightId +
-        "&sessions=" + selected.join(",") + "&v=" + version
-        : "/api/report/summary?night=" + reportPeriodEnd + "&days=" + reportPeriodDays;
+      const {key, url} = selection ? reportSelectionRequest(reportCurrentNightId, reportResult, reportHiddenSessions)
+        : {key: "period:v3:" + reportPeriodEnd + ":" + reportPeriodDays,
+          url: "/api/report/summary?night=" + reportPeriodEnd + "&days=" + reportPeriodDays};
       let saved = null;
       AirCANnect.ui.message("reportMsg", selection ? i18n.message("report.loading_sessions") : i18n.message("report.loading_period"), true, true);
       try {
         saved = (await readReportCache([key])).get(key);
         if (!current()) return;
+        if (selection && saved && !reportSelectionResult) {
+          reportSelectionResult = saved.body;
+          renderReportSummary();
+        }
+
         const options = conditionalRequestOptions(saved, controller.signal);
         if (retryFailed) options.headers["X-Report-Retry"] = "1";
         const revision = reportBuildRevision();
@@ -3231,17 +3551,10 @@
           AirCANnect.ui.message("reportMsg", selection ? i18n.message("report.preparing_sessions") : i18n.message("report.preparing_period"), true, true);
           return;
         }
-        if (response.status !== 200 && !(response.status === 304 && saved)) {
-          const text = await response.text();
-          throw i18n.failure(AirCANnect.http.responseError(text, response.status));
-        }
-        const body = response.status === 304 ? saved.body : await response.json();
+        const body = await reportAggregateBody(response, key, saved, controller.signal);
         if (!current()) return;
         if (selection) reportSelectionResult = body;
         else reportPeriodResult = body;
-        if (response.status === 200) void writeReportCache([{key, value: {
-          body, etag: response.headers.get("ETag") || "",
-        }, bytes: JSON.stringify(body).length * 2}]);
         renderReportSummary();
         const notes = [];
         if (body.active_nights) notes.push(i18n.message("report.active_excluded", {count: body.active_nights}));
@@ -3269,44 +3582,46 @@
     }
 
     function renderReportSummary() {
-      renderReportViewMode();
       if (reportViewMode === "period") {
+        updateSessionTrend(null);
+        renderReportViewMode();
         renderReportPeriod();
         return;
       }
-      const nights = reportNightsNewestFirst();
       const selected = selectedReportNight();
+
+      applyReportSessionPreferences(
+        reportResult ? reportCurrentNightId : reportNightLoadKey(selected), reportResult || selected);
+      renderReportViewMode(selected);
 
       const dateBtn = document.getElementById("reportDateBtn");
       if (dateBtn) {
         if (selected) {
           i18n.text(dateBtn, selected.active ? i18n.message("report.recording_date", {
-            date: fmtReportDate(selected.start),
-          }) : fmtReportDate(selected.start));
+            date: reportDayLabel(selected.id),
+          }) : reportDayLabel(selected.id));
         } else {
-          i18n.text(dateBtn, nights.length ? i18n.message("ui.select.night") : i18n.message("report.no_nights"));
+          i18n.text(dateBtn, i18n.message("report.no_nights"));
         }
       }
-      const selIndex = selected ?
-        nights.findIndex((night) => night.id === selected.id) : -1;
       const prevBtn = document.getElementById("reportPrevNight");
       const nextBtn = document.getElementById("reportNextNight");
       const latestBtn = document.getElementById("reportLatestNight");
-      if (prevBtn) prevBtn.disabled = !(selIndex >= 0 &&
-        selIndex < nights.length - 1);
-      if (nextBtn) nextBtn.disabled = !(selIndex > 0);
-      if (latestBtn) latestBtn.disabled = !(selIndex > 0);
+      if (prevBtn) prevBtn.disabled = !reportSummary?.older;
+      if (nextBtn) nextBtn.disabled = !reportSummary?.newer;
+      if (latestBtn) latestBtn.disabled = !reportSummary?.newer;
       const pop = document.getElementById("reportCalPop");
       if (pop && pop.classList.contains("open")) renderReportCalendar();
       const displayable = reportResult &&
         (reportResult.state === "ready" || reportResult.state === "partial");
       const selection = reportSummaryScope === "sessions";
+      updateSessionTrend(selection && reportSelectionResult ? selected : null);
       const data = selection ? reportSelectionResult : displayable ? reportResult : null;
       const statistics = selection && data ? {...data, events_available: data.event_nights > 0,
         ca_count: data.events[0], oa_count: data.events[1], ua_count: data.events[2],
         hypopnea_count: data.events[3], arousal_count: data.events[4]} : data;
       AirCANnect.ui.text("reportRdi", reportNumber(data?.rdi) !== null ? i18n.numberMessage(Number(data.rdi), 2, 2) : "--");
-      renderReportTiles(statistics, selection ? null : selected, false, selection);
+      renderReportTiles(statistics, selected);
       renderReportStatistics(statistics);
       renderReportSettings(displayable ? reportResult : null);
 
@@ -3327,8 +3642,7 @@
       AirCANnect.ui.text("reportCsr", csrVisible ? Math.round(Number(data.csr_minutes)) + "m" : "--");
 
       renderReportEventCounts(statistics);
-      renderReportSessions(reportResult && reportResult.sessions ?
-        reportResult.sessions : selected ? selected.sessions : []);
+      renderReportSessions((reportResult || selected)?.sessions || []);
       updateReportZoomControls();
     }
 
@@ -3362,7 +3676,59 @@
       reportRangeAbortController = null;
     }
 
+    function watchReportBlock(flight, signal) {
+      if (flight.owners.has(signal)) return;
+      const release = () => {
+        flight.owners.delete(signal);
+        if (!flight.owners.size) flight.controller.abort();
+      };
+      flight.owners.set(signal, release);
+      signal.addEventListener("abort", release, {once:true});
+    }
+
+    function shareReportBlock(url, owner, needed, read) {
+      owner.throwIfAborted();
+      let flight = reportPendingBlocks.get(url);
+      if (!flight || flight.controller.signal.aborted) {
+        flight = {controller:new AbortController(), owners:new Map(), needed};
+        reportPendingBlocks.set(url, flight);
+        flight.promise = read(flight.controller.signal).finally(() => {
+          for (const [signal, release] of flight.owners)
+            signal.removeEventListener("abort", release);
+          if (reportPendingBlocks.get(url) === flight) reportPendingBlocks.delete(url);
+        });
+      } else if (owner === reportRangeAbortController?.signal) {
+        // A statistics read may have opened this same oximetry chunk first.
+        flight.needed = needed;
+      }
+      watchReportBlock(flight, owner);
+      return flight.promise;
+    }
+
+    function abortReportBlockRequests() {
+      for (const flight of reportPendingBlocks.values()) flight.controller.abort();
+      reportPendingBlocks.clear();
+    }
+
+    function replaceReportRangeRequest(range) {
+      const previous = reportRangeAbortController;
+      reportRangeAbortController = new AbortController();
+      if (!previous) return;
+
+      // Claim shared transfers before releasing the old range, including its prefetch.
+      if (reportPendingBlocks.size) {
+        const tracks = signalStoreExpandedChartKeys().flatMap(key =>
+          signalStoreChartParts(reportChartDefinition(key)).flatMap(name => reportSignalTracks(name)));
+        for (const flight of reportPendingBlocks.values()) {
+          if (flight.owners.has(previous.signal) && flight.needed(tracks, range.from, range.to))
+            watchReportBlock(flight, reportRangeAbortController.signal);
+        }
+      }
+      previous.abort();
+    }
+
     function cancelReportRequests(preserveRange = false) {
+      updateSessionTrend(null);
       cancelReportPeriodRequest();
       reportFinishDrag(true, false);
       cancelReportLoadRequest();
@@ -3412,6 +3778,33 @@
         }
       }
       return options.timeoutValue === undefined ? null : options.timeoutValue;
+    }
+
+    async function pollReportPlot(url, signal, active, decode) {
+      let lastError;
+      const result = await pollReportFetch({
+        active,
+        maxAttempts: REPORT_SIGNAL_POLL_MAX_ATTEMPTS,
+        delayMs: REPORT_POLL_DELAY_MS,
+        request: async () => {
+          try { return await AirCANnect.http.requestBody(url, {signal}); }
+          catch (error) { lastError = error; throw error; }
+        },
+        handle: reply => {
+          lastError = null;
+          if (reply.response.status === 202) return {done: false, waitForReport: true};
+          if (reply.response.status === 503) {
+            const text = new TextDecoder().decode(reply.body);
+            if (isTransientReportError(text)) {
+              lastError = i18n.failure(reportFailureMessage(text));
+              return {done: false};
+            }
+          }
+          return decode(reply);
+        },
+      });
+      if (!result && active() && lastError) throw lastError;
+      return result;
     }
 
     function conditionalRequestOptions(cached, signal) {
@@ -3752,7 +4145,7 @@
       return result;
     }
 
-    async function pollSignalStoreNight(token, nightId, signal) {
+    async function pollSignalStoreNight(token, nightId, signal, history = null) {
       const url = "/api/report/result?night=" + encodeURIComponent(nightId);
       if (!reportResultClientCache.has(url)) {
         const saved = (await readReportCache([url])).get(url);
@@ -3764,8 +4157,15 @@
           } catch (_) { /* A corrupt browser entry is a cache miss. */ }
         }
       }
+      const prior = history && lruGet(reportResultClientCache, url)?.decoded;
+      if (prior && prior.generation === history.report_generation &&
+          prior.source_revision === history.report_revision) return {status: 200, result: prior};
+
       const offline = () => {
         const cached = lruGet(reportResultClientCache, url);
+        if (history?.report_revision && (cached?.decoded.source_revision !== history.report_revision ||
+            (history.report_generation && cached?.decoded.generation !== history.report_generation)))
+          return {done: true, value: null};
         if (!cached) throw i18n.failure("report.no_browser_copy");
         return {done: true, value: {
           status: 200, result: cached.decoded, cached: true,
@@ -3774,7 +4174,7 @@
       const timeoutValue = {status: 0, result: null};
       let revisionAtRequest;
       return pollReportFetch({
-        active: () => token === reportLoadToken,
+        active: () => !signal.aborted && token === reportLoadToken,
         maxAttempts: REPORT_RESULT_POLL_MAX_ATTEMPTS,
         delayMs: REPORT_POLL_DELAY_MS,
         timeoutValue,
@@ -3827,7 +4227,7 @@
           if (response.status === 202) {
             timeoutValue.status = 202;
             timeoutValue.revision = revisionAtRequest;
-            AirCANnect.ui.message(
+            if (!history) AirCANnect.ui.message(
               "reportMsg", i18n.message("report.preparing"), true, true);
             return {done: false, waitForReport: true};
           }
@@ -4135,27 +4535,26 @@
 
     async function fetchSignalStoreBlocks(track, level, from, to, context) {
       const blockCount = (to - from) / SIGNAL_STORE_BLOCK_MS;
-      let url = "/api/report/plot?night=" +
+      const url = "/api/report/plot?night=" +
         encodeURIComponent(context.nightId) + "&part=signal&track=" +
         track.metadataIndex + "&from=" + from + "&to=" + to +
         "&level=" + encodeURIComponent(level.name) +
         "&v=" + context.generation + "." + encodeURIComponent(context.revision);
-      const loaded = await pollReportFetch({
-        active: context.active,
-        maxAttempts: REPORT_SIGNAL_POLL_MAX_ATTEMPTS,
-        delayMs: REPORT_POLL_DELAY_MS,
-        request: () => AirCANnect.http.requestBody(url, {
-          signal: context.signal,
-        }),
-        handle: async ({response, body}) => {
-          if (response.status === 202) {
-            return {done: false, waitForReport: true};
-          }
+      const needed = (tracks, lo, hi) => {
+        if (!tracks.includes(track)) return false;
+        const window = signalTrackWindow(track, lo, hi);
+        if (!window || window.level.name !== level.name) return false;
+        const margin = SIGNAL_STORE_PREFETCH_BLOCKS * SIGNAL_STORE_BLOCK_MS;
+        const end = Math.min(to, window.to + margin);
+        for (let b = Math.max(from, window.from - margin); b < end; b += SIGNAL_STORE_BLOCK_MS) {
+          if (signalStoreBlockPresent(track, (b - track.firstBlock) / SIGNAL_STORE_BLOCK_MS)) return true;
+        }
+        return false;
+      };
+      const loaded = await shareReportBlock(url, context.signal, needed, signal =>
+        pollReportPlot(url, signal, () => !signal.aborted, ({response, body}) => {
           if (response.status !== 200 && response.status !== 204) {
             const text = new TextDecoder().decode(body);
-            if (response.status === 503 && isTransientReportError(text)) {
-              return {done: false};
-            }
             throw i18n.failure(reportFailureMessage(text || i18n.message("report.signal_failed")));
           }
 
@@ -4178,7 +4577,6 @@
           }
 
           const buffer = body;
-          if (!context.active()) return null;
 
           const blockBytes = SIGNAL_STORE_BLOCK_MS / level.interval *
             (envelope ? 4 : 2);
@@ -4228,8 +4626,7 @@
           void writeReportCache(saved);
           trimSignalStoreBlockCache();
           return {done: true, value: true};
-        },
-      });
+        }));
       if (!loaded && context.active()) {
         throw i18n.failure("report.signal_not_ready");
       }
@@ -4307,17 +4704,21 @@
       });
     }
 
-    async function loadSignalStoreTrack(track, lo, hi, context) {
-      if (track.file) return loadSourceTrack(track,lo,hi,context);
+    function signalTrackWindow(track, lo, hi) {
       const trackEnd = track.firstBlock +
         track.blockSlots * SIGNAL_STORE_BLOCK_MS;
       const from = Math.max(track.firstBlock,
         Math.floor(lo / SIGNAL_STORE_BLOCK_MS) * SIGNAL_STORE_BLOCK_MS);
       const to = Math.min(trackEnd,
         Math.ceil(hi / SIGNAL_STORE_BLOCK_MS) * SIGNAL_STORE_BLOCK_MS);
-      if (!(to > from)) return [];
+      return to > from ? {from, to, trackEnd, level:signalStoreLevel(track, hi - lo, from, to)} : null;
+    }
 
-      const level = signalStoreLevel(track, hi - lo, from, to);
+    async function loadSignalStoreTrack(track, lo, hi, context) {
+      if (track.file) return loadSourceTrack(track,lo,hi,context);
+      const window = signalTrackWindow(track, lo, hi);
+      if (!window) return [];
+      const {from, to, trackEnd, level} = window;
       await ensureSignalStoreTrackBlocks(track, level, from, to, context);
       if (!context.active()) return [];
 
@@ -4453,29 +4854,16 @@
       const url = "/api/report/plot?night=" +
         encodeURIComponent(context.nightId) + "&part=events&v=" +
         context.generation + "." + encodeURIComponent(context.revision);
-      const events = await pollReportFetch({
-        active: context.active,
-        maxAttempts: REPORT_SIGNAL_POLL_MAX_ATTEMPTS,
-        delayMs: REPORT_POLL_DELAY_MS,
-        request: () => AirCANnect.http.requestBody(url, {
-          signal: context.signal,
-        }),
-        handle: async ({response, body}) => {
-          if (response.status === 202) {
-            return {done: false, waitForReport: true};
-          }
+      const events = await pollReportPlot(url, context.signal, context.active,
+        ({response, body}) => {
           if (response.status !== 200) {
             const text = new TextDecoder().decode(body);
-            if (response.status === 503 && isTransientReportError(text)) {
-              return {done: false};
-            }
             throw i18n.failure(reportFailureMessage(text || i18n.message("report.events_failed")));
           }
           const decoded = decodeSignalStoreEvents(body, context);
           void writeReportCache([{key, value: body, bytes: body.byteLength}]);
           return {done: true, value: decoded};
-        },
-      });
+        });
       if (!context.active()) return [];
       if (!events) throw i18n.failure("report.events_not_ready");
 
@@ -4532,9 +4920,11 @@
       if (pending) return pending;
 
       const definition = reportChartDefinition(key);
-      const range = reportRange();
-      if (!definition || !validReportRange(range)) return Promise.resolve(false);
       const sourceView = oximetryChannels.includes(key) ? oximetryView : null;
+      // The overview survives session toggles. Only its drawing range is filtered.
+      const range = sourceView?.source ? reportTimeBounds([], sourceView.records) : reportResult;
+      if (!definition || !range || !(range.end > range.start)) return Promise.resolve(false);
+
       const context = {
         nightId: reportCurrentNightId,
         revision: reportCurrentRevision,
@@ -4603,7 +4993,7 @@
       return token === reportLoadToken;
     }
 
-    async function ensureSignalStoreChartLoaded(key) {
+    async function ensureSignalStoreChartLoaded(key, loadDetail = true) {
       if (!reportSignalStore || !reportCurrentNightId) return;
       const token = reportLoadToken;
       let controller = reportLoadAbortController;
@@ -4618,12 +5008,13 @@
         await runReportFetchJobs(keys.map((chartKey) =>
           () => loadSignalStoreBaseChart(
             chartKey, token, controller.signal)), 1);
-        if (reportZoom && token === reportLoadToken) {
+        if (loadDetail && reportZoom && token === reportLoadToken) {
           ensureSignalStoreRangeLoaded(
             reportZoom.start, reportZoom.end, [key]);
         }
       } catch (error) {
-        if (token === reportLoadToken && !controller.signal.aborted) {
+        if (token === reportLoadToken && !controller.signal.aborted &&
+            !Array.from(reportBaseChartFailures.values()).includes(error)) {
           AirCANnect.ui.message("reportMsg", i18n.error(error), false, true);
         }
       } finally {
@@ -4714,7 +5105,6 @@
             } catch (error) {
               if (!context.active()) return;
               entry.failedCharts.set(key, error);
-              AirCANnect.ui.message("reportMsg", i18n.error(error), false, true);
               if (!updateRenderedReportChart(key)) renderReportCharts();
             }
           }), 4);
@@ -4744,7 +5134,7 @@
       if (!range) return;
       const key = signalStoreRangeKey(range.from, range.to);
       if (reportRangeView?.key !== key) {
-        cancelReportRangeRequest();
+        replaceReportRangeRequest(range);
         reportRangeView = {
           key,
           from: range.from,
@@ -4793,8 +5183,6 @@
       const keepView = preserveView && nightId === reportCurrentNightId &&
         !!reportResult;
       const savedZoom = keepView ? reportZoom : null;
-      const savedHiddenSessions = keepView ? [...reportHiddenSessions] : [];
-      const savedScope = keepView ? reportSummaryScope : "night";
       const token = ++reportLoadToken;
       reportOffline = false;
       if (!keepView) {
@@ -4838,11 +5226,9 @@
         if (changed) {
           const savedPin = keepView ? reportPinnedTime : null;
           if (keepView) resetReportData();
-          reportSummaryScope = savedScope;
           reportResult = res.result;
           reportZoom = savedZoom;
           setReportPin(savedPin);
-          savedHiddenSessions.forEach((key) => reportHiddenSessions.add(key));
 
           const loaded = await loadSignalStoreBase(
             token, nightId, night, controller.signal);
@@ -4882,6 +5268,11 @@
         if (reportSummaryScope === "sessions") void loadReportPeriod();
       } catch (error) {
         if (token !== reportLoadToken) return;
+        // A plot read has its own localized error badge. The night itself is usable.
+        if (Array.from(reportBaseChartFailures.values()).includes(error)) {
+          AirCANnect.ui.clearMessage("reportMsg");
+          return;
+        }
         AirCANnect.ui.message("reportMsg", reportOffline
           ? i18n.message("report.offline_error", {error: i18n.error(error)})
           : i18n.error(error), false, true);
@@ -4897,47 +5288,60 @@
       reportPollTimer = setTimeout(() => loadReportSummary(loadNight), 750);
     }
 
-    async function loadReportSummary(loadNight) {
+    async function fetchReportPage(query, onSaved) {
+      const url = "/api/report/summary" + query;
+      const key = "page:" + url;
+      const saved = (await readReportCache([key], "pages")).get(key);
+      if (saved && onSaved) onSaved(saved.body);
+      const response = await AirCANnect.http.request(url, conditionalRequestOptions(saved)).catch(() => null);
+      if (response?.status === 202) return {preparing: true};
+      if (response?.status === 200) {
+        const body = await response.json();
+        void writeReportCache([{key, value: {etag: response.headers.get("ETag"), body},
+          bytes: JSON.stringify(body).length * 2}], "pages");
+        return {body};
+      }
+      if (response && response.status !== 304) {
+        const error = AirCANnect.http.responseError(await response.text(), response.status);
+        if (error === "storage_unavailable") throw i18n.failure("report.sd_unmounted");
+        if (response.status !== 503 || error !== "storage_usb") throw i18n.failure(error);
+      }
+      if (!saved) throw i18n.failure("report.index_unavailable");
+      return {body: saved.body, cached: response?.status !== 304};
+    }
+
+    async function loadReportTrend(id) {
+      const serial = ++reportTrendRequest;
+      try {
+        const {body} = await fetchReportPage("?trend=" + id);
+        if (serial !== reportTrendRequest || selectedReportNight()?.id !== id || !body) return;
+        reportTrendEnd = id;
+        reportTrendByDay = new Map(body.trend.map(n => [n.id, n]));
+        updateSessionTrend(null);
+        renderReportSummary();
+      } catch (error) {
+        if (serial === reportTrendRequest && selectedReportNight()?.id === id)
+          AirCANnect.ui.message("reportMsg", i18n.error(error), false, true);
+      }
+    }
+
+    async function loadReportSummary(loadNight, refreshTrend = true) {
+      const request = ++reportIndexRequest;
+      reportIndexNeedsNight ||= loadNight;
       const initialSnapshot = !reportSummary && AirCANnect.snapshots.read("report");
       try {
-        if (!reportSummary) {
-          const saved = (await readReportCache(["summary"])).get("summary");
-          if (saved && Array.isArray(saved.body?.nights)) {
-            reportSummary = saved.body;
-            reportSummaryEtag = saved.etag;
-          }
-        }
-        const headers = {};
-        if (reportSummaryEtag) {
-          headers["If-None-Match"] = reportSummaryEtag;
-        }
-        let response = null;
-        try {
-          response = await AirCANnect.http.request("/api/report/summary",
-            {cache: "no-cache", headers});
-        } catch (_) { /* A saved index remains useful without the device. */ }
-        if (response?.status === 202) {
+        const {body, cached, preparing} = await fetchReportPage(reportSelectedNightId ? "?night=" + reportSelectedNightId : "");
+        if (request !== reportIndexRequest) return;
+        if (preparing) {
           AirCANnect.ui.message("reportMsg", i18n.message("report.preparing_index"), true, true);
           scheduleReportPoll(loadNight);
           return;
         }
-        let cached = !response;
-        if (response?.status === 200) {
-          reportSummary = await response.json();
-          reportSummaryEtag = response.headers.get("ETag") || "";
-          void writeReportCache([{key: "summary", value: {
-            etag: reportSummaryEtag, body: reportSummary,
-          }, bytes: JSON.stringify(reportSummary).length * 2}]);
-        } else if (response && response.status !== 304) {
-          const text = await response.text();
-          const error = AirCANnect.http.responseError(text, response.status);
-          if (error === "storage_unavailable") {
-            throw i18n.failure("report.sd_unmounted");
-          }
-          cached = response.status === 503 && error === "storage_usb";
-          if (!cached) throw i18n.failure(error);
-        }
-        if (!reportSummary) throw i18n.failure("report.index_unavailable");
+        if (reportCurrentNightId && reportCurrentNightId !== body.nights[0]?.id) resetReportData();
+        reportSummary = body;
+        const id = selectedReportNight()?.id;
+        if (reportTrendEnd !== id) reportTrendByDay.clear();
+        if (document.getElementById("reportCalPop")?.classList.contains("open")) loadReportCalendar();
         if (initialSnapshot && !cached) {
           const latest = AirCANnect.snapshots.read("report");
           if (latest.serial !== initialSnapshot.serial && latest.data?.oximetry_revision &&
@@ -4949,12 +5353,17 @@
           "reportMsg", i18n.message("report.browser_copy"), true, true);
 
         renderReportSummary();
-        if (!reportNightsNewestFirst().length) {
+        const open = reportIndexNeedsNight;
+        reportIndexNeedsNight = false;
+        if (!selectedReportNight()) {
           AirCANnect.ui.message("reportMsg", i18n.message("report.no_nights"), true);
           return;
         }
-        if (loadNight) await loadSelectedReportNight();
+        if (reportViewMode === "night" && (refreshTrend || reportTrendEnd !== id)) void loadReportTrend(id);
+        if (open) await loadSelectedReportNight();
       } catch (error) {
+        if (request !== reportIndexRequest) return;
+        reportIndexNeedsNight = false;
         AirCANnect.ui.message("reportMsg", i18n.error(error), false, true);
       }
     }
@@ -4987,6 +5396,17 @@
       }
     }
 
+    function retryFailedReportCharts(keys) {
+      const token = reportLoadToken;
+      const failed = keys.filter(key => reportBaseChartFailures.has(key));
+      void runReportFetchJobs(failed.map(key => () =>
+        token === reportLoadToken && ensureSignalStoreChartLoaded(key, false)), 4);
+
+      const detail = keys.filter(key => reportRangeView?.failedCharts.has(key));
+      if (reportZoom && detail.length)
+        ensureSignalStoreRangeLoaded(reportZoom.start, reportZoom.end, detail);
+    }
+
     function handleReportCompletion(data) {
       if (!data) return;
       const active = AirCANnect.pages.isActive("report");
@@ -5003,7 +5423,7 @@
         const night = selectedReportNight();
         const token = reportLoadToken;
         const files = night && JSON.stringify(nightOximetryFiles(night));
-        void loadReportSummary(false).then(() => {
+        void loadReportSummary(false, false).then(() => {
           if (token !== reportLoadToken || reportViewMode !== "night" || !AirCANnect.pages.isActive("report")) return;
           const next = selectedReportNight();
           if (night?.id !== next?.id || (next && files !== JSON.stringify(nightOximetryFiles(next))))
@@ -5038,10 +5458,12 @@
         reportResultClientCache.get(
           "/api/report/result?night=" + encodeURIComponent(nightId))?.decoded;
       const generation = Number(data.generation) || 0;
-      if (cached && generation &&
-          (cached.generation > generation ||
-           (cached.generation === generation && data.source_revision &&
-            cached.source_revision === String(data.source_revision)))) {
+      if (cached && generation && cached.generation > generation) return;
+      if (cached && generation && cached.generation === generation && data.source_revision &&
+          cached.source_revision === String(data.source_revision)) {
+        if (active && current && nightId === selectedNightId && reportViewMode === "night") {
+          retryFailedReportCharts(signalStoreExpandedChartKeys());
+        }
         return;
       }
 
@@ -5058,7 +5480,8 @@
       if (reload) loadSelectedReportNight(current && !!reportResult);
       if (active) {
         loadReportSummary(false).then(() => {
-          if (!reload && !reportResult && selectedReportNight()?.id === nightId) {
+          if (!reload && !reportResult && AirCANnect.pages.isActive("report") &&
+              selectedReportNight()?.id === nightId) {
             loadSelectedReportNight();
           }
         });
@@ -5074,16 +5497,19 @@
     });
 
     AirCANnect.events.subscribe("report", handleReportCompletion);
+    AirCANnect.actions.register("report.retry-chart", (_event, element) =>
+      retryFailedReportCharts([element.dataset.chart]));
     AirCANnect.actions.register("report.view", (_event, element) => {
       const mode = element.dataset.value;
       if (mode === reportViewMode || !["night", "period"].includes(mode)) return;
       cancelReportRequests();
       reportViewMode = mode;
-      reportPeriodEnd = selectedReportNight()?.id || reportPeriodEnd;
+      const night = selectedReportNight();
+      reportPeriodEnd = (mode === "period" && night?.oximetryOnly ? reportSummary?.latest_cpap : night?.id) || reportPeriodEnd;
       if (reportPeriodResult?.end !== reportPeriodEnd) reportPeriodResult = null;
       renderReportSummary();
       if (mode === "period") loadReportPeriod(true);
-      else loadSelectedReportNight();
+      else loadReportSummary(true);
     });
     AirCANnect.actions.register("report.period-days", (_event, element) => {
       const days = Number(element.dataset.value);
@@ -5099,7 +5525,14 @@
       const scope = element.dataset.value;
       if (!["night", "sessions"].includes(scope) || scope === reportSummaryScope) return;
       cancelReportPeriodRequest();
-      reportSummaryScope = scope;
+      reportSavedScope = scope;
+      try {
+        const key = REPORT_SCOPE_KEY + reportCurrentNightId;
+        if (scope === "sessions") localStorage.setItem(key, scope);
+        else localStorage.removeItem(key);
+      } catch (_) {
+        AirCANnect.ui.message("reportMsg", i18n.message("report.preferences_failed"), false);
+      }
       reportSelectionResult = null;
       renderReportSummary();
       renderReportCharts();
@@ -5111,10 +5544,20 @@
       oximetryController?.abort();
       const controller = new AbortController();
       oximetryController = controller;
+      const previousHiddenCount = reportHiddenSessions.size;
       oximetryPreference.set(night.id, element.value);
       try {
         await selectOximetrySource(night, reportLoadToken, controller.signal, element.value);
-        if (!controller.signal.aborted) { renderReportSummary(); renderReportCharts(); }
+        if (!controller.signal.aborted) {
+          renderReportSummary();
+          renderReportCharts();
+          if (reportSummaryScope === "sessions" && previousHiddenCount !== reportHiddenSessions.size) {
+            cancelReportPeriodRequest();
+            reportSelectionResult = null;
+            renderReportSummary();
+            loadReportPeriod();
+          }
+        }
       } catch (error) {
         if (!controller.signal.aborted) AirCANnect.ui.message("reportMsg", i18n.error(error), false, true);
       }
@@ -5124,13 +5567,13 @@
       if (step !== -1 && step !== 1) return;
       cancelReportPeriodRequest();
       const end = reportDayOffset(reportPeriodEnd, step * reportPeriodDays);
-      const latest = reportNightsNewestFirst()[0]?.id;
+      const latest = reportSummary?.latest_cpap;
       reportPeriodEnd = latest && end > latest ? latest : end;
       reportPeriodResult = null;
       renderReportSummary();
       loadReportPeriod(true);
     });
-    AirCANnect.actions.register("report.period-night", (_event, element) => {
+    AirCANnect.actions.register("report.open-night", (_event, element) => {
       cancelReportRequests();
       reportViewMode = "night";
       pickReportNight(element.dataset.value);
@@ -5171,6 +5614,7 @@
       resetReportChartPreferences());
     AirCANnect.pages.onLoad("report", (refresh) => {
       ensureReportChartPreferences().then(() => {
+        if (!AirCANnect.pages.isActive("report")) return;
         if (refresh) {
           refreshReportSummary(true);
         } else {
@@ -5179,7 +5623,15 @@
         }
       });
     });
-    AirCANnect.pages.onLeave("report", () => cancelReportRequests());
+    AirCANnect.pages.onLeave("report", () => {
+      cancelReportRequests();
+      ++reportIndexRequest;
+      ++reportCalendarRequest;
+      ++reportTrendRequest;
+      clearTimeout(reportPollTimer);
+      reportPollTimer = null;
+      AirCANnect.ui.clearMessage("reportMsg");
+    });
     window.addEventListener("resize", () => scheduleReportDraw());
     window.addEventListener("resize", renderReportHistory);
     window.addEventListener("resize", renderReportPeriodCharts);
@@ -5202,14 +5654,29 @@
     let reportLoadToken = 0;
     let reportLoadAbortController = null;
     let reportNightWaiting = null;
-    let reportSummaryEtag = "";
+    let reportIndexRequest = 0;
+    let reportIndexNeedsNight = false;
+    let reportTrendByDay = new Map();
+    let reportTrendEnd = "";
+    let reportTrendRequest = 0;
+    let reportCalendarPage = null;
+    let reportCalendarRequest = 0;
+    let reportCalendarRenderKey = "";
     let reportCacheOpening = null;
     let reportOffline = false;
     let reportResult = null;
     const reportResultClientCache = new Map();
     let reportSeries = {};
     let reportEvents = [];
-    const reportHiddenSessions = new Set();
+    let reportHiddenSessions = new Set();
+    let reportSessionTrend = null;
+    const REPORT_HIDDEN_KEY = "aircannect.report.hiddenSessions.v1.";
+    let reportSessionPreferenceKey = "";
+    const REPORT_SCOPE_KEY = "aircannect.report.summaryScope.v1.";
+    let reportSavedScope = "night";
+    let reportSavedHiddenStarts = new Set();
+    let reportSelectedOxi = new Set();
+    let reportHiddenOxi = new Set();
     let reportDrawItems = [];
     let reportDrawPending = false;
     let reportDrawRetryCount = 0;
@@ -5227,6 +5694,7 @@
     let reportHandledNightTicket = 0;
     let reportRequestedOximetryRevision = "";
     const reportSignalBlockCache = new Map();
+    const reportPendingBlocks = new Map();
     const reportEventClientCache = new Map();
     let reportRangeView = null;
     let reportRangeToken = 0;
@@ -5246,6 +5714,8 @@
     const REPORT_RESULT_CLIENT_CACHE_MAX = 8;
     const REPORT_CACHE_MAX_BYTES = 128 * 1024 * 1024;
     const REPORT_CACHE_MAX_ENTRIES = 16384;
+    const REPORT_PAGE_CACHE_MAX_BYTES = 4 * 1024 * 1024;
+    const REPORT_PAGE_CACHE_MAX_ENTRIES = 256;
     const REPORT_MIN_ZOOM_MS = 1000;
     const REPORT_TICK_CHAR_PX = 6.3;  // 10px monospace SVG labels.
     const REPORT_RANGE_DRAG_PX = 3;

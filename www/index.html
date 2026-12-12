@@ -49,6 +49,26 @@
     </form>
   </dialog>
 
+  <dialog class="release-notes-dialog ota-key-dialog" id="resmedOtaKeyDialog"
+          aria-labelledby="resmedOtaKeyTitle">
+    <header><h2 id="resmedOtaKeyTitle" data-i18n="ota.key_ready"></h2></header>
+    <div class="release-notes-content">
+      <label for="resmedOtaKeyValue" data-i18n="config.field.as11_ota_key.label"></label>
+      <textarea id="resmedOtaKeyValue" readonly rows="3" spellcheck="false"></textarea>
+      <div class="btns">
+        <button class="btn" data-action="resmed.key-copy" data-i18n="ota.key_copy"></button>
+      </div>
+      <p id="resmedOtaKeyQuestion"></p>
+      <div class="msg" id="resmedOtaKeyMsg" role="status"></div>
+    </div>
+    <div class="btns">
+      <button class="btn" id="resmedOtaKeyCloseBtn"
+              data-action="resmed.key-close" data-i18n="ota.key_close"></button>
+      <button class="btn primary" id="resmedOtaKeySaveBtn"
+              data-action="resmed.key-save" data-i18n="ota.key_save"></button>
+    </div>
+  </dialog>
+
   <dialog class="report-charts-dialog" id="reportChartsDialog"
           aria-labelledby="reportChartsDialogTitle">
     <header>
@@ -126,68 +146,59 @@
 
       <div class="content">
         <section class="pane active" id="p-dash">
-          <div class="grid">
+          <div class="grid dashboard-cards">
             <div class="card">
-              <div class="card-head">
+              <button type="button" class="card-head dashboard-toggle" data-action="dashboard.toggle-card"
+                      aria-controls="dashDeviceDetails" aria-expanded="false">
                 <span class="label" data-i18n="ui.device"></span>
                 <span class="badge" id="therapyBadge"><span id="therapyState" data-i18n="ui.unknown"></span><span id="therapyElapsed" hidden></span></span>
-              </div>
+              </button>
               <div class="headline" id="productName">--</div>
-              <div class="row">
-                <label data-i18n="ui.serial"></label>
-                <span class="value" id="serial">--</span>
-              </div>
-              <div class="row">
-                <label data-i18n="ui.firmware"></label>
-                <span class="value" id="firmware">--</span>
-              </div>
-              <div class="row">
-                <label data-i18n="ui.connection"></label>
-                <div class="connection-control">
-                  <span class="value" id="as11Connection">--</span>
-                  <button class="btn" id="as11ConnectButton" hidden
-                          data-action="as11.connect-dashboard"
-                          title="Connect to the paired AirSense" data-i18n-title="ui.connect.to.the.paired.airsense" data-i18n="ui.connect"></button>
-                  <button class="btn" id="as11PairButton" hidden
-                          data-action="as11.pair-dashboard" data-i18n="ui.pair"></button>
-                </div>
-              </div>
-              <div class="row">
-                <label data-i18n="ui.profile"></label>
-                <span class="value" id="profile">--</span>
-              </div>
-              <div class="row">
-                <label data-i18n="ui.motor.hours"></label>
-                <span class="value" id="motorHours">--</span>
-              </div>
               <div class="btns device-actions">
                 <button class="btn" id="therapyStart" data-action="therapy.command" data-value="start" data-i18n="ui.therapy"></button>
                 <button class="btn" id="therapyStop" data-action="therapy.command" data-value="stop" data-i18n="ui.standby"></button>
                 <button class="btn" id="warmupStart" hidden data-action="therapy.command" data-value="warmup" data-i18n="ui.warm.up"></button>
               </div>
               <div class="msg" id="warmupMsg" role="status" hidden></div>
+              <div id="dashDeviceDetails" hidden>
+                <div class="row">
+                  <label data-i18n="ui.serial"></label>
+                  <span class="value" id="serial">--</span>
+                </div>
+                <div class="row">
+                  <label data-i18n="ui.firmware"></label>
+                  <span class="value" id="firmware">--</span>
+                </div>
+                <div class="row">
+                  <label data-i18n="ui.connection"></label>
+                  <div class="connection-control">
+                    <span class="value" id="as11Connection">--</span>
+                    <button class="btn" id="as11ConnectButton" hidden
+                            data-action="as11.connect-dashboard"
+                            title="Connect to the paired AirSense" data-i18n-title="ui.connect.to.the.paired.airsense" data-i18n="ui.connect"></button>
+                    <button class="btn" id="as11PairButton" hidden
+                            data-action="as11.pair-dashboard" data-i18n="ui.pair"></button>
+                  </div>
+                </div>
+                <div class="row">
+                  <label data-i18n="ui.profile"></label>
+                  <span class="value" id="profile">--</span>
+                </div>
+                <div class="row">
+                  <label data-i18n="ui.motor.hours"></label>
+                  <span class="value" id="motorHours">--</span>
+                </div>
+              </div>
             </div>
 
             <div class="card">
-              <div class="card-head">
+              <button type="button" class="card-head dashboard-toggle" data-action="dashboard.toggle-card"
+                      aria-controls="dashSystemDetails" aria-expanded="false">
                 <span class="label" data-i18n="ui.system"></span>
-              </div>
+              </button>
               <div class="row">
                 <label data-i18n="ui.time"></label>
                 <span class="value" id="espTime">--</span>
-              </div>
-              <div class="row">
-                <label>ResMed</label>
-                <span class="value" id="deviceTime">--</span>
-              </div>
-              <div class="row">
-                <label data-i18n="ui.time.sync"></label>
-                <span class="value" id="timeSync">--</span>
-              </div>
-              <div class="btns">
-                <button class="btn" data-action="time.command" data-value="ntp_sync">NTP</button>
-                <button id="timeToResmed" class="btn" data-action="time.command" data-value="sync_to_resmed" data-i18n="ui.to.resmed"></button>
-                <button class="btn" data-action="time.command" data-value="sync_from_resmed" data-i18n="ui.from.resmed"></button>
               </div>
               <div class="row">
                 <label data-i18n="ui.storage"></label>
@@ -196,15 +207,31 @@
               <div class="storage-meter">
                 <div class="storage-meter-fill" id="storageMeter"></div>
               </div>
-              <div class="msg" id="timeMsg"></div>
               <ul id="systemIssues" class="system-issues" aria-live="polite" hidden></ul>
+              <div id="dashSystemDetails" hidden>
+                <div class="row">
+                  <label>ResMed</label>
+                  <span class="value" id="deviceTime">--</span>
+                </div>
+                <div class="row">
+                  <label data-i18n="ui.time.sync"></label>
+                  <span class="value" id="timeSync">--</span>
+                </div>
+                <div class="btns">
+                  <button class="btn" data-action="time.command" data-value="ntp_sync">NTP</button>
+                  <button id="timeToResmed" class="btn" data-action="time.command" data-value="sync_to_resmed" data-i18n="ui.to.resmed"></button>
+                  <button class="btn" data-action="time.command" data-value="sync_from_resmed" data-i18n="ui.from.resmed"></button>
+                </div>
+                <div class="msg" id="timeMsg"></div>
+              </div>
             </div>
 
             <div class="card">
-              <div class="card-head">
+              <button type="button" class="card-head dashboard-toggle" data-action="dashboard.toggle-card"
+                      aria-controls="dashOximetryDetails" aria-expanded="false">
                 <span class="label" data-i18n="ui.oximetry"></span>
                 <span class="badge" id="oxiBadge" data-i18n="ui.off"></span>
-              </div>
+              </button>
               <div class="metric-grid">
                 <div class="metric">
                   <span>
@@ -228,17 +255,19 @@
                   <small>Pulse</small>
                 </div>
               </div>
-              <div class="row">
-                <label data-i18n="ui.source"></label>
-                <span class="value" id="oxiSource">--</span>
-              </div>
-              <div class="row">
-                <label>AirSense</label>
-                <span class="value" id="oxiAs11">--</span>
-              </div>
-              <div class="row">
-                <label data-i18n="ui.advertising"></label>
-                <span class="value" id="oxiAdvertise">--</span>
+              <div id="dashOximetryDetails" hidden>
+                <div class="row">
+                  <label data-i18n="ui.source"></label>
+                  <span class="value" id="oxiSource">--</span>
+                </div>
+                <div class="row">
+                  <label>AirSense</label>
+                  <span class="value" id="oxiAs11">--</span>
+                </div>
+                <div class="row">
+                  <label data-i18n="ui.advertising"></label>
+                  <span class="value" id="oxiAdvertise">--</span>
+                </div>
               </div>
             </div>
           </div>
@@ -384,6 +413,7 @@
                 <button type="button" data-action="report.scope" data-value="sessions" aria-pressed="false" data-i18n="ui.selected.sessions"></button>
               </div>
             </div>
+            <div id="reportOximetryPartial" role="status" hidden data-i18n="report.oximetry_partial"></div>
             <div class="report-metrics" id="reportMetricTiles"></div>
             <div class="report-event-strip"><span data-i18n="ui.events"></span>
               <div class="report-events" id="reportEventCounts"></div></div>
@@ -392,7 +422,7 @@
                 <span id="reportHistoryValue" aria-live="polite"></span>
                 <button type="button" class="btn" data-action="report.close-history"
                         aria-label="Close history" title="Close history" data-i18n-title="ui.close.history" data-i18n-aria-label="ui.close.history">&times;</button></div>
-              <svg id="reportHistoryPlot" role="img" aria-label="Nightly history" data-i18n-aria-label="ui.nightly.history"></svg>
+              <svg id="reportHistoryPlot" role="group" aria-label="Nightly history" data-i18n-aria-label="ui.nightly.history"></svg>
             </div>
             <details class="report-details" id="reportStatistics">
               <summary><span data-i18n="ui.statistics"></span><span id="reportStatisticsScope" data-i18n="ui.full.night"></span></summary>
@@ -554,7 +584,15 @@
             </div>
             <div class="msg" id="storageUsbMsg"></div>
             <div class="storage-toolbar">
-              <div class="storage-path" id="storagePath">/</div>
+              <input class="storage-path" id="storagePath" value="/" spellcheck="false"
+                data-i18n-aria-label="storage.directory_path" data-enter-action="storage.go">
+              <button class="btn" data-action="storage.go" data-i18n="storage.go"></button>
+              <select data-change-action="storage.sort" data-i18n-aria-label="storage.sort">
+                <option value="name" data-i18n="storage.name_asc"></option>
+                <option value="name_desc" data-i18n="storage.name_desc"></option>
+                <option value="newest" data-i18n="storage.newest"></option>
+                <option value="oldest" data-i18n="storage.oldest"></option>
+              </select>
               <div class="btns" style="margin-top: 0">
                 <button class="btn" id="storageUpBtn" data-action="storage.up" data-i18n="ui.up"></button>
                 <button class="btn primary" id="storageUploadBtn" data-action="storage.upload-choose" data-i18n="ui.upload"></button>
@@ -752,12 +790,22 @@
               <span class="value" id="otaLatest">--</span>
             </div>
             <div class="btns">
+              <button class="btn" data-action="config.endpoint-toggle" data-value="ota"
+                      data-i18n="config.update_channel"></button>
               <button class="btn" id="otaCheckUpdate"
                       data-action="ota.check" data-i18n="ui.check.for.updates"></button>
               <button class="btn primary" id="otaInstallUpdate" hidden
                       data-action="ota.install-update" data-i18n="ui.install.update"></button>
               <button class="btn" id="otaReleaseNotes" hidden
                       data-action="ota.release-notes" data-i18n="ui.release.notes"></button>
+            </div>
+            <div class="endpoint-config" id="otaChannelConfig" hidden>
+              <div id="otaChannelFields"></div>
+              <div class="btns">
+                <button class="btn primary" id="otaChannelSave" data-action="config.endpoint-save" data-value="ota" data-i18n="ui.save"></button>
+                <button class="btn" data-action="config.endpoint-cancel" data-value="ota" data-i18n="ui.cancel"></button>
+              </div>
+              <div class="msg" id="otaChannelMsg"></div>
             </div>
             <div class="msg" id="otaUpdateMsg"></div>
             <div class="section-title" data-i18n="ui.install.firmware"></div>
@@ -816,6 +864,15 @@
                 <option value="FGCB" data-i18n="ui.full.flash.fgbl.conf.appl"></option>
               </select>
             </div>
+            <div class="section-title" data-i18n="ui.patched.bootloader"></div>
+            <div class="btns">
+              <button class="btn" id="resmedOtaDumpBtn"
+                      data-action="resmed.dump" data-i18n="ui.dump.firmware"></button>
+              <button class="btn" id="resmedOtaKeyReadBtn"
+                      data-action="resmed.key-read" data-i18n="ota.key_read"></button>
+              <button class="btn danger" id="resmedOtaDumpConfirmBtn"
+                      hidden data-action="resmed.dump-confirm" data-i18n="ui.install.patched.bootloader.and.retry"></button>
+            </div>
             <div class="section-title" data-i18n="ui.firmware.repository"></div>
             <div class="storage-toolbar">
               <span class="storage-path" id="resmedRepositoryPath">
@@ -824,12 +881,8 @@
               <div class="btns">
                 <button class="btn primary" id="resmedRepositoryAddBtn"
                         data-action="resmed.repository-choose" data-i18n="ui.add"></button>
-                <button class="btn" id="resmedOtaDumpBtn"
-                        data-action="resmed.dump" data-i18n="ui.dump.current"></button>
                 <button class="btn" id="resmedRepositoryRefreshBtn"
                         data-action="resmed.repository-refresh" data-i18n="ui.refresh"></button>
-                <button class="btn danger" id="resmedOtaDumpConfirmBtn"
-                        hidden data-action="resmed.dump-confirm" data-i18n="ui.install.patched.bootloader.and.retry"></button>
               </div>
               <input id="resmedRepositoryInput" type="file" multiple hidden
                      accept=".abc,.bin,.img"
@@ -875,6 +928,16 @@
         <section class="pane" id="p-config">
           <div class="card" data-backup-kind="config">
             <h3 data-i18n="ui.device.config"></h3>
+            <div class="config-search">
+              <label id="configSearchLabel" for="configSearch" data-i18n="config.search.label"></label>
+              <input id="configSearch" type="search" role="combobox" autocomplete="off"
+                     aria-autocomplete="list" aria-expanded="false" aria-controls="configSearchResults"
+                     data-i18n-placeholder="config.search.hint" data-input-action="config.search">
+              <div id="configSearchPopup" hidden>
+                <div id="configSearchResults" role="listbox" aria-labelledby="configSearchLabel"></div>
+                <div id="configSearchEmpty" role="status" hidden data-i18n="config.search.empty"></div>
+              </div>
+            </div>
             <div id="configFields"></div>
             <div class="btns" data-backup-toolbar>
               <button class="btn primary" data-action="config.save" data-i18n="ui.save"></button>

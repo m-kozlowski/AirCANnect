@@ -1,0 +1,45 @@
+--- a/vfs_api.cpp
++++ b/vfs_api.cpp
+@@ -12,6 +12,7 @@
+ // limitations under the License.
+ 
+ #include "vfs_api.h"
++#include "board_storage.h"
+ #include <errno.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -236,6 +237,34 @@
+     return;
+   }
+ 
++#if AC_STORAGE_SDMMC_ENABLED || AC_STORAGE_SPI_SD_ENABLED
++  if (mode && !strcmp(mode, "r") && !strcmp(_fs->_mountpoint, AC_STORAGE_MOUNT_POINT)) {
++    _stat = {};
++    if (!strcmp(fpath, "/")) {
++      _d = opendir(temp);
++      _isDirectory = _d != NULL;
++      free(temp);
++      return;
++    }
++
++    _f = fopen(temp, mode);
++    if (_f) {
++      if (fstat(fileno(_f), &_stat) != 0) {
++        const int error = errno;
++        fclose(_f);
++        _f = NULL;
++        errno = error;
++      } else if (_stat.st_blksize == 0) {
++        setvbuf(_f, NULL, _IOFBF, DEFAULT_FILE_BUFFER_SIZE);
++      }
++    } else if (errno == ENOENT || errno == EISDIR || errno == EACCES) {
++      _d = opendir(temp);
++      _isDirectory = _d != NULL;
++    }
++    free(temp);
++    return;
++  }
++#endif
+   // For read mode, check if file exists first to determine type
+   if (!mode || mode[0] == 'r') {
+     if (!stat(temp, &_stat)) {

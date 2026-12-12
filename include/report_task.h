@@ -6,7 +6,6 @@
 #include <stdint.h>
 
 #include "board_report.h"
-#include "display_report_summary.h"
 #include "edf_session_metadata.h"
 #include "night_catalog_refresh_service.h"
 #include "night_catalog_store_service.h"
@@ -110,6 +109,14 @@ struct ReportTaskControlSnapshot {
     bool catalog_refresh_retryable = false;
 };
 
+// Optional receipt for a caller polling one page. Other requests cannot
+// overwrite its terminal error between console polls.
+struct ReportMonthRead {
+    using Signal = std::atomic<const char *>;
+    std::shared_ptr<Signal> signal;
+    const char *error = nullptr;
+};
+
 struct ReportTaskFailure {
     char operation[32] = {};
     SleepDayId sleep_day;
@@ -121,6 +128,9 @@ struct ReportTaskFailure {
 struct ReportTaskDiagnosticSnapshot {
     SummaryArchiveStatus summary_archive;
     uint32_t summary_archive_drops = 0;
+    uint32_t summary_archive_retries = 0;
+    uint32_t summary_permanent_drops = 0;
+    char summary_last_rejection[AC_STORAGE_ERROR_MAX] = {};
     ReportDateRepairStatus date_repair;
     ReportTaskWaitReason date_repair_wait_reason = ReportTaskWaitReason::None;
     uint32_t date_repair_request_generation = 0;
@@ -163,6 +173,7 @@ struct ReportTaskDiagnosticSnapshot {
     uint32_t catalog_files_seen = 0;
     uint32_t catalog_files_indexed = 0;
     uint32_t catalog_sessions = 0;
+    bool history_counts_known = false;
     uint32_t time_conflict_nights = 0;
     uint32_t unresolved_history_nights = 0;
     uint32_t summary_rejected_records = 0;
@@ -271,7 +282,7 @@ public:
                StorageStatusPort &status_port,
                StorageDeletePort *delete_port = nullptr,
                StoragePathPort *path_port = nullptr);
-    void set_storage_suspended(bool suspended);
+    void set_storage_suspended(bool suspended, bool returned_unchanged = false);
     bool storage_quiesced() const;
     bool storage_available() const;
     void notify_storage_completion();
@@ -294,6 +305,8 @@ public:
         std::shared_ptr<const ReportPeriodResult> *ready = nullptr,
         bool retry_failed = false);
     std::shared_ptr<const ReportPeriodResult> period_snapshot(ReportPeriodKey key) const;
+    // Requests fresh data; returns the last successful summary on this medium.
+    ReportCatalogSummary request_latest_summary();
     bool completion_snapshot(uint32_t &serial, ReportEngineCompletion &night) const;
     OperationAdmission publish_session_ended(
         uint32_t sessions_ended,
@@ -307,25 +320,36 @@ public:
         const ReportSourceChange &change);
     void publish_activity(const ActivitySnapshot &activity);
     void publish_capture_session(const EdfSessionMetadata &metadata);
-    bool publish_summary_observation(SummaryObservation observation);
+    // Null on admission, otherwise a stable diagnostic reason.
+    const char *publish_summary_observation(SummaryObservation observation);
 
     ReportTaskControlSnapshot control_snapshot() const;
+    bool fallback_cleanup_allowed() const;
     // Nonblocking reads; leave out unchanged if publication is busy.
     bool operational_snapshot(ReportTaskOperationalSnapshot &out) const;
     bool diagnostic_snapshot(ReportTaskDiagnosticSnapshot &out) const;
     ReportEngineCompletion last_completion() const;
-    std::shared_ptr<const NightCatalog> catalog_snapshot() const;
+    std::shared_ptr<const ReportCalendarDays> indexed_days_snapshot(bool request_if_missing = false) const;
+    // Returns the requested calendar month, including hidden nights. When
+    // pending is false a null result means the month has no indexed dates.
+    std::shared_ptr<const NightCatalog> month_snapshot(SleepDayId day, bool &pending,
+                                                     ReportMonthRead *read = nullptr) const;
     std::shared_ptr<const ReportCatalogJson> catalog_json_snapshot() const;
+    std::shared_ptr<const ReportSummaryPage> summary_page(SleepDayId day, ReportSummaryView view,
+                                                         bool &awaiting_month, bool accept_partial_oximetry = false) const;
     void request_oximetry_index();
-    std::shared_ptr<const ReportOximetryCatalog> oximetry_originals() const;
+    std::optional<ReportOximetryExportDay> oximetry_export_day(
+        std::string_view preference, std::string_view day, std::string_view after) const;
+    std::shared_ptr<const ReportOximetryDevices> oximetry_devices() const;
     // Register before begin() when another SD consumer needs the same clock mapping.
-    using OximetryCatalogConsumer = void (*)(std::shared_ptr<const ReportOximetryCatalog>);
-    void set_oximetry_catalog_consumer(OximetryCatalogConsumer consumer) {
+    using OximetryCsvConsumer = ReportOximetryArchive::CsvConsumer;
+    using FallbackCleanupRequest = void (*)(const ReportTask &);
+    void set_fallback_cleanup_request(FallbackCleanupRequest request) { fallback_cleanup_ = request; }
+    void set_oximetry_csv_consumer(OximetryCsvConsumer consumer) {
         oximetry_consumer_ = consumer;
     }
     std::shared_ptr<const ReportSignalStoreCatalog>
         store_catalog_snapshot() const;
-    DisplayReportSummary display_summary_snapshot() const;
     ReportMemoryUsage memory_usage() const;
 
     ReportNightQuery query_night(SleepDayId sleep_day) const;
@@ -348,15 +372,14 @@ private:
     static void task_entry(void *context);
     void run();
     bool step(uint32_t now_ms, size_t record_budget);
-    void publish_catalog(std::shared_ptr<const NightCatalog> catalog,
-                         uint32_t generation);
 
     // The task object is in internal RAM; the much larger Runtime lives in PSRAM.
     std::atomic<uint32_t> wake_inputs_{0};
     std::atomic<uint32_t> storage_revision_{0};
 
     Runtime *runtime_ = nullptr;
-    OximetryCatalogConsumer oximetry_consumer_ = nullptr;
+    OximetryCsvConsumer oximetry_consumer_ = nullptr;
+    FallbackCleanupRequest fallback_cleanup_ = nullptr;
 };
 
 }  // namespace aircannect

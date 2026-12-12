@@ -1,42 +1,14 @@
-#include "display_report_summary.h"
-
-#include <stdio.h>
+#include "report_catalog_summary.h"
 
 #include "night_catalog.h"
+#include "report_calendar_days.h"
 
 namespace aircannect {
 namespace {
 
-const NightCatalogRecord *latest_record(const NightCatalog &catalog) {
-    const NightCatalogRecord *latest = nullptr;
-    for (size_t i = 0; i < catalog.size(); ++i) {
-        const NightCatalogRecord *record = catalog.record(i);
-        if (!record || record->unresolved_history || !record->sleep_day.valid()) continue;
-        if (!latest || latest->sleep_day < record->sleep_day) {
-            latest = record;
-        }
-    }
-    return latest;
-}
-
-void format_date(SleepDayId sleep_day, char (&out)[11]) {
-    char compact[9] = {};
-    if (!sleep_day.format_yyyymmdd(compact, sizeof(compact))) return;
-
-    snprintf(out, sizeof(out), "%.4s-%.2s-%.2s",
-             compact, compact + 4, compact + 6);
-}
-
-}  // namespace
-
-DisplayReportSummary build_display_report_summary(
-    const NightCatalog &catalog) {
-    DisplayReportSummary out;
-    const NightCatalogRecord *latest = latest_record(catalog);
-    if (!latest) return out;
-
-    out.latest.valid = true;
-    format_date(latest->sleep_day, out.latest.date);
+void set_latest(ReportCatalogSummary &out, const NightCatalog &catalog,
+                const NightCatalogRecord *latest) {
+    out.latest.day = latest->sleep_day;
     out.latest.duration_valid =
         latest->metrics.has(NightCatalogMetric::DurationMinutes) ||
         latest->session_count > 0;
@@ -63,25 +35,29 @@ DisplayReportSummary build_display_report_summary(
         latest->metrics.has(NightCatalogMetric::Leak95);
     out.latest.leak_95_l_min = latest->metrics.leak_95_l_min;
 
-    const int32_t first_day = latest->sleep_day.epoch_days() - 29;
-    uint32_t duration_nights = 0;
-    double weighted_ahi = 0.0;
-    double weighted_rdi = 0.0;
-    uint32_t weighted_minutes = 0;
-    double weighted_pressure = 0.0;
-    uint32_t pressure_minutes = 0;
-    double weighted_pressure_95 = 0.0;
-    uint32_t pressure_95_minutes = 0;
-    double weighted_leak = 0.0;
-    uint32_t leak_minutes = 0;
-    double weighted_leak_95 = 0.0;
-    uint32_t leak_95_minutes = 0;
+}
+
+}  // namespace
+
+void ReportCatalogSummaryBuilder::begin(std::shared_ptr<const ReportCalendarDays> days, SleepDayId candidate) {
+    *this = {};
+    days_ = std::move(days);
+    next_ = candidate;
+}
+
+bool ReportCatalogSummaryBuilder::append(const NightCatalog &catalog) {
+    if (days_ && (!next_.valid() || !catalog.find(next_))) return false;
+    auto &out = summary_;
+
     for (size_t i = 0; i < catalog.size(); ++i) {
         const NightCatalogRecord *record = catalog.record(i);
-        if (!record || record->unresolved_history || !record->sleep_day.valid() ||
-            record->sleep_day.epoch_days() < first_day ||
-            latest->sleep_day < record->sleep_day) {
-            continue;
+        if (!record || !record->sleep_day.valid()) continue;
+        if (record->sleep_day.epoch_days() < first_day_) break;
+        if (record->unresolved_history) continue;
+
+        if (!out.latest.day.valid()) {
+            set_latest(out, catalog, record);
+            first_day_ = record->sleep_day.epoch_days() - 29;
         }
         if (record->session_count > 0) ++out.last_30_days.used_nights;
         const bool duration_valid =
@@ -131,6 +107,19 @@ DisplayReportSummary build_display_report_summary(
         }
     }
 
+    if (days_) {
+        // The year directory promised a resolved row in the starting month.
+        // Do not turn an inconsistent page into a search through older years.
+        if (!out.latest.day.valid()) return false;
+        const auto oldest = catalog.record(catalog.size() - 1)->sleep_day;
+        next_ = days_->nearest(oldest.epoch_days() - 1, false);
+        if (next_.epoch_days() < first_day_) next_ = {};
+    }
+    return true;
+}
+
+ReportCatalogSummary ReportCatalogSummaryBuilder::finish() const {
+    auto out = summary_;
     out.last_30_days.valid = out.last_30_days.used_nights > 0;
     if (duration_nights > 0 &&
         duration_nights == out.last_30_days.used_nights) {

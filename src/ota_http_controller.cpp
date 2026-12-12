@@ -140,6 +140,7 @@ void build_ota_json(JsonOut &json, const OtaStatusSnapshot &ota) {
     json_add_string(json, "release_target", AC_OTA_RELEASE_TARGET);
     json += ",\"upload_encodings\":[\"auto\",\"plain\",\"zlib\"]";
     json_add_bool(json, "url_update", true);
+    json_add_bool(json, "force_update", true);
     json_add_bool(json, "http_prepare_pending", ota.http_prepare_pending);
     json_add_bool(json, "http_prepared", ota.http_prepared);
     json_add_bool(json, "http_active", ota.http_active);
@@ -171,6 +172,7 @@ void build_ota_json(JsonOut &json, const OtaStatusSnapshot &ota) {
     json_add_int(json, "progress", ota.progress_percent);
     json_add_string(json, "method", ota.method.c_str());
     json_add_string(json, "encoding", ota.encoding.c_str());
+    json_add_string(json, "running_partition", ota.running_partition);
     json_add_string(json, "partition", ota.partition.c_str());
     json_add_string(json, "last_error", ota.last_error.c_str());
     json += '}';
@@ -195,6 +197,8 @@ void build_resmed_ota_json(JsonOut &json,
                   status.confirmation_required);
     json_add_bool(json, "recovery_available", status.recovery_available);
     json_add_bool(json, "can_available", status.can_available);
+    json_add_bool(json, "fgbl_service_reported", status.fgbl_service_reported);
+    json_add_int(json, "ota_key_result_id", status.ota_key_result_id);
     json_add_string(json, "prepare_state",
                     resmed_firmware_prepare_state_name(prepare.state));
     json_add_bool(json, "prepare_active", prepare.active());
@@ -246,7 +250,8 @@ void send_esp_status(AsyncWebServerRequest *request,
             return;
         }
 
-        request->onDisconnect([finished_installer]() {
+        request->onDisconnect([request, response, finished_installer]() {
+            if (request->getResponse() == response) response->log_close();
             finished_installer->http_response_closed();
         });
         request->send(response);
@@ -267,6 +272,12 @@ void send_resmed_status(AsyncWebServerRequest *request,
 }
 
 }  // namespace
+
+void OtaUploadResponse::log_close() const {
+    Log::logf(CAT_OTA, LOG_INFO, "HTTP upload response %s acked=%u written=%u\n",
+              _finished() && !_failed() ? "acknowledged" : "disconnected",
+              static_cast<unsigned>(_ackedLength), static_cast<unsigned>(_writtenLength));
+}
 
 bool OtaHttpController::begin(FirmwareInstaller &installer,
                               FirmwareUrlSource &url_source,
@@ -296,10 +307,24 @@ bool OtaHttpController::begin(FirmwareInstaller &installer,
 void OtaHttpController::register_routes(HttpRouteRegistry &server) {
     server.on(AsyncURIMatcher::exact("/api/ota"), HTTP_GET,
               [this](AsyncWebServerRequest *request) {
-        send_esp_status(request,
-                        collect_ota_status(*installer_, *url_source_,
-                                           *update_checker_),
-                        200);
+        const OtaStatusSnapshot status = collect_ota_status(
+            *installer_, *url_source_, *update_checker_);
+
+        if (request->hasArg("prepare_timeout_event")) {
+            size_t event = 0, state = 0;
+            if (http_size_arg(request, "prepare_timeout_event", 0, UINT32_MAX, event) &&
+                http_size_arg(request, "events_state", 2, 2, state)) {
+                Log::logf(CAT_OTA, LOG_WARN,
+                          "browser prepare timeout last_ota_event=%lu SSE=%s "
+                          "pending=%u prepared=%u error=%s\n",
+                          static_cast<unsigned long>(event),
+                          state == 1 ? "open" : state == 0 ? "connecting" : "closed",
+                          status.http_prepare_pending ? 1u : 0u, status.http_prepared ? 1u : 0u,
+                          status.last_error.c_str());
+            }
+        }
+
+        send_esp_status(request, status, 200);
     });
 
     server.on(AsyncURIMatcher::exact("/api/ota/check"), HTTP_POST,
@@ -381,10 +406,12 @@ void OtaHttpController::register_routes(HttpRouteRegistry &server) {
         }
 
         String url;
+        size_t force = 0;
         size_t image_size = 0;
         size_t wire_size = 0;
         OtaUploadEncoding encoding = OtaUploadEncoding::Auto;
-        if (!request_url_args(request, url, image_size, encoding,
+        if (!http_size_arg(request, "force", 0, 1, force) ||
+            !request_url_args(request, url, image_size, encoding,
                               wire_size)) {
             request->send(400, "application/json",
                           "{\"error\":\"invalid_url_args\"}");
@@ -392,7 +419,7 @@ void OtaHttpController::register_routes(HttpRouteRegistry &server) {
         }
 
         const bool ok = url_source_->request(url, encoding, image_size,
-                                             wire_size);
+                                             wire_size, force != 0);
         request_snapshot();
         const OtaStatusSnapshot status = collect_ota_status(
             *installer_, *url_source_, *update_checker_);
@@ -413,7 +440,9 @@ void OtaHttpController::register_routes(HttpRouteRegistry &server) {
         size_t image_size = 0;
         size_t wire_size = 0;
         OtaUploadEncoding encoding = OtaUploadEncoding::Auto;
-        if (!request_upload_args(request, image_size, encoding, wire_size)) {
+        size_t force = 0;
+        if (!http_size_arg(request, "force", 0, 1, force) ||
+            !request_upload_args(request, image_size, encoding, wire_size)) {
             request->send(400, "application/json",
                           "{\"error\":\"invalid_upload_args\"}");
             return;
@@ -421,7 +450,7 @@ void OtaHttpController::register_routes(HttpRouteRegistry &server) {
 
         const bool ok = installer_->request_prepare(
             image_size, encoding, wire_size,
-            FirmwareInstallSource::HttpUpload);
+            FirmwareInstallSource::HttpUpload, force != 0);
         request_snapshot();
         const OtaStatusSnapshot status = collect_ota_status(
             *installer_, *url_source_, *update_checker_);
@@ -568,6 +597,76 @@ void OtaHttpController::register_routes(HttpRouteRegistry &server) {
         },
         nullptr, http_request_body_handler);
 
+    server.on(
+        AsyncURIMatcher::exact("/api/resmed-ota/ota-key"), HTTP_POST,
+        [this](AsyncWebServerRequest *request) {
+            JsonDocument doc;
+            std::string body;
+            if (!http_parse_json_body(request, doc, body)) {
+                request->send(400, "application/json",
+                              "{\"ok\":false,\"error\":\"bad json\"}");
+                return;
+            }
+
+            if (!doc["action"].is<const char *>()) {
+                request->send(400, "application/json",
+                              "{\"ok\":false,\"error\":\"bad action\"}");
+                return;
+            }
+            const char *action = doc["action"].as<const char *>();
+            if (strcmp(action, "result") == 0) {
+                if (!doc["result_id"].is<uint32_t>()) {
+                    request->send(400, "application/json",
+                                  "{\"ok\":false,\"error\":\"bad result id\"}");
+                    return;
+                }
+
+                String key;
+                bool configured = false;
+                bool matches = false;
+                if (!resmed_ota_->take_ota_key(
+                        doc["result_id"].as<uint32_t>(), key,
+                        configured, matches)) {
+                    request->send(409, "application/json",
+                                  "{\"ok\":false,\"error\":\"ota_key_result_unavailable\"}");
+                    return;
+                }
+
+                String json = "{\"ok\":true";
+                json_add_string(json, "key", key.c_str());
+                json_add_bool(json, "configured", configured);
+                json_add_bool(json, "matches", matches);
+                json += '}';
+                auto *response = request->beginResponse(200, "application/json", json);
+                if (!response) {
+                    request->send(503, "application/json",
+                                  "{\"ok\":false,\"error\":\"response_alloc_failed\"}");
+                    return;
+                }
+
+                response->addHeader("Cache-Control", "no-store");
+                request->send(response);
+                request_resmed_snapshot();
+                return;
+            }
+            if (strcmp(action, "read") != 0) {
+                request->send(400, "application/json",
+                              "{\"ok\":false,\"error\":\"bad action\"}");
+                return;
+            }
+            if (resmed_ota_->active() || resmed_preparer_->active()) {
+                request->send(409, "application/json",
+                              "{\"ok\":false,\"error\":\"resmed_ota_active\"}");
+                return;
+            }
+
+            Command command;
+            command.kind = CommandKind::ResmedServiceRead;
+            command.flag = true;
+            send_queue_result(request, enqueue(std::move(command)));
+        },
+        nullptr, http_request_body_handler);
+
     server.on(AsyncURIMatcher::exact("/api/resmed-ota/dump"), HTTP_POST,
               [this](AsyncWebServerRequest *request) {
         if (resmed_ota_->active() || resmed_preparer_->active()) {
@@ -578,7 +677,7 @@ void OtaHttpController::register_routes(HttpRouteRegistry &server) {
         }
 
         Command command;
-        command.kind = CommandKind::ResmedDump;
+        command.kind = CommandKind::ResmedServiceRead;
         send_queue_result(request, enqueue(std::move(command)));
     });
 
@@ -787,6 +886,13 @@ void OtaHttpController::publish_snapshot_if_needed(bool force) {
         return;
     }
 
+    upload_ready_revision_ = status.http_prepared && status.method == "http"
+        ? snapshot_.revision() : 0;
+    if (upload_ready_revision_) {
+        Log::logf(CAT_OTA, LOG_INFO, "HTTP ready published rev=%lu\n",
+                  static_cast<unsigned long>(upload_ready_revision_));
+    }
+
     published_status_ = std::move(status);
     snapshot_initialized_ = true;
 }
@@ -860,15 +966,19 @@ void OtaHttpController::execute(Command &command) {
             }
             break;
 
-        case CommandKind::ResmedDump:
-            if (!resmed_ota_->request_firmware_dump()) {
+        case CommandKind::ResmedServiceRead: {
+            const bool accepted = command.flag
+                ? resmed_ota_->request_ota_key_read()
+                : resmed_ota_->request_firmware_dump();
+            if (!accepted) {
                 Log::logf(CAT_OTA, LOG_WARN,
-                          "[RESMED] firmware dump rejected\n");
+                          "[RESMED] service read rejected\n");
             }
             break;
+        }
 
         case CommandKind::ResmedDumpConfirm:
-            if (!resmed_ota_->confirm_dump_bootloader(
+            if (!resmed_ota_->confirm_service_bootloader(
                     String(command.confirmation.c_str()))) {
                 Log::logf(CAT_OTA, LOG_WARN,
                           "[RESMED] patched bootloader confirmation "

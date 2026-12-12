@@ -2,10 +2,11 @@
 
     const i18n = AirCANnect.i18n;
     let storagePath = "/";
+    let storageSort = "name";
     let storageOffset = 0;
     let storageLimit = 64;
     let storageNextOffset = null;
-    let storageListRequestSeq = 0;
+    let storageListController = null;
     let storageRefreshOnOpen = false;
     let storageOperationData = null;
     let storageUsbState = "local";
@@ -36,37 +37,16 @@
       return text || ("HTTP " + status);
     }
 
-    async function fetchStorageList(path, offset, limit, refresh) {
-      let forceRefresh = !!refresh;
-      const deadline = Date.now() + 30000;
-      while (Date.now() < deadline) {
-        const url = "/api/storage/list?path=" + encodeURIComponent(path) +
-          "&offset=" + encodeURIComponent(offset || 0) +
-          "&limit=" + encodeURIComponent(limit || 128) +
-          (forceRefresh ? "&refresh=1" : "");
-        forceRefresh = false;
+    async function fetchStorageList(path, offset, limit, refresh, signal) {
+      const url = "/api/storage/list?path=" + encodeURIComponent(path) +
+        "&sort=" + storageSort +
+        "&offset=" + encodeURIComponent(offset || 0) +
+        "&limit=" + encodeURIComponent(limit || 128) +
+        (refresh ? "&refresh=1" : "");
 
-        const response = await AirCANnect.http.request(url, {cache: "no-store"});
-        const text = await response.text();
-        if (response.status === 202) {
-          let retryMs = 750;
-          try {
-            const pending = JSON.parse(text);
-            const requestedRetry = Number(pending && pending.retry_ms);
-            if (Number.isFinite(requestedRetry)) {
-              retryMs = Math.min(5000, Math.max(250, requestedRetry));
-            }
-          } catch (_) {}
-          const remainingMs = Math.max(0, deadline - Date.now());
-          await AirCANnect.time.delay(Math.min(retryMs, remainingMs));
-          continue;
-        }
-        if (!response.ok) {
-          throw new Error(storageErrorText(text, response.status));
-        }
-        return JSON.parse(text);
-      }
-      throw new Error("list_prepare_timeout");
+      const response = await AirCANnect.http.request(url, {cache: "no-store", signal});
+      if (!response.ok) throw new Error(storageErrorText(await response.text(), response.status));
+      return response.json();
     }
 
     function storageParentPath(path) {
@@ -200,13 +180,17 @@
       storageSelectionUi();
     }
 
+    function openStoragePath(path) {
+      const directory = "/" + path.split("/").filter(Boolean).join("/");
+      const query = directory === "/" ? "" :
+        new URLSearchParams({path: directory}).toString().replaceAll("%2F", "/");
+      AirCANnect.pages.show("storage", query);
+    }
+
     function storageOpenEntry(entry) {
       if (!entry) return;
       if (entry.type === "dir") {
-        storagePath = entry.path || "/";
-        storageOffset = 0;
-        storageClearSelection();
-        loadStorageList(false);
+        openStoragePath(entry.path);
       } else if (entry.path) {
         storageDownload(entry.path);
       }
@@ -234,7 +218,7 @@
       storageSelectedNames.forEach((name) => {
         if (!visibleNames.has(name)) storageSelectedNames.delete(name);
       });
-      AirCANnect.ui.text("storagePath", storagePath);
+
       const upBtn = document.getElementById("storageUpBtn");
       const prevBtn = document.getElementById("storagePrevBtn");
       const nextBtn = document.getElementById("storageNextBtn");
@@ -330,7 +314,10 @@
 
     async function loadStorageList(reset) {
       if (storageUsbState !== "local") return;
-      const requestSeq = ++storageListRequestSeq;
+      storageListController?.abort();
+      const controller = new AbortController();
+      storageListController = controller;
+
       if (reset) {
         storageOffset = 0;
         storageClearSelection();
@@ -338,22 +325,21 @@
       storageSetBadge(i18n.message("ui.loading"), "warn");
       try {
         const data = await fetchStorageList(storagePath,
-          storageOffset, storageLimit, reset);
-        if (requestSeq !== storageListRequestSeq) return;
+          storageOffset, storageLimit, reset, controller.signal);
+        if (controller.signal.aborted) return;
         renderStorageList(data);
       } catch (error) {
-        if (requestSeq !== storageListRequestSeq) return;
+        if (controller.signal.aborted) return;
         storageSetBadge(i18n.message("status.unavailable"), "bad");
         AirCANnect.ui.message("storageMsg", i18n.error(error), false, true);
+      } finally {
+        if (storageListController === controller) storageListController = null;
       }
     }
 
     function storageUp() {
       if (storagePath === "/") return;
-      storagePath = storageParentPath(storagePath);
-      storageOffset = 0;
-      storageClearSelection();
-      loadStorageList(false);
+      openStoragePath(storageParentPath(storagePath));
     }
 
     function storagePrevPage() {
@@ -545,6 +531,10 @@
       const when = AirCANnect.format.modified(data.last_sync_epoch);
       if (!when && !seen) return "--";
       const parts = [when || i18n.message("storage.completed")];
+      if (data.rejected_days) {
+        const day = String(data.first_rejected_day).replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3");
+        parts.push(i18n.message("storage.rejected_days", {count: data.rejected_days, day}));
+      }
       if (failed) {
         parts.push(i18n.message("storage.failed_files", {count: failed}));
       } else if (uploaded) {
@@ -1084,7 +1074,6 @@
       }
       storageSelectionUi();
       if (previous !== "local" && storageUsbState === "local") {
-        storagePath = "/";
         if (AirCANnect.pages.isActive("storage")) loadStorageList(true);
       }
     }
@@ -1212,11 +1201,17 @@
 
     AirCANnect.actions.register("storage.up", () => storageUp());
     AirCANnect.actions.register("storage.open-path", (_event, element) => {
-      storagePath = element.dataset.path || "/";
+      storageRefreshOnOpen = true;
+      openStoragePath(element.dataset.path || "/");
+    });
+    AirCANnect.actions.register("storage.go", () => {
+      openStoragePath(document.getElementById("storagePath").value);
+    });
+    AirCANnect.actions.register("storage.sort", (_event, element) => {
+      storageSort = element.value;
       storageOffset = 0;
       storageClearSelection();
-      storageRefreshOnOpen = true;
-      AirCANnect.pages.show("storage");
+      loadStorageList(false);
     });
     AirCANnect.actions.register("storage.usb", () =>
       storageSetUsb(storageUsbState === "local"));
@@ -1247,7 +1242,18 @@
       loadSmbSyncStatus();
       loadSleepHqSyncStatus();
     });
+    AirCANnect.pages.onLeave("storage", () => storageListController?.abort());
     AirCANnect.pages.onLoad("storage", (refresh) => {
+      const path = new URLSearchParams(location.hash.split("?")[1]).get("path") || "/";
+      if (path !== storagePath) {
+        storagePath = path;
+        storageOffset = 0;
+        storageNextOffset = null;
+        storageEntries = [];
+        document.getElementById("storageList").replaceChildren();
+        storageClearSelection();
+      }
+      document.getElementById("storagePath").value = path;
       loadStorageList(refresh || storageRefreshOnOpen);
       storageRefreshOnOpen = false;
       loadSmbSyncStatus();

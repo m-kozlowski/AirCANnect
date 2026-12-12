@@ -120,6 +120,7 @@ void EdfStreamAssembler::set_current_records(
         SeriesBuffer buffer = series(schemas[i].series);
 
         if (records[i] > buffer.status->current_record) {
+            if (buffer.id == EdfSeriesId::Sa2) last_local_sa2_ = {};
             reset_record(buffer);
             buffer.status->current_record = records[i];
         } else if (shift_ms > 0 && record_has_samples(buffer)) {
@@ -253,8 +254,10 @@ EdfFramePrepareStatus EdfStreamAssembler::prepare_frame(
     return EdfFramePrepareStatus::Ready;
 }
 
-bool EdfStreamAssembler::end_session() {
+bool EdfStreamAssembler::end_session(int64_t end_epoch_ms) {
     if (frame_in_progress_) return false;
+    size_t budget = 1;
+    if (!complete_local_sa2_second(end_epoch_ms, budget)) return false;
     if (!flush_partial_records()) return false;
 
     status_.active = false;
@@ -324,6 +327,40 @@ EdfSa2IngestStatus EdfStreamAssembler::ingest_sa2_sample(
 
     const uint64_t relative_ms = static_cast<uint64_t>(
         sample.epoch_ms - status_.session_start_epoch_ms);
+
+    if (!complete_local_sa2_second(sample.epoch_ms, max_records_to_publish)) {
+        return EdfSa2IngestStatus::Deferred;
+    }
+
+    const auto result = store_local_sa2(sample, relative_ms, max_records_to_publish);
+    if (result == EdfSa2IngestStatus::Stored && sample.epoch_ms >= last_local_sa2_.epoch_ms &&
+        relative_ms / AC_EDF_RECORD_MS >= status_.for_series(EdfSeriesId::Sa2).current_record) {
+        last_local_sa2_ = sample;
+    }
+    return result;
+}
+
+bool EdfStreamAssembler::complete_local_sa2_second(int64_t through_ms, size_t &budget) {
+    if (!status_.active || !last_local_sa2_.valid ||
+        through_ms <= last_local_sa2_.epoch_ms) return true;
+
+    // Only the following second can still be fresh at its right edge.
+    static_assert(AC_OXIMETRY_SAMPLE_STALE_MS < 2 * AC_EDF_SA2_SAMPLE_MS);
+    const auto relative = uint64_t(last_local_sa2_.epoch_ms - status_.session_start_epoch_ms);
+    const auto age_at_end = 2 * AC_EDF_SA2_SAMPLE_MS - relative % AC_EDF_SA2_SAMPLE_MS;
+    if (age_at_end > AC_OXIMETRY_SAMPLE_STALE_MS ||
+        uint64_t(through_ms - last_local_sa2_.epoch_ms) < age_at_end) return true;
+
+    const auto next_start = relative + age_at_end - AC_EDF_SA2_SAMPLE_MS;
+    if (store_local_sa2(last_local_sa2_, next_start, budget) == EdfSa2IngestStatus::Deferred) {
+        return false;
+    }
+    last_local_sa2_.valid = false;
+    return true;
+}
+
+EdfSa2IngestStatus EdfStreamAssembler::store_local_sa2(
+    const EdfSa2Sample &sample, uint64_t relative_ms, size_t &budget) {
     const uint64_t record_index = relative_ms / AC_EDF_RECORD_MS;
     const uint32_t record_ms = static_cast<uint32_t>(
         relative_ms % AC_EDF_RECORD_MS);
@@ -337,7 +374,7 @@ EdfSa2IngestStatus EdfStreamAssembler::ingest_sa2_sample(
 
     if (!advance_sparse_to_record(buffer,
                                   static_cast<uint32_t>(record_index),
-                                  max_records_to_publish)) {
+                                  budget)) {
         return EdfSa2IngestStatus::Deferred;
     }
 
@@ -398,6 +435,7 @@ void EdfStreamAssembler::free_buffers() {
 }
 
 void EdfStreamAssembler::reset_session_counters() {
+    last_local_sa2_ = {};
     const bool buffers_ready = status_.buffers_ready;
     status_ = {};
     status_.buffers_ready = buffers_ready;
@@ -782,7 +820,7 @@ bool EdfStreamAssembler::advance_to_record(SeriesBuffer &series,
 bool EdfStreamAssembler::advance_sparse_to_record(
     SeriesBuffer &series,
     uint32_t new_record,
-    size_t publish_budget) {
+    size_t &publish_budget) {
     if (!series.status || new_record <= series.status->current_record) {
         return true;
     }
@@ -791,6 +829,7 @@ bool EdfStreamAssembler::advance_sparse_to_record(
         if (publish_budget == 0 || !publish_current_record(series)) {
             return false;
         }
+        --publish_budget;
     }
 
     reset_record(series);

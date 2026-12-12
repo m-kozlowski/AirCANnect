@@ -426,6 +426,9 @@ std::string normalize_value_for_def(const As11SettingDef &def,
         bool parsed = false;
         if (value.is<const char *>()) {
             parsed = parse_iso_seconds(value.as<const char *>(), numeric);
+            if (parsed && strcmp(def.key, "IRT") == 0) {
+                numeric *= 1000.0;
+            }
             if (!parsed) parsed = parse_number(value.as<const char *>(), numeric);
         } else if (json_is_number(value)) {
             numeric = value.as<double>();
@@ -487,17 +490,16 @@ bool json_literal_for_set(const As11SettingDef &def,
         if (field.kind != As11SettingsInputKind::Number) return false;
 
         if (setting_uses_iso_seconds(def)) {
+            const double seconds = strcmp(def.key, "IRT") == 0
+                ? field.number / 1000.0 : field.number;
+
             char iso_value[32];
-            snprintf(iso_value, sizeof(iso_value), "PT%gS", field.number);
+            snprintf(iso_value, sizeof(iso_value), "PT%gS", seconds);
             out = "\"";
             out += iso_value;
             out += "\"";
 
-            double seconds = 0;
-            if (parse_iso_seconds(iso_value, seconds)) {
-                pending_value = std::to_string(
-                    lround(seconds * def.scale_div));
-            }
+            pending_value = std::to_string(lround(field.number * def.scale_div));
         } else {
             out = field.text;
             if (def.scale_div > 1) {
@@ -715,6 +717,7 @@ void As11SettingsState::set_device_model(ResmedDeviceModel model) {
     if (!catalog_.set_device_model(model)) return;
 
     airbreak_present_ = false;
+    fgbl_service_reported_ = false;
     release_storage();
     pending_count_ = 0;
     last_write_status_.clear();
@@ -850,13 +853,19 @@ bool As11SettingsState::apply_settings_get_response(
     const ResmedDeviceProtocol *protocol = resmed_device_protocol(device_model());
     if (!protocol) return false;
 
-    airbreak_present_ = protocol->settings_extensions &&
-        !result[protocol->settings_extensions].as<JsonObjectConst>().isNull();
+    const JsonObjectConst info = protocol->settings_extensions
+        ? result[protocol->settings_extensions].as<JsonObjectConst>() : JsonObjectConst();
+    airbreak_present_ = !info.isNull();
+    fgbl_service_reported_ = false;
+    for (JsonVariantConst patch : info["patches"]["ok"].as<JsonArrayConst>()) {
+        if (patch == "fgbl-service") {
+            fgbl_service_reported_ = true;
+            break;
+        }
+    }
 
     bool catalog_changed = false;
-    if (protocol->settings_extensions && !catalog_.apply_airbreak_info(
-            result[protocol->settings_extensions].as<JsonObjectConst>(),
-            catalog_changed)) {
+    if (protocol->settings_extensions && !catalog_.apply_airbreak_info(info, catalog_changed)) {
         return false;
     }
     if (catalog_changed) {
@@ -1066,6 +1075,7 @@ bool As11SettingsState::expire_pending(uint32_t now_ms,
 
 void As11SettingsState::clear() {
     airbreak_present_ = false;
+    fgbl_service_reported_ = false;
 
     if (!values_) {
         pending_count_ = 0;

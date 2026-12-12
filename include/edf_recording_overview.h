@@ -32,14 +32,22 @@ public:
     const EdfRecordingOverviewSnapshot &snapshot() const { return snapshot_; }
 
 private:
-    enum class Phase : uint8_t { Idle, Root, SelectDay, Day };
+    enum class Phase : uint8_t { Idle, Root, Day, OlderDays };
 
     struct Session {
         char stamp[16] = {};
         uint64_t sizes[6] = {};
         uint8_t present = 0;
 
-        bool note_file(const char *path, uint64_t bytes);
+        bool note_file(const char *path, uint64_t bytes, char *selected_day = nullptr);
+    };
+
+    struct ScanResult final : StorageScanVisitor {
+        char day[9] = {};
+        Session session;
+        Phase phase;
+        explicit ScanResult(Phase phase) : phase(phase) {}
+        bool collect(const StorageScanEntryView &entry) noexcept override;
     };
 
     void request_refresh();
@@ -47,13 +55,10 @@ private:
     void fail(const char *error, uint32_t now_ms);
     bool discard_scan();
     bool request_scan(uint32_t now_ms);
-    void select_day();
-    void read_day();
 
     StorageScanPort &scan_;
     EdfRecordingOverviewSnapshot snapshot_;
     Session latest_;
-    Session candidate_;
 
     Phase phase_ = Phase::Root;
     bool mounted_ = false;
@@ -61,11 +66,8 @@ private:
     uint32_t retry_at_ms_ = 0;
     uint32_t generation_ = 0;
     OperationTicket ticket_;
-    std::shared_ptr<const StorageScanSnapshot> days_;
-    std::shared_ptr<const StorageScanSnapshot> files_;
-    size_t cursor_ = 0;
+    std::shared_ptr<ScanResult> result_;
     char day_[9] = {};
-    char next_day_[9] = {};
 };
 
 }  // namespace aircannect

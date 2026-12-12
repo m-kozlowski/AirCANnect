@@ -33,6 +33,10 @@ void handle_smb(Print &out, String rest, ExportCoordinator &exports) {
         out.print(status.pending ? "yes" : "no");
         out.print(" reason=");
         out.print(status.pending_reason[0] ? status.pending_reason : "--");
+        if (const char *reason = exports.reconcile_block_reason()) {
+            out.print(" verify_unavailable=");
+            out.print(reason);
+        }
         out.print(" endpoint=");
         out.print(status.endpoint_set ? "set" : "--");
         out.print(" user=");
@@ -68,11 +72,12 @@ void handle_smb(Print &out, String rest, ExportCoordinator &exports) {
     }
 
     if (rest == "verify" || rest == "check") {
+        const char *error = nullptr;
         const bool queued = exports.request(
-            {ExportEndpoint::Smb, ExportOperation::Reconcile, ExportReason::Manual});
+            {ExportEndpoint::Smb, ExportOperation::Reconcile, ExportReason::Manual}, &error);
 
         out.print("[SMB] verify ");
-        out.println(queued ? "queued" : "rejected");
+        out.println(queued ? "queued" : error ? error : "rejected");
         return;
     }
 
@@ -121,6 +126,10 @@ void handle_sleephq(Print &out,
         print_uint64(out, status.last_failure_epoch);
         out.print(" error=");
         out.print(status.last_error[0] ? status.last_error : "--");
+        out.print(" rejected_days=");
+        out.print(status.rejected_days);
+        out.print(" first_rejected_day=");
+        out.print(status.first_rejected_day);
         out.print(" import=");
         if (status.import_id) {
             out.print(static_cast<unsigned long>(status.import_id));

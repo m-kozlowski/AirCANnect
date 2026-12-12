@@ -187,8 +187,14 @@ struct NightCatalogRecord {
     uint16_t fallback_file_count = 0;
 
     uint8_t source_flags = 0;
+    bool local_source_available() const {
+        return source_flags & (NIGHT_CATALOG_SOURCE_EDF | NIGHT_CATALOG_SOURCE_SPOOL_FALLBACK |
+                               NIGHT_CATALOG_SOURCE_LOCAL_HISTORY);
+    }
     // Source tables are unloaded, not known to be absent.
     bool sources_external = false;
+    // Set by the monthly index reader, never taken from the v9 wire flags.
+    bool revision_sources = false;
     bool unresolved_history = false;
     uint64_t summary_identity = 0;
     int32_t timezone_offset_minutes = 0;
@@ -220,7 +226,8 @@ public:
     size_t unresolved_history_nights() const { return unresolved_history_nights_; }
 
     const NightCatalogRecord *record(size_t index) const;
-    const NightCatalogRecord *find(SleepDayId sleep_day) const;
+    const NightCatalogRecord *contiguous_records(size_t index, size_t &count) const;
+    const NightCatalogRecord *find(SleepDayId sleep_day, size_t *index = nullptr) const;
     const NightCatalogTimeRange *sessions(const NightCatalogRecord &record,
                                           size_t &count) const;
     const NightCatalogTimeRange *mask_windows(
@@ -254,7 +261,7 @@ private:
 
     void summarize();
     bool append_block(std::shared_ptr<const NightCatalog> block);
-    const NightCatalog *record_owner(SleepDayId day) const;
+    const NightCatalog *record_owner(SleepDayId day, size_t *first = nullptr) const;
     template <typename File>
     const NightCatalog *file_owner(const File &file) const;
 
@@ -296,6 +303,7 @@ private:
     friend class NightCatalogBuilder;
     friend class NightCatalogFileCodec;
     friend class NightCatalogFileDecoder;
+    friend class NightCatalogStoreService;
 };
 
 uint32_t night_catalog_duration_minutes(

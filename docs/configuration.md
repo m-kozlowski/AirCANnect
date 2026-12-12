@@ -11,17 +11,17 @@ Boolean values accept `on`/`off`, `yes`/`no`, `true`/`false`, `1`/`0`, and
 | --- | --- | --- | --- |
 | `onboard` | boolean | `off` on a fresh device | Mark the first-run wizard complete. Set it off or open `/wizard` to run setup again. |
 | `host` | Hostname, 1-63 alnum/hyphen chars, not starting or ending with hyphen | `aircannect` | Device hostname and SoftAP SSID prefix. |
-| `ui_language` | `auto`, `en`, `pl` | `auto` | WebUI language. Auto follows each browser's preferences; an explicit language applies to all browsers. Independent of the ResMed language. |
-| `edf_cap` | boolean | on when the build has SD storage | Enable AS11-style EDF capture on SD card. |
+| `ui_language` | `auto`, or a language tag | `auto` | WebUI language. Auto follows each browser's preferences; an explicit language applies to all browsers. Independent of the ResMed language. The Config tab and `config help ui_language` list the available languages. |
+| `edf_cap` | boolean | on when the build has SD storage | Enable ResMed-style EDF capture on SD card. |
 
 ## AS11 Connection
 
 | Key | Values | Default | Description |
 | --- | --- | --- | --- |
-| `as11_transport` | available build transports | CAN when present, otherwise BLE | Application RPC transport. Selection is explicit; there is no automatic failover. |
-| `as11_ble_addr` | Bluetooth address, or empty | empty | AS11 address learned during BLE pairing. Normally managed by the pairing flow. |
-| `as11_ble_id` | ASCII string, max 64 chars, or empty | empty | Client ID issued during BLE pairing. Normally managed by the pairing flow. |
-| `as11_ble_key` | 64 hexadecimal characters, or empty | empty | Secret master key issued during BLE pairing. Normally managed by the pairing flow. |
+| `as11_transport` | `can`, `ble` (as supported by the board) | CAN when present, otherwise Bluetooth | Connection to the ResMed device. Selection is explicit; there is no automatic failover. |
+| `as11_ble_addr` | Bluetooth address, or empty | empty | AS11 address learned during Bluetooth pairing. |
+| `as11_ble_id` | ASCII string, max 64 chars, or empty | empty | Client ID issued during Bluetooth pairing. |
+| `as11_ble_key` | 64 hexadecimal characters, or empty | empty | Secret master key issued during Bluetooth pairing. |
 | `as11_ota_key` | 64 hexadecimal characters, or empty | empty | Device-specific OTA authentication key. |
 | `psu_90w` | boolean, CAN builds only | `off` | Emulate 90 W AC power-supply identification over CAN. |
 
@@ -39,7 +39,7 @@ Boolean values accept `on`/`off`, `yes`/`no`, `true`/`false`, `1`/`0`, and
 | `wifi_ctry` | `01`, or two-letter ISO country code | `01` | Wi-Fi regulatory country. `01` is the worldwide-safe setting. |
 | `softap_mode` | `auto`, `forced` | `auto` | `auto` uses SoftAP as fallback/recovery. `forced` keeps SoftAP running alongside STA. |
 
-Roaming is implicit when more than one Wi-Fi profile exists.
+AirCANnect roams automatically when more than one profile is stored.
 
 ## Network Services
 
@@ -64,17 +64,19 @@ Empty `http_user` and `http_pass` mean open access for HTTP and telnet.
 
 | Key | Values | Default | Description |
 | --- | --- | --- | --- |
-| `update_url` | HTTP(S) URL, or empty | GitHub latest-release manifest | Release manifest checked for compatible AirCANnect firmware. Empty disables update checks. |
+| `update_url` | HTTP(S) URL, or empty | [Stable manifest](https://aircannect.empeka.pl/ota/aircannect-release.json) | Release manifest checked for compatible AirCANnect firmware. Empty disables update checks. |
 
-AirCANnect checks about one minute after IPv4 becomes available and then every
-six hours. Checks wait until the device is idle: no therapy, foreground report
-work, storage export, or firmware update may be active.
+AirCANnect checks shortly after connecting to the network and then every six
+hours, while the device is idle. Choose **Update channel** on the Update page
+to switch between stable and development builds. For provisioning, set
+`update_url` to `https://aircannect.empeka.pl/ota/dev/aircannect-release.json`.
+Switch back to the stable channel to receive the next newer stable version.
 
 ## Time
 
 | Key | Values | Default | Description |
 | --- | --- | --- | --- |
-| `tz` | POSIX timezone string, max 64 chars | `UTC` | Local timezone used for UI/CLI display. AS11 RPC time remains UTC. |
+| `tz` | POSIX timezone string, max 64 chars | `UTC` | Local timezone used for UI/CLI display. |
 | `resmed_time` | boolean | `off` | When NTP is synced and therapy is idle, push ESP time to the ResMed device. |
 
 ## Buttons
@@ -110,7 +112,7 @@ These keys are available on builds with a local display.
 | Key | Values | Default | Description |
 | --- | --- | --- | --- |
 | `display_orient` | `default`, `0`, `90`, `180`, `270` | `default` | Initial and fixed display orientation. |
-| `display_autorot` | boolean | on when a motion sensor is present | Adapt display orientation to stable device movement. Motion wake remains available when this is off. |
+| `display_autorot` | boolean | on when a motion sensor is present | Rotate the display with the device. Motion wake remains available when this is off. |
 | `display_timeout` | seconds `0` to `65535` | `0` | Backlight inactivity timeout; `0` disables automatic blanking. Local button gestures and detected movement restart the timer. |
 
 ## Oximetry
@@ -118,10 +120,10 @@ These keys are available on builds with a local display.
 | Key | Values | Default | Description |
 | --- | --- | --- | --- |
 | `oxi_en` | boolean | `on` | Enable oximetry input and recording. |
-| `oxi_udp` | UDP port `1` to `65535` | `8025` | UDP source port. Source format is AirBridge-compatible 7-byte packets. |
+| `oxi_udp` | UDP port `1` to `65535` | `8025` | UDP source port for [AirBridge-compatible packets](udp_oximetry.md). |
 | `oxi_adv` | `auto`, `manual` | `auto` | `auto` advertises to AirSense while a source is available. `manual` uses explicit `oxi advertise start` / `stop`. |
 
-Known BLE oximeters are stored separately and managed from the Web UI or
+Known Bluetooth oximeters are stored separately and managed from the Web UI or
 `oxi sensor` console commands, not from `config.txt`.
 
 ## Alerts
@@ -158,17 +160,14 @@ Known BLE oximeters are stored separately and managed from the Web UI or
 | `wg_dns` | IPv4 address, or empty | empty | `[Interface] DNS`, used while the peer is connected. Empty keeps the Wi-Fi network's DNS. |
 
 The Web UI's VPN section can import a wg-quick `.conf` file. It fills these
-fields in the browser for review; nothing is sent until Save. Only the first
+fields in the browser for review. Only the first
 IPv4 `DNS` server is kept; IPv6 addresses and routes, `MTU`, and hook commands
 are ignored. The WiFi page's profile list can also mark a network as home.
 
 The tunnel waits for NTP time before its first handshake. Once the peer
 answers, destinations in `wg_allowed` use the tunnel; other destinations use
-Wi-Fi. Local subnets and connections bound to an interface retain their routes,
-including with `0.0.0.0/0`. If the peer stops answering, the device falls back
-to the Wi-Fi gateway and retries with backoff. `/api/status` reports
-`vpn_state`, `vpn_default_route` (an active `/0` route), `vpn_handshake_age`,
-and `vpn_error`.
+Wi-Fi. The local network stays reachable, even with `0.0.0.0/0`. If the peer stops answering, the device falls back
+to the Wi-Fi gateway and retries with backoff.
 
 ## SleepHQ Sync
 
@@ -192,7 +191,7 @@ and `vpn_error`.
 | `file_log_en` | boolean | on when the build has SD storage | Enable persistent SD-card log files when storage is available. |
 | `log_general` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | General log category level. |
 | `log_can` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | CAN log category level. |
-| `log_ble` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | AS11 BLE transport log category level. |
+| `log_ble` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | AS11 Bluetooth connection log category level. |
 | `log_rpc` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | RPC log category level. |
 | `log_tcp` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | TCP bridge log category level. |
 | `log_cli` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | CLI log category level. |
@@ -206,10 +205,5 @@ and `vpn_error`.
 | `log_edf` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | EDF capture/report log category level. |
 | `log_config` | `ERROR`, `WARN`, `INFO`, `DEBUG` | `INFO` | Configuration log category level. |
 
-The management console also has a separate convenience command for interactive
-logging changes:
-
-```text
-log level LEVEL
-log level CATEGORY LEVEL
-```
+In the management console, `log level LEVEL` sets every category and
+`log level CATEGORY LEVEL` sets one.

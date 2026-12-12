@@ -1,4 +1,5 @@
 #include "console_commands.h"
+#include "console_commands_report.h"
 
 #include <string.h>
 
@@ -135,10 +136,13 @@ void print_report_stats(Print &out, const ReportTask &task) {
     out.print(static_cast<unsigned long>(status.catalog_files_seen));
     out.print(" sessions=");
     out.print(static_cast<unsigned long>(status.catalog_sessions));
-    out.print(" time_conflicts=");
-    out.print(static_cast<unsigned long>(status.time_conflict_nights));
-    out.print(" unresolved_history=");
-    out.print(static_cast<unsigned long>(status.unresolved_history_nights));
+    if (status.history_counts_known) {
+        out.printf(" time_conflicts=%lu unresolved_history=%lu",
+                   static_cast<unsigned long>(status.time_conflict_nights),
+                   static_cast<unsigned long>(status.unresolved_history_nights));
+    } else {
+        out.print(" time_conflicts=-- unresolved_history=--");
+    }
     out.print(" summary_rejected=");
     out.print(static_cast<unsigned long>(status.summary_rejected_records));
     out.print(" generation=");
@@ -152,7 +156,8 @@ void print_report_stats(Print &out, const ReportTask &task) {
     if (archive.from_ms) format_utc_iso8601_ms(archive.from_ms, from, sizeof(from));
 
     out.printf("[Summary archive] active=%s reason=%s from=%s segment=%lu sequence=%llu records=%u "
-               "new=%u changed=%u dropped=%lu recovery=%s error=%s\n",
+               "new=%u changed=%u damaged=%lu dropped=%lu permanent=%lu last_rejection=%s "
+               "blocked=%u last_block=%s retries=%lu recovery=%s error=%s\n",
                archive.active ? "yes" : "no",
                summary_fetch_reason_name(archive.reason), from,
                static_cast<unsigned long>(archive.segment),
@@ -160,7 +165,13 @@ void print_report_stats(Print &out, const ReportTask &task) {
                static_cast<unsigned>(archive.records),
                static_cast<unsigned>(archive.new_records),
                static_cast<unsigned>(archive.changed),
+               static_cast<unsigned long>(archive.damaged_records),
                static_cast<unsigned long>(status.summary_archive_drops),
+               static_cast<unsigned long>(status.summary_permanent_drops),
+               status.summary_last_rejection[0] ? status.summary_last_rejection : "--",
+               static_cast<unsigned>(archive.blocked_archives),
+               archive.last_block_reason ? archive.last_block_reason : "--",
+               static_cast<unsigned long>(status.summary_archive_retries),
                archive.recovery_reason[0] ? archive.recovery_reason : "--",
                archive.error[0] ? archive.error : "--");
 }
@@ -169,20 +180,6 @@ bool parse_report_sleep_day(String value, SleepDayId &sleep_day) {
     value.trim();
     return value.length() == 8 &&
            SleepDayId::from_yyyymmdd(value.c_str(), sleep_day);
-}
-
-const NightCatalogRecord *select_report_night(const NightCatalog &catalog,
-                                              const String &selector,
-                                              bool &valid_selector) {
-    valid_selector = true;
-    if (selector == "latest") return catalog.record(0);
-
-    SleepDayId sleep_day;
-    if (!parse_report_sleep_day(selector, sleep_day)) {
-        valid_selector = false;
-        return nullptr;
-    }
-    return catalog.find(sleep_day);
 }
 
 void print_report_night(Print &out,
@@ -199,34 +196,6 @@ void print_report_night(Print &out,
     out.print(static_cast<unsigned long>(night.session_count));
     out.print(" sources=0x");
     out.println(static_cast<unsigned>(night.source_flags), HEX);
-}
-
-void print_report_list(Print &out,
-                       const NightCatalog &catalog,
-                       const NightCatalogRecord *selected = nullptr) {
-    out.println("[REPORT list]");
-    if (selected) {
-        print_report_night(out, catalog, *selected);
-        return;
-    }
-    if (!catalog.size()) {
-        out.println("  no therapy nights indexed");
-        return;
-    }
-
-    for (size_t i = 0; i < catalog.size(); ++i) {
-        const NightCatalogRecord *night = catalog.record(i);
-        if (night) print_report_night(out, catalog, *night);
-    }
-}
-
-std::shared_ptr<const NightCatalog> report_catalog(
-    const ReportTask &task,
-    Print &out) {
-    const std::shared_ptr<const NightCatalog> catalog =
-        task.catalog_snapshot();
-    if (!catalog) out.println("[REPORT] night catalog unavailable");
-    return catalog;
 }
 
 }  // namespace
@@ -288,33 +257,35 @@ bool ReportConsoleCommands::execute(const String &command,
         print_report_status(out, report_);
         return true;
     }
-    if (rest == "list") {
-        const std::shared_ptr<const NightCatalog> catalog =
-            report_catalog(report_, out);
-        if (!catalog) return true;
-
-        print_report_list(out, *catalog);
-        return true;
-    }
-    if (rest.startsWith("list ")) {
-        const int separator = rest.indexOf(' ');
-        String selector = rest.substring(separator + 1);
+    if (rest == "list" || rest.startsWith("list ")) {
+        String selector = rest.substring(4);
         selector.trim();
-
-        const std::shared_ptr<const NightCatalog> catalog =
-            report_catalog(report_, out);
-        if (!catalog) return true;
-
-        bool valid_selector = false;
-        const NightCatalogRecord *night = select_report_night(
-            *catalog, selector, valid_selector);
-        if (!valid_selector) {
+        const bool single = selector.length() != 0;
+        SleepDayId day;
+        if (single && selector != "latest" && !parse_report_sleep_day(selector, day)) {
             out.println("[REPORT] usage: report list [latest|YYYYMMDD]");
-        } else if (!night) {
-            out.println("[REPORT] night not found");
-        } else {
-            print_report_list(out, *catalog, night);
+            return true;
         }
+
+        const auto days = report_.indexed_days_snapshot(true);
+        if (!days) {
+            out.println("[REPORT] night catalog unavailable");
+            return true;
+        }
+        if (list_.session) {
+            out.println("[REPORT] list still running");
+            return true;
+        }
+
+        if (!day.valid()) day = days->nearest(INT32_MAX, false);
+        if (single && (!day.valid() || !days->contains(day))) {
+            out.println("[REPORT] night not found");
+            return true;
+        }
+
+        out.println("[REPORT list]");
+        if (!day.valid()) out.println("  no therapy nights indexed");
+        else list_ = {days, day, session.id, single};
         return true;
     }
     if (rest == "rebuild") {
@@ -342,14 +313,16 @@ bool ReportConsoleCommands::execute(const String &command,
         return true;
     }
 
-    const std::shared_ptr<const NightCatalog> catalog =
-        report_catalog(report_, out);
-    if (!catalog) return true;
+    const auto days = report_.indexed_days_snapshot(true);
+    if (!days) {
+        out.println("[REPORT] night catalog unavailable");
+        return true;
+    }
 
     SleepDayId first_day;
     SleepDayId last_day;
-    if (selector == "latest" && catalog->size()) {
-        first_day = catalog->record(0)->sleep_day;
+    if (selector == "latest") {
+        first_day = days->nearest(INT32_MAX, false);
     } else if (selector != "latest" &&
                !parse_report_sleep_day(selector, first_day)) {
         out.println("[REPORT] usage: report rebuild latest|YYYYMMDD [YYYYMMDD]");
@@ -361,7 +334,7 @@ bool ReportConsoleCommands::execute(const String &command,
         out.println("[REPORT] usage: report rebuild latest|YYYYMMDD [YYYYMMDD]");
         return true;
     }
-    if (!has_end && !catalog->find(first_day)) {
+    if (!has_end && (!first_day.valid() || !days->contains(first_day))) {
         out.println("[REPORT] night not found");
         return true;
     }
@@ -423,6 +396,13 @@ bool ReportConsoleCommands::print_date_repair(
 void ReportConsoleCommands::poll_pending(
     Print &out,
     ConsoleCommandSession &session) {
+    if (list_.session && session.id == list_.session) {
+        const auto error = list_.poll(report_, [&](const NightCatalog &owner, const NightCatalogRecord &night) {
+            print_report_night(out, owner, night);
+        });
+        if (error) out.printf("[REPORT] %s\n", error);
+    }
+
     if (repair_session_id_ && session.id == repair_session_id_) {
         ReportTaskDiagnosticSnapshot diagnostic;
         if (report_.diagnostic_snapshot(diagnostic) &&
@@ -495,7 +475,8 @@ void ReportConsoleCommands::poll_pending(
 
 bool ReportConsoleCommands::pending_output(
     const ConsoleCommandSession &session) const {
-    return (request_session_id_ && request_wait_generation_ &&
+    return (list_.session && list_.session == session.id) ||
+           (request_session_id_ && request_wait_generation_ &&
             session.id == request_session_id_) ||
            (repair_session_id_ && repair_wait_generation_ &&
             session.id == repair_session_id_);
@@ -503,6 +484,8 @@ bool ReportConsoleCommands::pending_output(
 
 void ReportConsoleCommands::cancel_pending(
     ConsoleCommandSession &session) {
+    if (list_.session == session.id) list_ = {};
+
     if (session.id == repair_session_id_) {
         repair_session_id_ = 0;
         repair_wait_generation_ = 0;

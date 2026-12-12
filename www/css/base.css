@@ -387,6 +387,53 @@
       color: var(--muted);
     }
 
+    .dashboard-cards {
+      align-items: start;
+    }
+
+    .dashboard-cards > .card {
+      min-height: 10.5rem;
+    }
+
+    .dashboard-cards > .card:has(.dashboard-toggle[aria-expanded="true"]) {
+      height: 21rem;
+      overflow-y: auto;
+    }
+
+    .dashboard-cards .metric-grid:has(+ [hidden]) { margin-bottom: 0; }
+
+    .dashboard-toggle {
+      width: 100%;
+      min-height: 24px;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      text-align: left;
+      cursor: pointer;
+    }
+
+    .dashboard-toggle:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 3px;
+    }
+
+    .dashboard-toggle .label::before {
+      content: "";
+      display: inline-block;
+      width: 6px;
+      height: 6px;
+      margin-right: 9px;
+      border: solid currentColor;
+      border-width: 0 1px 1px 0;
+      transform: rotate(-45deg);
+    }
+
+    .dashboard-toggle[aria-expanded="true"] .label::before {
+      transform: translateY(-2px) rotate(45deg);
+    }
+
     .subsystem-head { flex-wrap: wrap; }
 
     .card-status {
@@ -477,7 +524,7 @@
     #therapyBadge { white-space: nowrap; }
     #therapyElapsed { text-transform: none; font-variant-numeric: tabular-nums; }
 
-    .badge.warn {
+    .badge.warn, .msg.warn {
       color: var(--orange);
       border-color: #7a5525;
       background: #372817;
@@ -720,6 +767,12 @@
       background: #123323;
       color: var(--green);
       border: 1px solid #236b45;
+    }
+
+    .msg.warn {
+      display: block;
+      border-style: solid;
+      border-width: 1px;
     }
 
     .msg.err {

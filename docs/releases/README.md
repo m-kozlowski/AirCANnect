@@ -14,21 +14,18 @@ The file is copied verbatim to the top of the GitHub and Gitea release notes.
 The generated commit list follows under `Detailed changes`. If the file does
 not exist, the workflow publishes the grouped commit list on its own.
 
-Use plain descriptions of visible changes and their impact. Suggested
-sections are:
+Use plain descriptions of visible changes and their impact. Lead with what
+users care about most, and merge items that share one effect. Give each main
+topic its own heading and collect smaller items under `Other improvements`:
 
 ```markdown
-## Highlights
+#### Oximetry
 
 - Added ...
 
-## Important fixes
+#### Other improvements
 
 - Fixed ...
-
-## Compatibility
-
-Existing configuration and stored data remain compatible.
 ```
 
 Omit empty or irrelevant sections. The release title already contains the

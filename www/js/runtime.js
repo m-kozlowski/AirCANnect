@@ -9,6 +9,7 @@
       const pageLeavers = new Map();
       const pageListeners = new Set();
       const pageTitles = new Map();
+      const pageQueries = new Map();
       const startupHandlers = new Set();
       const actions = new Map();
       const messageTimers = new Map();
@@ -667,6 +668,12 @@
         eventBindings.clear();
       }
 
+      window.addEventListener("online", () => {
+        if (eventSource && eventSource.readyState === EventSource.CLOSED) {
+          startEvents(eventSource.url);
+        }
+      });
+
       function registerPageLoader(page, loader) {
         if (!pageLoaders.has(page)) pageLoaders.set(page, new Set());
         pageLoaders.get(page).add(loader);
@@ -690,7 +697,7 @@
           pageTitles.set(id, title));
       }
 
-      function showPage(page) {
+      function showPage(page, query = pageQueries.get(page) || "") {
         if (!pageTitles.has(page)) return false;
         const previous = activePage;
         if (previous && previous !== page) leavePage(previous);
@@ -705,7 +712,9 @@
         activePage = page;
         const title = document.getElementById("title");
         if (title) localizedText(title, pageTitles.get(page));
-        location.hash = page;
+        pageQueries.set(page, query);
+        const hash = "#" + page + (query ? "?" + query : "");
+        if (location.hash !== hash) history.pushState(null, "", hash);
         pageListeners.forEach((listener) => listener(page, previous));
         loadPage(page, false);
         return true;
@@ -810,7 +819,7 @@
         messageTimers.delete(id);
 
         localizedText(element, localizedError(value));
-        element.className = "msg " + (ok ? "ok" : "err");
+        element.className = "msg " + (ok === null ? "warn" : ok ? "ok" : "err");
         if (!sticky) {
           messageTimers.set(id, setTimeout(() => {
             element.className = "msg";
@@ -979,6 +988,7 @@
         }),
         actions: Object.freeze({register: registerAction, start: startActions, invoke: invokeAction}),
         events: Object.freeze({
+          readyState: () => eventSource?.readyState ?? 2,
           start: startEvents,
           stop: stopEvents,
           subscribe: subscribeEvent,

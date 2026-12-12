@@ -43,17 +43,6 @@ bool status_is_one_of(const char *status,
     return false;
 }
 
-bool status_contains_failure_token(const char *status) {
-    if (!status || !status[0]) return false;
-    char lower[AC_SLEEPHQ_STATUS_MAX] = {};
-    copy_cstr(lower, sizeof(lower), status);
-    for (char *p = lower; *p; ++p) {
-        *p = static_cast<char>(tolower(static_cast<unsigned char>(*p)));
-    }
-    return strstr(lower, "fail") || strstr(lower, "error") ||
-           strstr(lower, "reject") || strstr(lower, "cancel");
-}
-
 bool parse_remote_file_item(JsonVariantConst item, SleepHqRemoteFile &file) {
     JsonVariantConst attr = item["attributes"];
     const char *name = json_string_or_empty(attr["name"]);
@@ -291,16 +280,6 @@ SleepHqImportStatusKind sleephq_classify_import_status(const char *status) {
         "processing",
         "importing",
     };
-    static const char *const FAILURE[] = {
-        "failed",
-        "failure",
-        "error",
-        "errored",
-        "rejected",
-        "cancelled",
-        "canceled",
-    };
-
     if (status_is_one_of(status, SUCCESS,
                          sizeof(SUCCESS) / sizeof(SUCCESS[0]))) {
         return SleepHqImportStatusKind::Success;
@@ -309,9 +288,7 @@ SleepHqImportStatusKind sleephq_classify_import_status(const char *status) {
                          sizeof(TRANSIENT) / sizeof(TRANSIENT[0]))) {
         return SleepHqImportStatusKind::Transient;
     }
-    if (status_is_one_of(status, FAILURE,
-                         sizeof(FAILURE) / sizeof(FAILURE[0])) ||
-        status_contains_failure_token(status)) {
+    if (status && strcmp(status, "failed") == 0) {
         return SleepHqImportStatusKind::Failure;
     }
     return SleepHqImportStatusKind::Unknown;
@@ -444,7 +421,13 @@ bool sleephq_parse_machine_date_json(const char *json,
         return false;
     }
 
-    JsonObjectConst data = doc["data"].as<JsonObjectConst>();
+    JsonVariantConst resource = doc["data"];
+    if (!resource.isUnbound() && resource.isNull()) {
+        set_error(error, error_size, "");
+        return true;
+    }
+
+    JsonObjectConst data = resource.as<JsonObjectConst>();
     if (data.isNull()) {
         set_error(error, error_size, "machine_date_missing");
         return false;

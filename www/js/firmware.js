@@ -4,6 +4,8 @@
     const i18n = AirCANnect.i18n;
 
     let otaData = null;
+    let fileUpload = null;
+    let lastOtaEventId = "";
     const resmedOtaRate = {
       phase: "",
       total: 0,
@@ -18,6 +20,9 @@
     let resmedDirectUploadBusy = false;
     let resmedUploadOperation = null;
     let resmedCanAvailable = true;
+    let resmedTransportChosen = false;
+    let resmedKeyBusy = false;
+    let resmedKeySaving = false;
 
     let otaReloadTimer = null;
 
@@ -50,8 +55,34 @@
 
     function applyOtaSnapshot(data) {
       otaData = data;
+      observeFileUpload(data);
       renderOta(data);
       return data;
+    }
+
+    function observeFileUpload(data) {
+      if (!fileUpload) return;
+
+      const target = fileUpload.partition;
+      if (target && data.running_partition === target) {
+        fileUpload = null;
+        location.reload();
+        return;
+      }
+
+      if (data.http_ready && data.method === "http" && data.partition === target) {
+        fileUpload = null;
+        AirCANnect.ui.message("otaMsg", i18n.message("ota.restarting"), true, true);
+        scheduleOtaReload();
+        return;
+      }
+
+      if (data.method === "idle" && data.last_error) {
+        fileUpload = null;
+        AirCANnect.ui.message("otaMsg", i18n.message("ota.failed", {
+          error: i18n.error(data.last_error),
+        }), false, true);
+      }
     }
 
     function waitForOtaSnapshot(predicate, afterSerial, timeoutMs,
@@ -60,16 +91,22 @@
         "ota", predicate, afterSerial, timeoutMs, timeoutMessage);
     }
 
-    async function loadEspOta() {
+    async function loadEspOta({prepareTimedOut = false, quiet = false} = {}) {
       try {
         const eventSerial = AirCANnect.snapshots.read("ota").serial;
-        const response = await AirCANnect.http.requestOk("/api/ota");
+        const query = prepareTimedOut ? "?" + new URLSearchParams({
+          prepare_timeout_event: lastOtaEventId || "0",
+          events_state: AirCANnect.events.readyState(),
+        }) : "";
+        const response = await AirCANnect.http.requestOk("/api/ota" + query);
         const data = await response.json();
         if (AirCANnect.snapshots.read("ota").serial === eventSerial) {
           AirCANnect.snapshots.publish("ota", data);
         }
       } catch (error) {
-        AirCANnect.ui.message("otaMsg", i18n.error(error), false);
+        if (!quiet && !fileUpload && !otaReloadTimer) {
+          AirCANnect.ui.message("otaMsg", i18n.error(error), false);
+        }
       }
     }
 
@@ -136,9 +173,20 @@
       }
 
       const install = document.getElementById("otaInstall");
-      if (install) install.disabled = active;
+      if (install) {
+        install.disabled = active || !!otaReloadTimer || !!(fileUpload && !fileUpload.responseLost);
+      }
 
-      if (!active && !(data.bytes || data.progress)) {
+      const progress = document.getElementById("otaUploadProgress");
+      const bar = document.getElementById("otaUploadBar");
+      const transfer = data.http_prepare_pending || data.http_prepared ||
+        data.http_active || data.http_ready || data.url_active;
+      if (progress && bar) {
+        progress.style.display = transfer ? "block" : "none";
+        bar.style.width = (transfer ? Math.min(100, data.progress || 0) : 0) + "%";
+      }
+
+      if (!transfer && !(data.bytes || data.progress)) {
         AirCANnect.ui.text("otaProgress", "--");
         return;
       }
@@ -163,13 +211,6 @@
         text = i18n.join([data.progress || 0, "% / ", i18n.bytes(data.bytes || 0)]);
       }
       AirCANnect.ui.text("otaProgress", text);
-
-      const progress = document.getElementById("otaUploadProgress");
-      const bar = document.getElementById("otaUploadBar");
-      if (progress && bar && active) {
-        progress.style.display = "block";
-        bar.style.width = Math.min(100, data.progress || 0) + "%";
-      }
     }
 
     async function otaCheckForUpdates() {
@@ -431,6 +472,7 @@
     }
 
     async function prepareOtaUpload(plan) {
+      lastOtaEventId = "";
       const eventSerial = AirCANnect.snapshots.read("ota").serial;
       const prepareResponse = await AirCANnect.http.requestOk("/api/ota/prepare?" +
         otaUploadQuery(plan), {method: "POST"});
@@ -456,26 +498,35 @@
       const plan = otaUploadPlan(file);
 
       AirCANnect.ui.message("otaMsg", i18n.message("ota.preparing"), true, true);
-      await prepareOtaUpload(plan);
+      const prepared = await prepareOtaUpload(plan);
       AirCANnect.ui.message("otaMsg", i18n.message("ota.uploading_progress"), true, true);
 
       const form = new FormData();
       form.append("firmware", file);
 
-      const result = await AirCANnect.http.upload(
-        "/api/ota/upload?" + otaUploadQuery(plan), form);
-      const data = JSON.parse(result.responseText || "{}");
-      renderOta(data);
-      if (result.status >= 300) {
-        throw i18n.failure(data.last_error || result.statusText);
+      const attempt = {partition: prepared.partition, responseLost: false};
+      fileUpload = attempt;
+      let result, data;
+      try {
+        result = await AirCANnect.http.upload("/api/ota/upload?" + otaUploadQuery(plan), form);
+        data = JSON.parse(result.responseText);
+      } catch {
+        // The device can reboot before the final HTTP response reaches us.
       }
 
-      const restarting = data.reboot_pending || data.http_ready;
-      AirCANnect.ui.message("otaMsg", restarting ?
-        i18n.message("ota.restarting") : i18n.message("ota.upload_finished"),
-      restarting, true);
-      if (restarting) scheduleOtaReload();
-      return restarting;
+      if (fileUpload !== attempt) return; // A status event already supplied the result.
+      if (result && result.status >= 400 && result.status < 500) {
+        fileUpload = null;
+        throw i18n.failure(data?.last_error || data?.error || result.statusText);
+      }
+      if (data?.http_ready) {
+        applyOtaSnapshot(data);
+        if (!fileUpload) return;
+      }
+
+      attempt.responseLost = true;
+      AirCANnect.ui.message("otaMsg", i18n.message("ota.upload_unconfirmed"), null, true);
+      await loadEspOta({quiet: true});
     }
 
     async function otaInstall() {
@@ -499,15 +550,15 @@
       bar.style.width = "0%";
       AirCANnect.ui.text("otaProgress", "--");
 
-      let restarting = false;
+      fileUpload = null;
       try {
-        restarting = file ? await otaInstallFromFile(file) :
-          await otaInstallFromUrl(url);
+        if (file) await otaInstallFromFile(file);
+        else await otaInstallFromUrl(url);
       } catch (error) {
         AirCANnect.ui.message("otaMsg", i18n.message("ota.failed", {error: i18n.error(error)}), false, true);
-        loadEspOta();
+        loadEspOta({prepareTimedOut: error?.ui?.key === "ota.prepare_timeout", quiet: true});
       } finally {
-        if (!restarting) button.disabled = false;
+        if (!fileUpload && !otaReloadTimer) button.disabled = false;
       }
     }
 
@@ -565,7 +616,8 @@
       if (phase === "checking_storage") return i18n.message("ota.checking_repository");
       if (phase === "opening") return i18n.message("ota.opening", {target});
       if (phase === "entering_service") return i18n.message("ota.entering_service");
-      if (phase === "dumping") return i18n.message("ota.reading_firmware");
+      if (phase === "dumping") return i18n.message(data.operation === "read_ota_key" ?
+        "ota.key_reading" : "ota.reading_firmware");
       if (phase === "publishing") return data.operation === "dump" ?
         i18n.message("ota.saving_dump") : i18n.message("ota.publishing");
       if (phase === "bootloader_required") {
@@ -587,8 +639,7 @@
       if (phase === "verified") return i18n.message("ota.verified");
       if (phase === "applying") return i18n.message("ota.installing");
       if (phase === "resetting") return i18n.message("ota.restarting_resmed");
-      if (phase === "complete") return data.operation === "dump" ?
-        resmedOtaDumpSavedText(data) : i18n.message("ota.complete");
+      if (phase === "complete") return resmedOtaCompleteText(data);
       if (phase === "error") return data.last_error || i18n.message("ota.resmed_failed");
       return phase || "--";
     }
@@ -640,6 +691,15 @@
 
     function renderResmedOta(data) {
       resmedCanAvailable = data.can_available !== false;
+      const transport = document.getElementById("resmedOtaTransport");
+      if (transport) {
+        transport.disabled = data.active || resmedDirectUploadBusy;
+        if (!resmedTransportChosen && !transport.disabled) {
+          transport.value = data.can_available === true && data.fgbl_service_reported === true
+            ? "service" : "rpc";
+        }
+      }
+
       const installAvailable = resmedOtaInstallAvailable();
       document.querySelectorAll(".resmed-repository-actions .primary")
         .forEach((button) => {
@@ -679,6 +739,12 @@
           resmedDirectUploadBusy;
       }
 
+      const keyRead = document.getElementById("resmedOtaKeyReadBtn");
+      if (keyRead) {
+        keyRead.disabled = !resmedCanAvailable || data.active ||
+          resmedDirectUploadBusy || resmedKeyBusy || resmedKeySaving;
+      }
+
       const dumpConfirm = document.getElementById("resmedOtaDumpConfirmBtn");
       if (dumpConfirm) {
         dumpConfirm.hidden = !data.confirmation_required;
@@ -688,11 +754,6 @@
       const target = document.getElementById("resmedOtaTarget");
       if (target) {
         target.disabled = data.active || resmedDirectUploadBusy;
-      }
-
-      const transport = document.getElementById("resmedOtaTransport");
-      if (transport) {
-        transport.disabled = data.active || resmedDirectUploadBusy;
       }
 
       const progress = document.getElementById("resmedOtaUploadProgress");
@@ -713,8 +774,7 @@
       } else if (data.phase === "verified") {
         AirCANnect.ui.message("resmedOtaMsg", i18n.message("ota.verified"), true, true);
       } else if (data.phase === "complete") {
-        AirCANnect.ui.message("resmedOtaMsg", data.operation === "dump" ?
-          resmedOtaDumpSavedText(data) : i18n.message("ota.complete"), true, true);
+        AirCANnect.ui.message("resmedOtaMsg", resmedOtaCompleteText(data), true, true);
       } else if (data.active) {
         AirCANnect.ui.message("resmedOtaMsg", stateText, true, true);
       }
@@ -1168,6 +1228,125 @@
       }
     }
 
+    function resmedOtaCompleteText(data) {
+      if (data.operation === "dump") return resmedOtaDumpSavedText(data);
+      return i18n.message(data.operation === "read_ota_key" ?
+        "ota.key_ready" : "ota.complete");
+    }
+
+    async function finishResmedServiceRead(result) {
+      AirCANnect.ui.message("resmedOtaMsg", resmedOtaCompleteText(result), true, true);
+      if (result.operation !== "read_ota_key") {
+        loadResmedRepository(true);
+        return;
+      }
+
+      // The secret is fetched once, outside the shared status/snapshot path.
+      const response = await AirCANnect.http.request("/api/resmed-ota/ota-key", {
+        method: "POST",
+        cache: "no-store",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({action: "result", result_id: result.ota_key_result_id}),
+      });
+      const data = await response.json();
+      if (!response.ok) throw i18n.failure(data.error || "ota_key_result_unavailable");
+
+      document.getElementById("resmedOtaKeyValue").value = data.key;
+      const dialog = document.getElementById("resmedOtaKeyDialog");
+      AirCANnect.ui.clearMessage("resmedOtaKeyMsg");
+      AirCANnect.ui.text("resmedOtaKeyQuestion", i18n.message(data.matches ?
+        "ota.key_already_saved" : data.configured ? "ota.key_replace_question" :
+        "ota.key_save_question"));
+      document.getElementById("resmedOtaKeySaveBtn").hidden = data.matches;
+      i18n.text(document.getElementById("resmedOtaKeyCloseBtn"),
+        i18n.message(data.matches ? "ui.close" : "ota.key_close"));
+      dialog.showModal();
+    }
+
+    async function resmedOtaReadKey() {
+      if (resmedKeyBusy || resmedKeySaving) return;
+      if (!confirm(i18n.t("ota.key_read_confirm"))) return;
+
+      resmedKeyBusy = true;
+      document.getElementById("resmedOtaKeyReadBtn").disabled = true;
+      try {
+        const request = await postResmedOta("/api/resmed-ota/ota-key", {action: "read"});
+        const result = await waitResmedOta((data) =>
+          data.operation === "read_ota_key" &&
+          (data.phase === "complete" || data.confirmation_required), 4200,
+          request.eventSerial);
+        if (!result.confirmation_required) await finishResmedServiceRead(result);
+      } catch (error) {
+        AirCANnect.ui.message("resmedOtaMsg", i18n.error(error), false, true);
+      } finally {
+        resmedKeyBusy = false;
+        document.getElementById("resmedOtaKeyReadBtn").disabled =
+          !resmedCanAvailable || !!resmedOtaData?.active ||
+          resmedDirectUploadBusy || resmedKeySaving;
+      }
+    }
+
+    function closeResmedOtaKey() {
+      if (resmedKeySaving) return;
+      document.getElementById("resmedOtaKeyValue").value = "";
+      document.getElementById("resmedOtaKeyDialog").close();
+    }
+
+    async function copyResmedOtaKey() {
+      const field = document.getElementById("resmedOtaKeyValue");
+      if (!field.value) return;
+      try {
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(field.value);
+        } else {
+          // The device WebUI is also used over plain HTTP on the LAN.
+          field.focus();
+          field.select();
+          if (!document.execCommand("copy")) throw i18n.failure("ota.key_copy_failed");
+        }
+        AirCANnect.ui.message("resmedOtaKeyMsg", i18n.message("ota.key_copied"), true);
+      } catch (error) {
+        AirCANnect.ui.message("resmedOtaKeyMsg", i18n.message("ota.key_copy_failed"), false);
+      }
+    }
+
+    async function saveResmedOtaKey() {
+      const field = document.getElementById("resmedOtaKeyValue");
+      if (!field.value || resmedKeySaving) return;
+      const save = document.getElementById("resmedOtaKeySaveBtn");
+      const close = document.getElementById("resmedOtaKeyCloseBtn");
+      resmedKeySaving = true;
+      save.disabled = true;
+      close.disabled = true;
+      AirCANnect.ui.clearMessage("resmedOtaKeyMsg");
+
+      try {
+        const afterSerial = AirCANnect.snapshots.read("config").serial;
+        const response = await AirCANnect.http.requestOk("/api/config", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({as11_ota_key: field.value}),
+        });
+        const update = await response.json();
+        if (!Number(update.revision)) throw i18n.failure("error.missing_config_revision");
+
+        const result = await AirCANnect.snapshots.wait("config",
+          (data) => Number(data.revision) === Number(update.revision), afterSerial,
+          5000, i18n.message("error.config_timeout"));
+        if (!result.ok) throw i18n.failure(result.error || "error.config_failed");
+
+        field.value = "";
+        document.getElementById("resmedOtaKeyDialog").close();
+        AirCANnect.ui.message("resmedOtaMsg", i18n.message("ota.key_saved"), true, true);
+      } catch (error) {
+        AirCANnect.ui.message("resmedOtaKeyMsg", i18n.error(error), false);
+      } finally {
+        resmedKeySaving = false;
+        save.disabled = false;
+        close.disabled = false;
+      }
+    }
+
     async function resmedOtaDump() {
       try {
         const request = await postResmedOta("/api/resmed-ota/dump", {});
@@ -1177,8 +1356,7 @@
           request.eventSerial);
         if (result.confirmation_required) return;
 
-        AirCANnect.ui.message("resmedOtaMsg", resmedOtaDumpSavedText(result), true, true);
-        loadResmedRepository(true);
+        await finishResmedServiceRead(result);
       } catch (error) {
         AirCANnect.ui.message("resmedOtaMsg", i18n.error(error), false, true);
       }
@@ -1187,7 +1365,9 @@
     async function resmedOtaConfirmBootloader() {
       const current = await getResmedOta();
       if (!current.confirmation_required || !current.recovery_available) return;
-      if (!confirm(i18n.t("ota.recovery_confirm", {path: current.recovery_path}))) {
+      const prompt = current.operation === "read_ota_key" ?
+        "ota.key_recovery_confirm" : "ota.recovery_confirm";
+      if (!confirm(i18n.t(prompt, {path: current.recovery_path}))) {
         return;
       }
 
@@ -1199,8 +1379,7 @@
         const result = await waitResmedOta(
           (data) => data.phase === "complete", 4200,
           request.eventSerial);
-        AirCANnect.ui.message("resmedOtaMsg", resmedOtaDumpSavedText(result), true, true);
-        loadResmedRepository(true);
+        await finishResmedServiceRead(result);
       } catch (error) {
         AirCANnect.ui.message("resmedOtaMsg", i18n.error(error), false, true);
       }
@@ -1229,11 +1408,27 @@
     AirCANnect.actions.register("ota.source", (_event, element) =>
       otaSourceChanged(element.dataset.value));
     AirCANnect.actions.register("ota.install", () => otaInstall());
-    AirCANnect.actions.register("resmed.transport", () =>
-      loadResmedOta(false));
+    AirCANnect.actions.register("resmed.transport", () => {
+      resmedTransportChosen = true;
+      loadResmedOta(false);
+    });
     AirCANnect.actions.register("resmed.repository-choose", () =>
       resmedRepositoryChooseFiles());
     AirCANnect.actions.register("resmed.dump", () => resmedOtaDump());
+    AirCANnect.actions.register("resmed.key-read", () => resmedOtaReadKey());
+    AirCANnect.actions.register("resmed.key-copy", () => copyResmedOtaKey());
+    AirCANnect.actions.register("resmed.key-save", () => saveResmedOtaKey());
+    AirCANnect.actions.register("resmed.key-close", () => closeResmedOtaKey());
+    AirCANnect.startup.register(() => {
+      const dialog = document.getElementById("resmedOtaKeyDialog");
+      dialog.addEventListener("cancel", (event) => {
+        if (resmedKeySaving) event.preventDefault();
+      });
+      dialog.addEventListener("close", () => {
+        document.getElementById("resmedOtaKeyValue").value = "";
+        AirCANnect.ui.clearMessage("resmedOtaKeyMsg");
+      });
+    });
     AirCANnect.actions.register("resmed.repository-refresh", () =>
       loadResmedRepository(true));
     AirCANnect.actions.register("resmed.dump-confirm", () =>
@@ -1247,7 +1442,7 @@
     AirCANnect.actions.register("resmed.cancel", () => resmedOtaCancel());
     AirCANnect.pages.onLoad("ota", () => loadOta());
     AirCANnect.snapshots.subscribe("ota", applyOtaSnapshot, false);
-    AirCANnect.events.subscribe("ota", () => {});
+    AirCANnect.events.subscribe("ota", (_data, event) => { lastOtaEventId = event.lastEventId; });
     AirCANnect.snapshots.subscribe(
       "resmed_ota", applyResmedOtaSnapshot, false);
     AirCANnect.events.subscribe("resmed_ota", () => {});

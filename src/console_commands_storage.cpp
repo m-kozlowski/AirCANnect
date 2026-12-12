@@ -379,6 +379,13 @@ void StorageConsoleCommands::execute_storage(
 
     if (command == "status" && !has_first) {
         ConsoleFormat::print_storage_status(out, Storage::status());
+        const auto slots = StorageService::slot_snapshot();
+        out.printf("[STORAGE][SLOTS] read_jobs=%u prepared_reads=%u read_completions=%u "
+                   "scan_jobs=%u scan_completions=%u path_jobs=%u path_completions=%u "
+                   "pending_releases=%u\n",
+                   slots.read_jobs, slots.prepared_reads, slots.read_completions,
+                   slots.scan_jobs, slots.scan_completions, slots.path_jobs,
+                   slots.path_completions, slots.pending_releases);
         return;
     }
     if (command == "diagnostics" && !has_first) {
@@ -394,6 +401,24 @@ void StorageConsoleCommands::execute_storage(
                        io.error, static_cast<unsigned>(io.actual),
                        static_cast<unsigned>(io.requested), io.path);
         }
+
+#if AC_STORAGE_SDMMC_ENABLED
+        const auto sdmmc = Storage::sdmmc_errors();
+        out.printf("[STORAGE][SDMMC] last_irq_core=%d errors=%lu\n",
+                   Storage::last_sdmmc_irq_core(), (unsigned long)sdmmc.total);
+
+        if (sdmmc.total) {
+            char line[160];
+            Storage::format_sdmmc_error(line, sizeof(line), sdmmc.first);
+            out.printf("[STORAGE][SDMMC] first %s\n", line);
+
+            const size_t recent = std::min<size_t>(sdmmc.total, std::size(sdmmc.recent));
+            for (size_t i = 0; i < recent; ++i) {
+                Storage::format_sdmmc_error(line, sizeof(line), sdmmc.recent[i]);
+                out.printf("[STORAGE][SDMMC] recent[%u] %s\n", unsigned(i), line);
+            }
+        }
+#endif
 
         const auto &spi = diagnostic.spi;
         out.printf("[STORAGE][SPI] first=%s\n", spi.valid ? "captured" : "none");
@@ -422,8 +447,9 @@ void StorageConsoleCommands::execute_storage(
                        StorageUsb::request(first == "on") ? "queued" : "rejected");
         }
         const auto usb = StorageUsb::status();
-        out.printf("[STORAGE][USB] supported=%s state=%s error=%s\n",
+        out.printf("[STORAGE][USB] supported=%s state=%s writes=%llu error=%s\n",
                    usb.supported ? "yes" : "no", StorageUsb::state_name(usb.state),
+                   static_cast<unsigned long long>(usb.write_transfers),
                    usb.error[0] ? usb.error : "--");
         return;
     }
@@ -485,8 +511,6 @@ void StorageConsoleCommands::execute_storage(
         if (read == StorageListingRead::Preparing) {
             out.print("[STORAGE] listing ");
             out.println(path);
-        } else if (state.listing_snapshot) {
-            print_storage_listing_header(out, *state.listing_snapshot);
         }
         return;
     }
@@ -563,7 +587,7 @@ void StorageConsoleCommands::execute_storage(
             char error[AC_STORAGE_ERROR_MAX] = {};
             uint32_t id = 0;
             if (!storage_delete_.start_selected(
-                    parent, names, 1, &id, error, sizeof(error))) {
+                    parent, names, 1, &id, error, sizeof(error), 0, StoragePathChange::UserMutation)) {
                 out.print("[STORAGE] remove rejected: ");
                 out.println(error[0] ? error : "error");
                 return;
@@ -628,19 +652,19 @@ void StorageConsoleCommands::poll_storage(
     if (state.storage_operation == StorageOperation::None) return;
 
     if (state.storage_operation == StorageOperation::List) {
-        if (!state.listing_snapshot) {
+        if (state.listing_offset == 0) {
             char error[AC_STORAGE_ERROR_MAX] = {};
-            const StorageListingRead read = storage_browser_.listing(
-                state.operation_path,
-                false,
-                state.listing_snapshot,
-                error,
-                sizeof(error));
+            const StorageListingRead read = state.listing_snapshot
+                ? state.listing_snapshot->status(error, sizeof(error))
+                : storage_browser_.listing(state.operation_path, true,
+                                           state.listing_snapshot, error, sizeof(error));
+
             if (read == StorageListingRead::Preparing) return;
             if (read != StorageListingRead::Ready ||
                 !state.listing_snapshot) {
                 out.print("[STORAGE] list failed: ");
                 out.println(error[0] ? error : "error");
+                state.listing_snapshot.reset();
                 state.storage_operation = StorageOperation::None;
                 state.operation_path[0] = '\0';
                 return;

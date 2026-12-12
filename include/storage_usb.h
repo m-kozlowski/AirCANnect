@@ -12,6 +12,10 @@ struct StorageUsbStatus {
     StorageUsbState state = StorageUsbState::Local;
     bool supported = false;
     uint32_t revision = 0;
+    // MSC write transfers issued to this card during the handoff,
+    // including transfers for which the driver reported an error.
+    uint64_t write_transfers = 0;
+    bool returned_unchanged = false;
     char error[64] = {};
 };
 

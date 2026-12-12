@@ -16,6 +16,7 @@ struct StorageExportInventoryEntryView {
     size_t source_index = 0;
     uint8_t root_index = 0;
     bool local_state_complete = false;
+    bool local_state_stale = false;
 };
 
 enum class StorageExportInventoryKind : uint8_t {
@@ -69,6 +70,8 @@ public:
     const char *state_dir() const override { return state_dir_; }
     const char *next_oximetry_source(size_t &cursor) const;
     uint64_t day_revision(const char *day) const;
+    const char *rejected_submission() const { return rejected_submission_; }
+    bool receipt_path(const char *logical, char *out, size_t capacity) const;
 
 private:
     friend class StorageExportInventoryLoader;
@@ -79,6 +82,8 @@ private:
         uint32_t pending_count = 0;
         uint64_t revision = 0;
         bool done = false;
+        bool installed = false;
+        bool legacy = false;
     };
 
     struct PathIndexEntry {
@@ -95,14 +100,13 @@ private:
     static std::shared_ptr<StorageExportInventory> create_datalog_day(
         std::shared_ptr<const StorageScanSnapshot> scan,
         size_t state_root_index,
-        size_t done_root_index,
         const char *state_dir,
         const char *day, bool oximetry);
 
     bool build_sources();
     bool source_file(const StorageScanEntryView &entry) const;
     bool build_catalog_days(uint64_t now_epoch);
-    bool build_datalog_day(const char *day, size_t done_root_index);
+    bool build_datalog_day(const char *day);
     bool mark_complete(const char *state_path,
                        const char *local_path,
                        uint64_t size,
@@ -114,7 +118,8 @@ private:
     std::shared_ptr<const StorageScanSnapshot> scan_;
     uint32_t *source_indices_ = nullptr;
     PathIndexEntry *path_index_ = nullptr;
-    uint8_t *complete_ = nullptr;
+    enum class Receipt : uint8_t { Missing, Current, Stale };
+    Receipt *receipts_ = nullptr;
     DatalogDay *datalog_days_ = nullptr;
     size_t source_count_ = 0;
     size_t datalog_day_count_ = 0;
@@ -123,6 +128,7 @@ private:
     uint32_t generation_ = 0;
     StorageExportInventoryKind kind_ = StorageExportInventoryKind::Catalog;
     bool oximetry_ = false;
+    char rejected_submission_[StorageDayReceipt::SubmissionKeySize] = {};
     char loaded_datalog_day_[9] = {};
     char state_dir_[AC_STORAGE_PATH_MAX] = {};
 };
@@ -138,13 +144,17 @@ public:
     ~StorageExportInventoryLoader();
 
     void begin(StorageScanPort &scan_port, StorageReadPort &read_port);
+    // A session list replaces /DATALOG enumeration. An empty list selects
+    // just the common export roots.
     OperationAdmission request(const char *state_dir,
                                uint32_t generation,
                                uint64_t now_epoch = 0,
                                const char *oximetry_source = nullptr,
-                               bool discover_oximetry = false);
-    OperationAdmission request_datalog_day(const char *day,
-                                           uint32_t generation);
+                               bool discover_oximetry = false,
+                               const char *only_day = nullptr,
+                               const StorageScanChildren *session_days = nullptr);
+    OperationAdmission request_datalog_day(const char *state_dir, const char *oximetry_source,
+                                           const char *day, uint32_t generation);
     StorageExportInventoryLoadResult poll(char *error_out,
                                           size_t error_out_size);
     void reset();
@@ -164,6 +174,8 @@ private:
     enum class Phase : uint8_t {
         Idle,
         Scan,
+        RequestReceipts,
+        ScanReceipts,
         SelectStateFile,
         ReadStateFile,
         ParseStateFile,
@@ -177,6 +189,9 @@ private:
     void parse_state_line();
     bool select_next_state_file();
     bool state_file_matches_request(const char *path) const;
+    bool queue_receipts(bool legacy);
+    bool apply_receipts();
+    bool configure_roots(const char *state_dir, const char *oximetry_source);
     void reset_operation();
     void fail(const char *error);
 
@@ -201,6 +216,10 @@ private:
     char requested_day_[9] = {};
     char daily_root_[AC_STORAGE_PATH_MAX] = {};
     bool oximetry_ = false;
+    bool legacy_pass_ = false;
+    size_t receipt_first_ = 0;
+    std::shared_ptr<const StorageScanChildren> common_names_;
+    std::shared_ptr<const StorageScanChildren> receipt_names_;
     char state_path_[AC_STORAGE_PATH_MAX] = {};
     char state_line_[AC_STORAGE_PATH_MAX + 96] = {};
     char error_[AC_STORAGE_ERROR_MAX] = {};

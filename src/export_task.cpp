@@ -37,8 +37,8 @@ bool ExportTask::begin(const ExportEndpointConfig &config,
                        StorageStreamPort &stream_port,
                        StorageAtomicWritePort &write_port,
                        StoragePathPort &path_port,
-                       SleepHqOximetryPlan::CatalogProvider originals,
-                       SleepHqOximetryPlan::MemoryEnabled memory_enabled) {
+                       SleepHqOximetryPlan::DayProvider originals,
+                       SleepHqOximetryPlan::SavedSensor saved_sensor) {
     if (runtime_) return true;
 
     input_lock_ = xSemaphoreCreateMutexStatic(&input_lock_storage_);
@@ -54,7 +54,7 @@ bool ExportTask::begin(const ExportEndpointConfig &config,
 
     runtime_ = new (memory) Runtime();
     runtime_->inputs.config = config;
-    runtime_->sleephq.set_oximetry_sources(originals, memory_enabled);
+    runtime_->sleephq.set_oximetry_sources(originals, saved_sensor);
     runtime_->smb.begin(config.smb, scan_port, read_port, stream_port,
                         write_port, path_port);
     runtime_->sleephq.begin(config.sleephq, scan_port, read_port, stream_port,
@@ -199,7 +199,9 @@ bool ExportTask::request(const ExportRequest &request) {
             queued.endpoint == request.endpoint &&
             queued.operation == request.operation &&
             queued.reason == request.reason &&
-            strcmp(queued.day, request.day) == 0;
+            queued.session_days == request.session_days &&
+            strcmp(queued.day, request.day) == 0 &&
+            strcmp(queued.oximetry_source, request.oximetry_source) == 0;
         unlock_inputs();
 
         if (already_queued) return true;

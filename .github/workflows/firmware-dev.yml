@@ -33,7 +33,7 @@ jobs:
             "$DEV_MANIFEST?run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT")
           case "$status" in
             200)
-              published=$(jq -er .source_commit manifest.json)
+              published=$(jq -er '.source_commit | select(test("^[0-9a-f]{40}$"))' manifest.json)
               if [[ "$published" == "$sha" ]]; then
                 echo "Already published $sha"
                 exit 0
@@ -49,6 +49,8 @@ jobs:
           next_patch=$((BASH_REMATCH[3] + 1))
           echo "version=v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$next_patch-dev.$number" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "previous_sha=${published:-}" >> "$GITHUB_OUTPUT"
+          echo "stable_tag=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Check out development firmware
         if: steps.source.outputs.sha != ''
@@ -68,7 +70,16 @@ jobs:
 
       - name: Write development release notes
         if: steps.source.outputs.sha != ''
-        run: git log -1 --format='%h %s' > dist/RELEASE_NOTES.md
+        env:
+          PREVIOUS_SHA: ${{ steps.source.outputs.previous_sha }}
+          STABLE_TAG: ${{ steps.source.outputs.stable_tag }}
+        run: |
+          baseline=$STABLE_TAG
+          if [[ -n "$PREVIOUS_SHA" ]] && git merge-base --is-ancestor "$PREVIOUS_SHA" HEAD 2>/dev/null; then
+            baseline=$PREVIOUS_SHA
+          fi
+          python3 python/tools/build_release_notes.py \
+            --dev-since "$baseline" --output dist/RELEASE_NOTES.md
 
       - name: Upload development OTA feed
         id: upload

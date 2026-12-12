@@ -10,6 +10,9 @@
 
 namespace aircannect {
 
+class NightCatalogPageStorage;
+class ReportSignalStoreCatalog;
+
 enum class ReportDateRepairState : uint8_t {
     Idle, CheckingJournal, Scanning, Planning, Preview, SavingPlan,
     BackingUp, Installing, Complete, Failed, ScanningFiles
@@ -36,8 +39,10 @@ public:
     ReportDateRepairService();
     ~ReportDateRepairService();
     void begin(StorageReadPort &, StorageAtomicWritePort &,
-               StorageRangeWritePort &, StorageScanPort &, StorageDeletePort &);
-    bool start(std::shared_ptr<const NightCatalog> catalog);
+               StorageRangeWritePort &, StorageScanPort &, StorageDeletePort &,
+               NightCatalogPageStorage *pages = nullptr);
+    bool start(std::shared_ptr<const NightCatalog> legacy);
+    bool start_months(std::shared_ptr<const ReportSignalStoreCatalog> store);
     bool apply();
     // A pause still consumes completed shared I/O; it never starts new I/O.
     bool poll(bool allowed = true);
@@ -45,8 +50,11 @@ public:
     const ReportDateRepairStatus &status() const;
     std::shared_ptr<const LargeByteBuffer> preview() const;
     void cancel();
+    void forget_media();
 
 private:
+    bool start_preview(std::shared_ptr<const NightCatalog> legacy,
+                       std::shared_ptr<const ReportSignalStoreCatalog> store);
     struct Runtime;
     std::unique_ptr<Runtime> runtime_;
 };

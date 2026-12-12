@@ -774,15 +774,12 @@ bool AppConfigFieldWriter::set_value(
             return config.set_update_url(value);
         case AppConfigFieldId::SyslogEnabled:
             if (!parse_bool_yesno(value, parsed_bool)) return false;
-            return config.set_syslog(parsed_bool, cfg.syslog_host,
-                                     cfg.syslog_port);
+            return config.set_syslog_enabled(parsed_bool);
         case AppConfigFieldId::SyslogHost:
-            return config.set_syslog(value.length() > 0, value,
-                                     cfg.syslog_port);
+            return config.set_syslog_host(value);
         case AppConfigFieldId::SyslogPort:
             if (!parse_port(value, parsed_port)) return false;
-            return config.set_syslog(cfg.syslog_enabled, cfg.syslog_host,
-                                     parsed_port);
+            return config.set_syslog_port(parsed_port);
         case AppConfigFieldId::FileLogEnabled:
             if (!parse_bool_yesno(value, parsed_bool)) return false;
             return config.set_file_log(parsed_bool);

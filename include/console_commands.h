@@ -2,6 +2,7 @@
 
 #include "board_net.h"
 #include "console_command_router.h"
+#include "console_commands_report.h"
 #include "factory_reset.h"
 #include "large_scratch_array.h"
 #include "ping_diagnostic.h"
@@ -246,6 +247,8 @@ private:
     bool print_date_repair(Print &out, const ReportTaskDiagnosticSnapshot &status);
 
     ReportTask &report_;
+    ReportConsoleList list_;
+
     uint32_t request_generation_ = 0;
     uint32_t request_session_id_ = 0;
     uint32_t request_wait_generation_ = 0;

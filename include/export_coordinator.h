@@ -9,6 +9,7 @@
 namespace aircannect {
 
 struct ExportReportActivity {
+    std::shared_ptr<const StorageScanChildren> session_days = {};
     bool foreground_active = false;
     bool background_active = false;
     bool post_therapy_settle_pending = false;
@@ -38,10 +39,11 @@ public:
     ExportSleepHqStatusSnapshot sleephq_snapshot() const;
 
     // external requests
-    bool request(const ExportRequest &request);
+    static const char *reconcile_block_reason();
+    bool request(const ExportRequest &request, const char **error = nullptr);
     bool request_sync();
-    void rearm_idle_backfill(ExportEndpoint endpoint);
-    void oximetry_published(const ReportOximetryChange &change);
+    void storage_returned();
+    void oximetry_published(const ReportOximetryChange &change, const OximetryPublicationDays &days);
 
 private:
     struct PostTherapyState {
@@ -82,7 +84,7 @@ private:
     void maybe_finish_report_settle(const ExportReportActivity &report,
                                     bool stream_activity_active,
                                     uint32_t now_ms);
-    void queue_post_therapy(bool stream_activity_active,
+    void queue_post_therapy(const ExportReportActivity &report, bool stream_activity_active,
                             const ExportTaskControlSnapshot &status,
                             uint32_t now_ms);
     void defer_idle_work(const ExportTaskControlSnapshot &status,
@@ -120,6 +122,7 @@ private:
     uint32_t idle_backfill_due_ms_ = 0;
     uint32_t oximetry_generation_ = 0;
     ReportOximetryChange oximetry_inbox_, pending_oximetry_;
+    OximetryPublicationDays smb_oximetry_inbox_, pending_smb_oximetry_;
     std::mutex oximetry_mutex_;
     std::atomic<bool> oximetry_changed_{false};
     ExportTaskControlSnapshot status_snapshot_;

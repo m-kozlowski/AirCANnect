@@ -584,7 +584,7 @@ void DisplayManager::render_idle_dashboard(
 
 void DisplayManager::render_idle_latest(const DisplaySnapshot &snapshot,
                                        uint8_t part) {
-    const DisplayNightSummary &night = snapshot.reports.latest;
+    const ReportLatestNight &night = snapshot.reports.latest;
     StatusRow rows[4] = {
         {"THERAPY"}, {"AHI / RDI"},
         {compact_layout_ ? "PRESSURE P50/P95" : "PRESSURE P50 / P95"},
@@ -609,13 +609,18 @@ void DisplayManager::render_idle_latest(const DisplaySnapshot &snapshot,
                        night.leak_95_valid, night.leak_95_l_min,
                        rows[3].value, sizeof(rows[3].value));
 
-    draw_status_page(night.valid ? night.date : "LATEST NIGHT",
+    char compact[9] = {}, date[11] = {};
+    if (night.day.format_yyyymmdd(compact, sizeof(compact))) {
+        snprintf(date, sizeof(date), "%.4s-%.2s-%.2s", compact, compact + 4, compact + 6);
+    }
+
+    draw_status_page(date[0] ? date : "LATEST NIGHT",
                      COLOR_ACCENT, 2, rows, part);
 }
 
 void DisplayManager::render_idle_period(const DisplaySnapshot &snapshot,
                                        uint8_t part) {
-    const DisplayPeriodSummary &period = snapshot.reports.last_30_days;
+    const ReportPeriodAverages &period = snapshot.reports.last_30_days;
     StatusRow rows[4] = {
         {"USED NIGHTS"}, {"AHI / RDI"},
         {compact_layout_ ? "PRESSURE P50/P95" : "PRESSURE P50 / P95"},
@@ -793,8 +798,10 @@ void DisplayManager::render_therapy_metrics(const DisplaySnapshot &snapshot) {
 
     char spo2[12] = "--";
     char pulse[12] = "--";
-    if (snapshot.oximetry_valid) {
+    if (snapshot.oximetry_valid && snapshot.spo2 >= 0) {
         snprintf(spo2, sizeof(spo2), "%d%%", snapshot.spo2);
+    }
+    if (snapshot.oximetry_valid && snapshot.pulse_bpm >= 0) {
         snprintf(pulse, sizeof(pulse), "%d", snapshot.pulse_bpm);
     }
     draw_metric(2, "SPO2", spo2);

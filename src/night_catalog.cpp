@@ -210,7 +210,7 @@ bool NightCatalog::append_block(std::shared_ptr<const NightCatalog> block) try {
     return false;
 }
 
-const NightCatalog *NightCatalog::record_owner(SleepDayId day) const {
+const NightCatalog *NightCatalog::record_owner(SleepDayId day, size_t *first) const {
     if (blocks_.empty()) return this;
 
     size_t low = 0;
@@ -221,7 +221,9 @@ const NightCatalog *NightCatalog::record_owner(SleepDayId day) const {
         if (day < block.record(block.size() - 1)->sleep_day) low = mid + 1;
         else high = mid;
     }
-    return low < blocks_.size() ? blocks_[low].owner.get() : nullptr;
+    if (low >= blocks_.size()) return nullptr;
+    if (first) *first = blocks_[low].first_record;
+    return blocks_[low].owner.get();
 }
 
 template <typename File>
@@ -387,8 +389,14 @@ bool NightCatalog::allocate(size_t record_count,
 }
 
 const NightCatalogRecord *NightCatalog::record(size_t index) const {
+    size_t count;
+    return contiguous_records(index, count);
+}
+
+const NightCatalogRecord *NightCatalog::contiguous_records(size_t index, size_t &count) const {
+    count = 0;
+    if (index >= record_count_) return nullptr;
     if (!blocks_.empty()) {
-        if (index >= record_count_) return nullptr;
         size_t low = 0;
         size_t high = blocks_.size();
         while (low + 1 < high) {
@@ -397,22 +405,29 @@ const NightCatalogRecord *NightCatalog::record(size_t index) const {
             else high = mid;
         }
         const auto &block = blocks_[low];
-        return block.owner->record(index - block.first_record);
+        return block.owner->contiguous_records(index - block.first_record, count);
     }
-    return index < record_count_ ? &records_[index] : nullptr;
+    count = record_count_ - index;
+    return &records_[index];
 }
 
-const NightCatalogRecord *NightCatalog::find(SleepDayId sleep_day) const {
+const NightCatalogRecord *NightCatalog::find(SleepDayId sleep_day, size_t *index) const {
     if (!blocks_.empty()) {
-        const auto *owner = record_owner(sleep_day);
-        return owner ? owner->find(sleep_day) : nullptr;
+        size_t first = 0;
+        const auto *owner = record_owner(sleep_day, &first);
+        const auto *row = owner ? owner->find(sleep_day, index) : nullptr;
+        if (row && index) *index += first;
+        return row;
     }
     size_t low = 0;
     size_t high = record_count_;
     while (low < high) {
         const size_t mid = low + (high - low) / 2;
         const SleepDayId candidate = records_[mid].sleep_day;
-        if (candidate == sleep_day) return &records_[mid];
+        if (candidate == sleep_day) {
+            if (index) *index = mid;
+            return &records_[mid];
+        }
         if (sleep_day < candidate) {
             low = mid + 1;
         } else {

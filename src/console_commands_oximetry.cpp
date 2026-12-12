@@ -56,10 +56,10 @@ void print_oximetry_status(Print &out,
     out.print(" valid=");
     print_yes_no(out, status.reading.valid);
     out.print(" spo2=");
-    if (status.reading.valid) out.print(status.reading.spo2);
+    if (status.reading.spo2 >= 0) out.print(status.reading.spo2);
     else out.print("--");
     out.print(" pulse=");
-    if (status.reading.valid) out.print(status.reading.pulse_bpm);
+    if (status.reading.pulse_bpm >= 0) out.print(status.reading.pulse_bpm);
     else out.print("--");
     out.print(" age_ms=");
     out.print(status.last_source_age_ms);
@@ -116,9 +116,11 @@ void print_oximetry_summary(Print &out,
     print_yes_no(out, status.enabled);
     out.print(" source=");
     out.print(oximetry_source_name(status.source));
-    if (status.reading.valid) {
+    if (status.reading.spo2 >= 0) {
         out.print(" spo2=");
         out.print(status.reading.spo2);
+    }
+    if (status.reading.pulse_bpm >= 0) {
         out.print(" pulse=");
         out.print(status.reading.pulse_bpm);
     }

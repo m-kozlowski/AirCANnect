@@ -46,7 +46,8 @@ public:
                                 uint32_t *id_out = nullptr,
                                 char *error_out = nullptr,
                                 size_t error_out_size = 0,
-                                uint64_t stop_at_free_bytes = 0) = 0;
+                                uint64_t stop_at_free_bytes = 0,
+                                StoragePathChange change = StoragePathChange::Removal) = 0;
 
     // status
     virtual bool status(StorageDeleteStatus &out,

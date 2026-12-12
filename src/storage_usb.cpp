@@ -41,6 +41,7 @@ sdmmc_card_t card{};
 bool raw_active = false;
 bool prevent_removal = false;
 bool eject_pending = false;
+uint64_t local_identity = 0;
 uint8_t *sector_buffer = nullptr;
 static constexpr size_t SectorBytes = 512;
 static constexpr size_t TransferBytes = 4096;
@@ -90,6 +91,8 @@ bool request(bool enabled) {
     if (enabled && snapshot.supported &&
         snapshot.state == StorageUsbState::Local && entry_allowed.load()) {
         stopped.store(false);
+        snapshot.write_transfers = 0;
+        snapshot.returned_unchanged = false;
         publish_locked(StorageUsbState::Preparing);
         accepted = true;
     } else if (!enabled && (snapshot.state == StorageUsbState::Shared ||
@@ -121,6 +124,7 @@ bool share() {
         return false;
     }
 
+    local_identity = Storage::mounted_sd_identity();
     Storage::unmount();
     sector_buffer = static_cast<uint8_t *>(
         heap_caps_malloc(TransferBytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
@@ -198,6 +202,11 @@ bool poll() {
 
 void restored(bool success) {
     xSemaphoreTake(mutex, portMAX_DELAY);
+#if AC_USB_SD_SUPPORTED
+    snapshot.returned_unchanged = success && !snapshot.write_transfers &&
+        local_identity && local_identity == Storage::mounted_sd_identity();
+    local_identity = 0;
+#endif
     publish_locked(success ? StorageUsbState::Restoring : StorageUsbState::Error,
                    success ? nullptr : "SD remount failed; no format attempted");
     xSemaphoreGive(mutex);
@@ -278,6 +287,11 @@ int32_t transfer(uint32_t lba, uint32_t offset, void *buffer,
         if (error != ESP_OK) break;
 
         if (write) {
+            if (!done) {
+                xSemaphoreTake(mutex, portMAX_DELAY);
+                ++snapshot.write_transfers;
+                xSemaphoreGive(mutex);
+            }
             memcpy(sector_buffer + skip, bytes + done, amount);
             error = sdmmc_write_sectors(&card, sector_buffer, sector, count);
         } else {

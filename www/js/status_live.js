@@ -210,11 +210,15 @@
 
     function renderOximetryRuntime(data) {
       const oxi = data && data.oximetry ? data.oximetry : {};
-      const sourceValid = !!(oxi.source_fresh && oxi.valid);
-      AirCANnect.ui.text("oxiSpo2", sourceValid ? oxi.spo2 : "--");
-      AirCANnect.ui.text("oxiPulse", sourceValid ? oxi.pulse_bpm : "--");
-      AirCANnect.ui.text("oxiTabSpo2", sourceValid ? oxi.spo2 : "--");
-      AirCANnect.ui.text("oxiTabPulse", sourceValid ? oxi.pulse_bpm : "--");
+      const hasSpo2 = oxi.source_fresh && Number.isFinite(oxi.spo2);
+      const hasPulse = oxi.source_fresh && Number.isFinite(oxi.pulse_bpm);
+      const spo2 = hasSpo2 ? oxi.spo2 : "--";
+      const pulse = hasPulse ? oxi.pulse_bpm : "--";
+
+      AirCANnect.ui.text("oxiSpo2", spo2);
+      AirCANnect.ui.text("oxiPulse", pulse);
+      AirCANnect.ui.text("oxiTabSpo2", spo2);
+      AirCANnect.ui.text("oxiTabPulse", pulse);
 
       const pi = oxi.source_fresh && Number.isFinite(oxi.pi_percent)
         ? AirCANnect.i18n.numberMessage(oxi.pi_percent, 3) : null;
@@ -242,7 +246,7 @@
       } else if (oxi.advertising) {
         badgeLabel = AirCANnect.i18n.message("ui.advertising");
         badgeStyle = "warn";
-      } else if (sourceValid) {
+      } else if (hasSpo2 || hasPulse) {
         badgeLabel = AirCANnect.i18n.message("status.ready");
         badgeStyle = "good";
       } else {
@@ -263,7 +267,7 @@
       let sourceStatus = AirCANnect.i18n.message("status.no_source");
       if (!oxi.enabled) {
         sourceStatus = AirCANnect.i18n.message("ui.off");
-      } else if (oxi.source_present && oxi.source_fresh && oxi.valid) {
+      } else if (oxi.source_present && (hasSpo2 || hasPulse)) {
         sourceStatus = AirCANnect.i18n.message("state.fresh");
       } else if (oxi.source_present && oxi.source_fresh &&
           oxi.contact_known && !oxi.contact_present) {
@@ -554,8 +558,13 @@
       if (statusLoadPromise) return statusLoadPromise;
 
       statusLoadPromise = (async () => {
+        const startSerial = AirCANnect.snapshots.read("status").serial;
         const response = await AirCANnect.http.requestOk("/api/status");
         const data = await response.json();
+
+        const current = AirCANnect.snapshots.read("status");
+        if (current.serial !== startSerial) return current.data;
+
         AirCANnect.snapshots.publish("status", data);
         return data;
       })();
@@ -839,11 +848,11 @@
 
     function renderLive(data) {
       const active = data && data.active;
-      const attached = data && data.attached;
+      const live = data && (data.attached || data.local_oximetry);
       const badge = document.getElementById("liveBadge");
       if (badge) {
-        AirCANnect.i18n.text(badge, attached ? AirCANnect.i18n.message("status.live") : active ? AirCANnect.i18n.message("status.starting") : AirCANnect.i18n.message("status.idle"));
-        badge.className = "badge " + (attached ? "good" : active ? "warn" : "");
+        AirCANnect.i18n.text(badge, live ? AirCANnect.i18n.message("status.live") : active ? AirCANnect.i18n.message("status.starting") : AirCANnect.i18n.message("status.idle"));
+        badge.className = "badge " + (live ? "good" : active ? "warn" : "");
       }
       if (!data || !data.samples) {
         updateCharts();
@@ -980,6 +989,37 @@
         AirCANnect.ui.message("oxiTabMsg", AirCANnect.i18n.error(error), false);
       }
     }
+
+    function setDashboardCardExpanded(button, expanded) {
+      document.getElementById(button.getAttribute("aria-controls")).hidden = !expanded;
+      button.setAttribute("aria-expanded", String(expanded));
+    }
+
+    function dashboardCardKey(button) {
+      return "aircannect.dashboard.expanded." + button.getAttribute("aria-controls");
+    }
+
+    AirCANnect.startup.register(() => {
+      for (const button of document.querySelectorAll(".dashboard-toggle")) {
+        try {
+          setDashboardCardExpanded(button, localStorage.getItem(dashboardCardKey(button)) === "1");
+        } catch {
+          // The markup supplies the default when browser storage is unavailable.
+        }
+      }
+    });
+
+    AirCANnect.actions.register("dashboard.toggle-card", (_event, button) => {
+      const expanded = button.getAttribute("aria-expanded") !== "true";
+      setDashboardCardExpanded(button, expanded);
+
+      try {
+        if (expanded) localStorage.setItem(dashboardCardKey(button), "1");
+        else localStorage.removeItem(dashboardCardKey(button));
+      } catch {
+        // The card still toggles for this page visit.
+      }
+    });
 
     AirCANnect.actions.register("therapy.command", (_event, element) =>
       therapy(element.dataset.value));

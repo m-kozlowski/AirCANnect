@@ -79,6 +79,11 @@ bool ExportCoordinator::endpoint_work_claimed() const {
 void ExportCoordinator::record_request(
     const ExportRequest &work, const ExportEndpointStatus &status) {
     auto &state = schedule(work.endpoint);
+    if (work.reason == ExportReason::PostTherapy) {
+        state.backfill_queued_generation = 0;
+        return;
+    }
+
     const bool full_sync = work.operation != ExportOperation::Check &&
                            work.reason != ExportReason::Maintenance && work.reason != ExportReason::Oximetry &&
                            !work.day[0];
@@ -90,7 +95,19 @@ void ExportCoordinator::record_request(
     if (full_sync) state.backfill_queued_generation = status.config_generation;
 }
 
-bool ExportCoordinator::request(const ExportRequest &work) {
+const char *ExportCoordinator::reconcile_block_reason() {
+    return storage_export_current_epoch_seconds_or_zero() ? nullptr : "clock_not_synchronized";
+}
+
+bool ExportCoordinator::request(const ExportRequest &work, const char **error) {
+    if (error) *error = nullptr;
+    if (work.operation == ExportOperation::Reconcile) {
+        if (const char *reason = reconcile_block_reason()) {
+            if (error) *error = reason;
+            return false;
+        }
+    }
+
     if (!task_) return false;
 
     const auto current = control_snapshot();
@@ -213,7 +230,7 @@ void ExportCoordinator::poll_post_therapy(
     if (post_therapy_.last_therapy_active) arm_post_therapy_after_stop(now_ms);
 
     maybe_finish_report_settle(report, stream_activity_active, now_ms);
-    queue_post_therapy(stream_activity_active, status, now_ms);
+    queue_post_therapy(report, stream_activity_active, status, now_ms);
     post_therapy_.last_therapy_active = false;
 }
 
@@ -271,7 +288,8 @@ void ExportCoordinator::maybe_finish_report_settle(
 }
 
 void ExportCoordinator::queue_post_therapy(
-    bool stream_activity_active, const ExportTaskControlSnapshot &status, uint32_t now_ms) {
+    const ExportReportActivity &report, bool stream_activity_active,
+    const ExportTaskControlSnapshot &status, uint32_t now_ms) {
     if (post_therapy_.report_settle_due_ms != 0) return;
 
     bool previous_active = false;
@@ -286,9 +304,12 @@ void ExportCoordinator::queue_post_therapy(
                 task_->defer_idle_until(id, state.post_therapy_due_ms);
             } else if (static_cast<int32_t>(now_ms - state.post_therapy_due_ms) >= 0) {
                 const auto current = control_snapshot();
-                const ExportRequest work{id, ExportOperation::Sync, ExportReason::PostTherapy};
+                ExportRequest work{id, ExportOperation::Sync, ExportReason::PostTherapy};
+                const auto &endpoint = current.endpoint(id);
+                work.session_days = report.session_days;
+
                 if (task_->request(work)) {
-                    record_request(work, current.endpoint(id));
+                    record_request(work, endpoint);
                     state.post_therapy_pending = false;
                     state.post_therapy_due_ms = 0;
                 } else {
@@ -343,14 +364,17 @@ void ExportCoordinator::queue_startup_checks(const ExportTaskControlSnapshot &st
     }
 }
 
-void ExportCoordinator::rearm_idle_backfill(ExportEndpoint id) {
-    schedule(id).backfill_queued_generation = 0;
-    if (status_snapshot_.endpoint(id).configured) idle_backfill_due_ms_ = 0;
+void ExportCoordinator::storage_returned() {
+    // release_media() discarded any unfinished check. A successful one is
+    // still recorded by the endpoint itself.
+    for (auto &state : endpoints_) state.check_requested_generation = 0;
 }
 
-void ExportCoordinator::oximetry_published(const ReportOximetryChange &change) {
+void ExportCoordinator::oximetry_published(
+    const ReportOximetryChange &change, const OximetryPublicationDays &days) {
     std::lock_guard<std::mutex> lock(oximetry_mutex_);
     oximetry_inbox_.merge(change);
+    smb_oximetry_inbox_.merge(days);
     oximetry_changed_.store(true);
 }
 
@@ -359,7 +383,12 @@ void ExportCoordinator::poll_idle_backfill(
     const ExportTaskControlSnapshot &status, uint32_t now_ms) {
     if (oximetry_changed_.exchange(false)) {
         std::lock_guard<std::mutex> lock(oximetry_mutex_);
-        if (oximetry_inbox_.file_published) rearm_idle_backfill(ExportEndpoint::Smb);
+        if (oximetry_inbox_.file_published && status.endpoint(ExportEndpoint::Smb).configured) {
+            pending_smb_oximetry_.merge(smb_oximetry_inbox_);
+            idle_backfill_due_ms_ = 0;
+        }
+        smb_oximetry_inbox_ = {};
+
         const auto &shq = status.endpoint(ExportEndpoint::SleepHq);
         if (shq.oximetry_generation && (oximetry_inbox_.csv_published ||
             (shq.prefer_oximetry_bin && oximetry_inbox_.file_published))) {
@@ -368,6 +397,13 @@ void ExportCoordinator::poll_idle_backfill(
         }
         oximetry_inbox_ = {};
     }
+
+    const uint64_t now_epoch = storage_export_current_epoch_seconds_or_zero();
+    if (!now_epoch) {
+        idle_backfill_due_ms_ = 0;
+        return;
+    }
+
     for (const auto id : status.order) {
         if (!status.endpoint(id).configured) schedule(id).backfill_queued_generation = 0;
         if (!check_settled(id, status)) {
@@ -388,10 +424,12 @@ void ExportCoordinator::poll_idle_backfill(
             schedule(id).backfill_queued_generation != current.config_generation;
         const bool reconcile = current.oximetry_generation &&
             (oximetry_generation_ != current.oximetry_generation ||
-             (current.oximetry_deadline && storage_export_current_epoch_seconds_or_zero() >= current.oximetry_deadline));
+             (current.oximetry_deadline && now_epoch >= current.oximetry_deadline));
         const bool supplement = !ready && current.oximetry_generation &&
             current.ready() && current.backfill_ready() && (reconcile || pending_oximetry_.pending);
-        if ((!ready && !supplement) || busy) continue;
+        const bool smb_publication = id == ExportEndpoint::Smb && current.configured &&
+            pending_smb_oximetry_.pending() && current.ready() && current.backfill_ready();
+        if ((!ready && !supplement && !smb_publication) || busy) continue;
 
         if (idle_backfill_due_ms_ == 0) {
             idle_backfill_due_ms_ = due_after(now_ms, AC_EXPORT_ACTIVITY_GRACE_MS);
@@ -401,9 +439,22 @@ void ExportCoordinator::poll_idle_backfill(
 
         ExportRequest work{id, ExportOperation::Sync,
             supplement ? ExportReason::Oximetry : ExportReason::IdleBackfill};
-        if (supplement && !reconcile)
+        // A clock arriving with a file can redate older recordings of its
+        // source. The directory day bounds discovery, not export reconciliation.
+        if (supplement && !reconcile && !pending_oximetry_.clock_file[0])
             copy_cstr(work.day, sizeof(work.day), pending_oximetry_.directory_day);
+        if (!ready && smb_publication && pending_smb_oximetry_.count) {
+            const auto &first = pending_smb_oximetry_.entries[0];
+            work.reason = ExportReason::Oximetry;
+            copy_cstr(work.oximetry_source, sizeof(work.oximetry_source), first.source);
+            copy_cstr(work.day, sizeof(work.day), first.day);
+        }
+
         if (task_->request(work)) {
+            if (id == ExportEndpoint::Smb) {
+                if (work.reason == ExportReason::Oximetry) pending_smb_oximetry_.pop_front();
+                else pending_smb_oximetry_ = {};
+            }
             if (supplement) {
                 oximetry_generation_ = current.oximetry_generation;
                 pending_oximetry_ = {};
@@ -421,7 +472,8 @@ bool ExportCoordinator::idle_backfill_pending(const ExportTaskControlSnapshot &s
         const auto &current = status.endpoint(id);
         if (current.configured && current.backfill_ready() &&
             current.definition->rule(ExportOperation::Sync, ExportReason::IdleBackfill) &&
-            schedule(id).backfill_queued_generation != current.config_generation) return true;
+            (schedule(id).backfill_queued_generation != current.config_generation ||
+             (id == ExportEndpoint::Smb && pending_smb_oximetry_.pending()))) return true;
     }
     return false;
 }

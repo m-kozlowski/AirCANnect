@@ -74,6 +74,10 @@ bool BleSensorProtocolEngine::matches(
         }
     }
 
+#if AC_WS20A_DISCOVERY_ENABLED
+    if (ws20a_name(name.c_str())) return true;
+#endif
+
     return oxyii_manufacturer ||
            device->isAdvertisingService(NimBLEUUID("1822")) ||
            device->isAdvertisingService(NimBLEUUID(
@@ -132,6 +136,11 @@ bool BleSensorProtocolEngine::subscribe(NimBLEClient *client, const char *name) 
         if (subscribe_pc60fw()) return true;
     }
 
+    if (ws20a_name(name)) {
+        active_protocol_ = ActiveProtocol::Ws20a;
+        if (subscribe_ws20a()) return true;
+    }
+
     reset();
     return false;
 }
@@ -147,8 +156,21 @@ void BleSensorProtocolEngine::invalidate_connection() {
 #endif
 }
 
+#if AC_OXIMETRY_BLE_ENABLED
+bool BleSensorProtocolEngine::LivePoll::take(uint32_t now) {
+    if (armed && static_cast<int32_t>(now - deadline) < 0) return false;
+
+    // Absorb normal scheduling jitter. After a stall start a fresh period
+    // rather than following the overdue query with another almost immediately.
+    deadline = (armed && now - deadline < Period / 2 ? deadline : now) + Period;
+    armed = true;
+    return true;
+}
+#endif
+
 void BleSensorProtocolEngine::on_connected() {
 #if AC_OXIMETRY_BLE_ENABLED
+    live_poll_ = {};
     switch (active_protocol_) {
         case ActiveProtocol::Viatom:
             viatom_on_connected();
@@ -160,6 +182,7 @@ void BleSensorProtocolEngine::on_connected() {
         case ActiveProtocol::Plx:
         case ActiveProtocol::Nonin:
         case ActiveProtocol::Pc60fw:
+        case ActiveProtocol::Ws20a:
             break;
     }
 #endif
@@ -172,6 +195,7 @@ void BleSensorProtocolEngine::reset() {
     viatom_reset();
     oxyii_reset();
     pc60fw_used_ = 0;
+    ws20a_used_ = 0;
     client_ = nullptr;
 #endif
     active_protocol_ = ActiveProtocol::None;
@@ -196,6 +220,7 @@ void BleSensorProtocolEngine::poll(uint32_t now_ms, O2RingRecordingImport *recor
         case ActiveProtocol::Plx:
         case ActiveProtocol::Nonin:
         case ActiveProtocol::Pc60fw:
+        case ActiveProtocol::Ws20a:
             break;
     }
 #else
@@ -303,6 +328,9 @@ void BleSensorProtocolEngine::process_notification(
         case ActiveProtocol::Pc60fw:
             pc60fw_notify(notification.bytes, notification.length);
             break;
+        case ActiveProtocol::Ws20a:
+            ws20a_notify(notification.bytes, notification.length);
+            break;
         case ActiveProtocol::None:
             break;
     }
@@ -312,6 +340,7 @@ void BleSensorProtocolEngine::reset_fragment_assemblers() {
     viatom_reset_rx();
     oxyii_reset_rx();
     pc60fw_used_ = 0;
+    ws20a_used_ = 0;
 }
 #endif
 

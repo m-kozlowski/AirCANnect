@@ -155,11 +155,11 @@ bool StorageSyncEngine::release_media() {
     if (!lock(0)) return false;
 
     reset_run_locked(false);
+    session_days_.reset();
     metadata_loaded_ = false;
     metadata_save_pending_ = false;
     pending_metadata_bytes_.reset();
     retry_due_ms_ = 0;
-    post_therapy_requested_.store(false);
     status_.pending = false;
     status_.state = config_.enabled ? StorageSyncState::Idle
                                    : StorageSyncState::Disabled;
@@ -202,8 +202,6 @@ void StorageSyncEngine::reset_run_locked(bool keep_status) {
     pending_done_day_[0] = '\0';
     pending_state_bytes_.reset();
     day_load_resume_phase_ = WorkPhase::NextFile;
-    pending_state_uploaded_ = 0;
-    pending_state_skipped_ = 0;
     if (!keep_status) {
         const StorageSyncPersistentStatus preserved = status_;
         status_ = StorageSyncStatus();
@@ -584,6 +582,12 @@ bool StorageSyncEngine::begin_run_locked() {
         fail_locked("state_path_too_long");
         return false;
     }
+    if (kind != RunKind::IdleBackfill) {
+        publication_source_[0] = 0;
+        publication_day_[0] = 0;
+    }
+    if (publication_source_[0] && !select_oximetry_source_locked(publication_source_)) return false;
+
     if (!metadata_loaded_) {
         phase_ = WorkPhase::LoadMetadata;
     } else {
@@ -591,11 +595,19 @@ bool StorageSyncEngine::begin_run_locked() {
             ? WorkPhase::ResolveHost
             : WorkPhase::LoadInventory;
     }
+    if (kind == RunKind::PostTherapy) {
+        const size_t count = session_days_ ? session_days_->size() : 0;
+        Log::logf(CAT_EXPORT, LOG_INFO,
+                  "[SMB] started reason=post_therapy endpoint=%s session_days=%u\n",
+                  config_.endpoint, unsigned(count));
+        return true;
+    }
     Log::logf(CAT_EXPORT,
               LOG_INFO,
-              "[SMB] started reason=%s endpoint=%s\n",
+              "[SMB] started reason=%s endpoint=%s source=%s day=%s\n",
               status_.pending_reason[0] ? status_.pending_reason : "manual",
-              config_.endpoint);
+              config_.endpoint, publication_source_[0] ? publication_source_ : "*",
+              publication_day_[0] ? publication_day_ : "*");
     return true;
 }
 
@@ -695,10 +707,15 @@ void StorageSyncEngine::finish_metadata_load_locked() {
 }
 
 ExportStep StorageSyncEngine::step_load_inventory_locked() {
+    const StorageScanChildren empty;
+    const bool session = current_run_kind_ == RunKind::PostTherapy;
+    const auto &days = session_days_ ? *session_days_ : empty;
+
     char error[AC_STORAGE_ERROR_MAX] = {};
     const StorageExportInventoryLoadResult result =
         inventory_session_.poll_catalog(inventory_state_dir(), error, sizeof(error),
-                                        oximetry_source_, !oximetry_source_);
+                                        oximetry_source_, !session && !oximetry_source_,
+                                        publication_day_, session ? &days : nullptr);
     if (result == StorageExportInventoryLoadResult::Waiting) {
         return ExportStep::Waiting;
     }
@@ -714,7 +731,7 @@ ExportStep StorageSyncEngine::step_load_inventory_locked() {
     }
 
     if (!oximetry_source_) source_catalog_ = inventory_session_.catalog();
-    phase_ = oximetry_source_ ? WorkPhase::NextFile : WorkPhase::ResolveHost;
+    phase_ = source_catalog_ && oximetry_source_ ? WorkPhase::NextFile : WorkPhase::ResolveHost;
     return ExportStep::Working;
 }
 
@@ -746,7 +763,7 @@ ExportStep StorageSyncEngine::step_load_datalog_day_locked() {
     char error[AC_STORAGE_ERROR_MAX] = {};
     const StorageExportInventoryLoadResult result =
         inventory_session_.poll_datalog_day(
-            export_planner_, error, sizeof(error));
+            inventory_state_dir(), oximetry_source_, export_planner_, error, sizeof(error));
     if (result == StorageExportInventoryLoadResult::Waiting) {
         return ExportStep::Waiting;
     }
@@ -765,7 +782,8 @@ ExportStep StorageSyncEngine::step_load_datalog_day_locked() {
     return ExportStep::Working;
 }
 
-bool StorageSyncEngine::request_sync_with_kind(RunKind kind, const char *label) {
+bool StorageSyncEngine::request_sync_with_kind(RunKind kind, const char *label,
+                                               const char *source, const char *day) {
     if (!lock(0)) {
         Log::logf(CAT_EXPORT, LOG_WARN,
                   "[SMB] %s request rejected reason=lock_timeout\n",
@@ -782,7 +800,24 @@ bool StorageSyncEngine::request_sync_with_kind(RunKind kind, const char *label) 
         unlock();
         return false;
     }
+        // The coordinator scheduled from a snapshot. Preserve the live retry
+    // deadline if a broader run claimed the engine in the meantime.
+    if (source && status_.state != StorageSyncState::Idle) {
+        const bool waiting = status_.pending ||
+            (status_.state == StorageSyncState::Error && retry_due_ms_ != 0);
+
+        const bool covered = waiting && pending_run_kind_ != RunKind::StartupCheck &&
+            pending_run_kind_ != RunKind::ScheduledReconcile &&
+            pending_run_kind_ != RunKind::PostTherapy &&
+            (pending_run_kind_ != RunKind::IdleBackfill || !publication_source_[0]);
+
+        unlock();
+        return covered;
+    }
+
     if (status_.state != StorageSyncState::Working) {
+        copy_cstr(publication_source_, sizeof(publication_source_), source ? source : "");
+        copy_cstr(publication_day_, sizeof(publication_day_), day ? day : "");
         status_.pending = true;
         status_.state = StorageSyncState::Pending;
         pending_run_kind_ = kind;
@@ -810,9 +845,11 @@ bool StorageSyncEngine::request_startup_check() {
     return request_sync_with_kind(RunKind::StartupCheck, "startup_check");
 }
 
-bool StorageSyncEngine::request_idle_backfill() {
+bool StorageSyncEngine::request_idle_backfill(const char *source, const char *day) {
+    if ((source || day) && (!source || !oximetry_source_valid(source) ||
+                            !day || !storage_export_is_datalog_day_name(day))) return false;
     return request_sync_with_kind(RunKind::IdleBackfill,
-                                  SYNC_REASON_IDLE_BACKFILL);
+                                  SYNC_REASON_IDLE_BACKFILL, source, day);
 }
 
 bool StorageSyncEngine::request_manual_reconcile() {
@@ -833,7 +870,6 @@ void StorageSyncEngine::cancel_scheduled_reconcile() {
 }
 
 void StorageSyncEngine::cancel_post_therapy_sync() {
-    post_therapy_requested_.store(false);
     cancel_post_therapy_requested_.store(true);
 }
 
@@ -857,39 +893,14 @@ bool StorageSyncEngine::queue_post_therapy_locked(uint32_t now_ms) {
     return true;
 }
 
-void StorageSyncEngine::queue_deferred_post_therapy_locked(uint32_t now_ms) {
-    if (!post_therapy_requested_.load()) return;
-    if (!status_.enabled || !status_.configured) {
-        post_therapy_requested_.store(false);
-        return;
-    }
-    if (status_.state == StorageSyncState::Working) return;
-    post_therapy_requested_.store(false);
-    (void)queue_post_therapy_locked(now_ms);
-}
+bool StorageSyncEngine::request_post_therapy_sync(std::shared_ptr<const StorageScanChildren> days) {
+    // ExportTask retains the request and its scope until the engine accepts it.
+    if (!lock(0)) return false;
 
-bool StorageSyncEngine::request_post_therapy_sync() {
-    if (!lock(0)) {
-        post_therapy_requested_.store(true);
-        return true;
-    }
-    if (!status_.enabled || !status_.configured) {
-        Log::logf(CAT_EXPORT,
-                  LOG_INFO,
-                  "[SMB] post-therapy request ignored enabled=%u "
-                  "configured=%u\n",
-                  status_.enabled ? 1u : 0u,
-                  status_.configured ? 1u : 0u);
-        unlock();
-        return false;
-    }
-    if (status_.state == StorageSyncState::Working) {
-        post_therapy_requested_.store(true);
-    } else {
-        (void)queue_post_therapy_locked(nonzero_millis(millis()));
-    }
+    const bool accepted = queue_post_therapy_locked(nonzero_millis(millis()));
+    if (accepted) session_days_ = std::move(days);
     unlock();
-    return true;
+    return accepted;
 }
 
 bool StorageSyncEngine::prepare_upload_buffer_locked() {
@@ -960,11 +971,9 @@ bool StorageSyncEngine::next_file_locked() {
                     fail_locked("done_marker_path_failed");
                     return false;
                 }
-                phase_ = !state_batch_.empty()
-                    ? WorkPhase::FlushState
-                    : pending_done_day_[0]
-                        ? WorkPhase::WriteDoneMarker
-                        : WorkPhase::NextFile;
+                state_batch_.clear();
+                phase_ = pending_done_day_[0] ? WorkPhase::WriteDoneMarker
+                                              : WorkPhase::NextFile;
                 return true;
             }
             return plan_file_locked(item);
@@ -984,15 +993,9 @@ bool StorageSyncEngine::next_file_locked() {
             fail_locked("unexpected_planner_decision");
             return false;
         case StorageExportPlannerResult::Done:
-            if (!state_batch_.empty()) {
-                phase_ = WorkPhase::FlushState;
-            } else if (source_catalog_ && (oximetry_source_ = source_catalog_->next_oximetry_source(source_cursor_))) {
-                const int n = snprintf(source_state_dir_, sizeof(source_state_dir_), "%s/ox/%s",
-                                       state_dir_, oximetry_source_);
-                if (n < 0 || size_t(n) >= sizeof(source_state_dir_)) {
-                    fail_locked("state_path_too_long");
-                    return false;
-                }
+            state_batch_.clear();
+            if (const char *source = source_catalog_ ? source_catalog_->next_oximetry_source(source_cursor_) : nullptr) {
+                if (!select_oximetry_source_locked(source)) return false;
                 inventory_session_.reset();
                 export_planner_.reset();
                 phase_ = WorkPhase::LoadInventory;
@@ -1004,6 +1007,16 @@ bool StorageSyncEngine::next_file_locked() {
             fail_locked(error[0] ? error : "planner_failed");
             return false;
     }
+    return true;
+}
+
+bool StorageSyncEngine::select_oximetry_source_locked(const char *source) {
+    const int n = snprintf(source_state_dir_, sizeof(source_state_dir_), "%s/ox/%s", state_dir_, source);
+    if (n < 0 || size_t(n) >= sizeof(source_state_dir_)) {
+        fail_locked("state_path_too_long");
+        return false;
+    }
+    oximetry_source_ = source;
     return true;
 }
 
@@ -1020,7 +1033,7 @@ bool StorageSyncEngine::begin_export_planner_locked(char *error_out,
     config.state_dir = inventory_state_dir();
     config.now_epoch = storage_export_current_epoch_seconds_or_zero();
     config.skip_completed_finalized_datalog_days =
-        !run_kind_is_reconcile(current_run_kind_);
+        current_run_kind_ != RunKind::PostTherapy && !run_kind_is_reconcile(current_run_kind_);
     return export_planner_.begin(config,
                                  catalog,
                                  error_out,
@@ -1053,23 +1066,8 @@ bool StorageSyncEngine::queue_current_state_locked() {
         return false;
     }
 
-    if (current_file_.completion == FileCompletion::Uploaded) {
-        pending_state_uploaded_++;
-    } else {
-        pending_state_skipped_++;
-    }
-
-    const bool batch_state = current_file_.batch_state;
-    clear_current_file_locked();
-    phase_ = batch_state ? WorkPhase::NextFile : WorkPhase::FlushState;
+    phase_ = WorkPhase::FlushState;
     return true;
-}
-
-void StorageSyncEngine::commit_pending_file_counts_locked() {
-    status_.files_uploaded += pending_state_uploaded_;
-    status_.files_skipped += pending_state_skipped_;
-    pending_state_uploaded_ = 0;
-    pending_state_skipped_ = 0;
 }
 
 bool StorageSyncEngine::schedule_completed_datalog_day_locked(const char *day) {
@@ -1092,8 +1090,7 @@ bool StorageSyncEngine::schedule_completed_datalog_day_locked(const char *day) {
 bool StorageSyncEngine::prepare_state_file_locked() {
     if (pending_state_bytes_) return pending_state_path_[0] != '\0';
 
-    const char *state_path = state_batch_.first_state_path();
-    if (!state_path || !state_path[0]) return false;
+    const char *state_path = current_file_.state_path;
     const StorageExportInventoryView *inventory =
         inventory_session_.inventory_for_state_path(inventory_state_dir(), state_path);
     if (!inventory) return false;
@@ -1167,7 +1164,7 @@ bool StorageSyncEngine::plan_file_locked(const StorageExportPlannerItem &item) {
     copy_cstr(current_file_.state_path,
               sizeof(current_file_.state_path),
               item.state_path);
-    current_file_.batch_state =
+    current_file_.shared_receipt =
         item.state_write_mode == StorageExportStateWriteMode::Append;
     current_file_.local_state_complete = item.local_state_complete;
     if (current_file_.local_state_complete) {
@@ -1220,8 +1217,6 @@ void StorageSyncEngine::finish_run_locked() {
     pending_state_path_[0] = '\0';
     pending_done_day_[0] = '\0';
     pending_state_bytes_.reset();
-    pending_state_uploaded_ = 0;
-    pending_state_skipped_ = 0;
     clear_current_file_locked();
     ensured_remote_dir_[0] = '\0';
     const bool current_run_verify = run_kind_is_verify(current_run_kind_);
@@ -1301,7 +1296,7 @@ void StorageSyncEngine::finish_run_locked() {
                   SYNC_METADATA_FILE);
     }
     current_run_kind_ = RunKind::Manual;
-    queue_deferred_post_therapy_locked(status_.updated_ms);
+    session_days_.reset();
     publish_runtime_locked();
 }
 
@@ -1376,8 +1371,6 @@ void StorageSyncEngine::fail_locked(const char *error) {
     pending_state_path_[0] = '\0';
     pending_done_day_[0] = '\0';
     pending_state_bytes_.reset();
-    pending_state_uploaded_ = 0;
-    pending_state_skipped_ = 0;
     ensured_remote_dir_[0] = '\0';
     status_.state = StorageSyncState::Error;
     status_.pending = false;
@@ -1490,7 +1483,6 @@ bool StorageSyncEngine::cancel_scheduled_reconcile_locked() {
 bool StorageSyncEngine::cancel_post_therapy_locked() {
     if (!cancel_post_therapy_requested_.exchange(false)) return false;
 
-    post_therapy_requested_.store(false);
     const bool current = status_.state == StorageSyncState::Working &&
                          current_run_kind_ == RunKind::PostTherapy;
     const bool pending = pending_run_kind_ == RunKind::PostTherapy &&
@@ -1498,6 +1490,7 @@ bool StorageSyncEngine::cancel_post_therapy_locked() {
                           status_.state == StorageSyncState::Error);
     if (!current && !pending) return false;
 
+    session_days_.reset();
     reset_run_locked(false);
     status_.state = status_.enabled && status_.configured
         ? StorageSyncState::Idle : StorageSyncState::Disabled;
@@ -1535,7 +1528,6 @@ bool StorageSyncEngine::prepare_step_locked(uint32_t now_ms, ExportStep &result)
         return false;
     }
     queue_retry_locked(now_ms);
-    queue_deferred_post_therapy_locked(now_ms);
 
     if (abort_requested_.load() &&
         status_.state == StorageSyncState::Working) {
@@ -1627,13 +1619,6 @@ ExportStep StorageSyncEngine::step_validate_local_locked() {
 }
 
 ExportStep StorageSyncEngine::step_flush_state_locked() {
-    if (state_batch_.empty()) {
-        commit_pending_file_counts_locked();
-        phase_ = pending_done_day_[0] ? WorkPhase::WriteDoneMarker
-                                      : WorkPhase::NextFile;
-        return ExportStep::Working;
-    }
-
     const StorageFileClientResult io_result = state_io_.poll();
     if (io_result == StorageFileClientResult::Waiting) {
         return ExportStep::Waiting;
@@ -1645,22 +1630,20 @@ ExportStep StorageSyncEngine::step_flush_state_locked() {
     }
     if (io_result == StorageFileClientResult::Ready) {
         state_io_.reset();
-        state_batch_.erase_state_path(pending_state_path_);
+        // The day inventory predates this run; keep its new rows for the next file.
+        if (!current_file_.shared_receipt) state_batch_.erase_state_path(pending_state_path_);
         pending_state_path_[0] = '\0';
         pending_state_bytes_.reset();
-        if (state_batch_.empty()) {
-            commit_pending_file_counts_locked();
-            phase_ = pending_done_day_[0] ? WorkPhase::WriteDoneMarker
-                                          : WorkPhase::NextFile;
-        }
+
+        if (current_file_.completion == FileCompletion::Uploaded) status_.files_uploaded++;
+        else status_.files_skipped++;
+
+        clear_current_file_locked();
+        phase_ = WorkPhase::NextFile;
         return ExportStep::Working;
     }
 
-    const char *state_path = state_batch_.first_state_path();
-    if (!state_path || !state_path[0]) {
-        fail_locked("state_path_missing");
-        return ExportStep::Idle;
-    }
+    const char *state_path = current_file_.state_path;
     if (!inventory_session_.inventory_for_state_path(inventory_state_dir(), state_path)) {
         char day[9] = {};
         if (!storage_export_state_path_datalog_day(inventory_state_dir(),
@@ -1678,7 +1661,7 @@ ExportStep StorageSyncEngine::step_flush_state_locked() {
         fail_locked("state_file_build_failed");
         return ExportStep::Idle;
     }
-    const OperationAdmission admission = state_io_.request_replace(
+    const OperationAdmission admission = inventory_session_.replace_receipt(state_io_,
         pending_state_path_,
         pending_state_bytes_,
         next_storage_generation_locked());
@@ -1725,7 +1708,7 @@ ExportStep StorageSyncEngine::step_write_done_marker_locked() {
         fail_locked("done_marker_build_failed");
         return ExportStep::Idle;
     }
-    const OperationAdmission admission = state_io_.request_replace(
+    const OperationAdmission admission = inventory_session_.replace_receipt(state_io_,
         pending_state_path_,
         pending_state_bytes_,
         next_storage_generation_locked());

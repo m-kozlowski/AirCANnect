@@ -4,8 +4,10 @@
 #include <esp_http_client.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string>
 
 #include "background_operation_control.h"
+#include "large_allocator.h"
 #include "large_text_buffer.h"
 #include "sleephq_protocol.h"
 #if AC_STACK_PROFILE_ENABLED
@@ -28,9 +30,11 @@ struct SleepHqConfig {
 };
 
 struct SleepHqImportInfo {
+    using Text = std::basic_string<char, std::char_traits<char>, LargeAllocator<char>>;
+
     uint32_t id = 0;
     char status[AC_SLEEPHQ_STATUS_MAX] = {};
-    char failed_reason[AC_SLEEPHQ_ERROR_MAX] = {};
+    Text failed_reason;
     bool accepts_files = false;
 };
 
@@ -92,15 +96,15 @@ public:
                      const BackgroundOperationControl *operation = nullptr);
     bool upload_file(const SleepHqUploadRequest &request,
                      SleepHqUploadResult &out);
-    bool list_team_files(uint32_t team_id,
-                         const char *path_prefix,
-                         uint32_t page,
-                         uint32_t per_page,
-                         SleepHqRemoteFileCallback callback,
-                         void *ctx,
-                         size_t &count,
-                         bool &has_more,
-                         const BackgroundOperationControl *operation = nullptr);
+    bool list_processed_day_files(uint32_t team_id,
+                                  const char *day_path,
+                                  uint32_t page,
+                                  uint32_t per_page,
+                                  SleepHqRemoteFileCallback callback,
+                                  void *ctx,
+                                  size_t &count,
+                                  bool &has_more,
+                                  const BackgroundOperationControl *operation = nullptr);
     bool list_import_files(uint32_t import_id,
                            uint32_t page,
                            uint32_t per_page,

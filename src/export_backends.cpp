@@ -9,6 +9,7 @@ namespace aircannect {
 namespace {
 
 constexpr ExportOperationRule SMB_RULES[] = {
+    {ExportOperation::Sync, ExportReason::Oximetry, true},
     {ExportOperation::Check, ExportReason::Startup},
     {ExportOperation::Sync, ExportReason::Manual},
     {ExportOperation::Sync, ExportReason::IdleBackfill},
@@ -37,7 +38,10 @@ bool request_engine(StorageSyncEngine &engine, const ExportRequest &request) {
                 : engine.request_manual_reconcile();
         case ExportOperation::Sync:
             if (request.reason == ExportReason::PostTherapy) {
-                return engine.request_post_therapy_sync();
+                return engine.request_post_therapy_sync(request.session_days);
+            }
+            if (request.reason == ExportReason::Oximetry) {
+                return engine.request_idle_backfill(request.oximetry_source, request.day);
             }
             if (request.reason == ExportReason::IdleBackfill) {
                 return engine.request_idle_backfill();
@@ -55,7 +59,7 @@ bool request_engine(SleepHqSyncEngine &engine, const ExportRequest &request) {
                                         ? "startup_check" : "manual");
     }
     if (request.reason == ExportReason::PostTherapy) {
-        return engine.request_post_therapy_sync();
+        return engine.request_post_therapy_sync(request.session_days);
     }
     if (request.day[0]) return engine.request_sync_day(request.day, "manual_day");
 

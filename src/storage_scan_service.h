@@ -5,6 +5,7 @@
 #include <freertos/semphr.h>
 
 #include "storage_scan_port.h"
+#include "storage_slot_releases.h"
 
 namespace aircannect {
 
@@ -24,6 +25,7 @@ public:
     void set_paused(bool paused);
     bool step();
     bool release_media();
+    StorageSlotCounts slot_counts() const { return releases_.counts(); }
 
     // scan requests
     OperationSubmission request_scan(
@@ -78,6 +80,7 @@ private:
     Job *job_ = nullptr;
     bool completion_ready_ = false;
     StorageScanCompletion completion_;
+    StorageSlotReleases<1> releases_;
     uint32_t next_ticket_id_ = 0;
 };
 

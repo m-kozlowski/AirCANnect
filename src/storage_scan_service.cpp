@@ -1,12 +1,14 @@
 #include "storage_scan_service.h"
 #include "storage_access.h"
 
+#include <algorithm>
 #include <new>
 #include <string.h>
 #include <utility>
 
 #include <FS.h>
 
+#include "debug_log.h"
 #include "large_object.h"
 #include "memory_manager.h"
 #include "storage_directory.h"
@@ -27,26 +29,70 @@ struct StorageScanService::Job {
     struct Root {
         char path[AC_STORAGE_PATH_MAX] = {};
         bool recursive = false;
+        std::shared_ptr<const StorageScanChildren> children;
     };
 
     struct WalkFrame {
         char path[AC_STORAGE_PATH_MAX] = {};
         bool recursive = false;
         uint8_t root_index = 0;
-        File directory;
+        StorageDirectory directory;
     };
 
     bool active = false;
-    bool abandoned = false;
+    OperationOutcome failure = OperationOutcome::retry();
     bool include_directories = false;
     StorageScanCommand::Filter filter = nullptr;
+    std::shared_ptr<StorageScanVisitor> visitor;
     OperationTicket ticket;
     Root roots[AC_STORAGE_SCAN_ROOT_MAX];
     size_t root_count = 0;
     size_t root_index = 0;
+    size_t child_index = 0;
     WalkFrame walk[SCAN_MAX_DEPTH];
     size_t walk_depth = 0;
     std::shared_ptr<StorageScanSnapshot> snapshot;
+
+    bool reject_path(const char *&error, const char *reason, const char *parent, const char *child) {
+        failure = OperationOutcome::failed();
+        error = reason;
+        const auto generation = static_cast<unsigned long>(ticket.generation);
+        const size_t lengths[] = {strlen(parent), strlen(child)};
+
+        // Leave room for the category, reason, generation and field labels.
+        constexpr size_t inline_bytes = 96;
+        if (lengths[0] + lengths[1] <= inline_bytes) {
+            Log::logf(CAT_STORAGE, LOG_WARN,
+                      "[SCAN] %s generation=%lu parent='%s' child='%s'\n",
+                      reason, generation, parent, child);
+            return false;
+        }
+
+        const auto id = static_cast<unsigned long>(ticket.id);
+        Log::logf(CAT_STORAGE, LOG_WARN,
+                  "[SCAN] %s generation=%lu id=%lu parent_bytes=%zu child_bytes=%zu\n",
+                  reason, generation, id, lengths[0], lengths[1]);
+
+        constexpr size_t chunk_bytes = 120;
+        const char *parts[] = {parent, child};
+        for (size_t i = 0; i < 2; ++i) {
+            const char *part = parts[i];
+            for (size_t offset = 0; offset < lengths[i];) {
+                size_t count = std::min(chunk_bytes, lengths[i] - offset);
+
+                // Keep UTF-8 characters intact across log records.
+                while (count > 1 && (static_cast<unsigned char>(part[offset + count]) & 0xc0) == 0x80)
+                    --count;
+
+                Log::logf(CAT_STORAGE, LOG_WARN,
+                          "[SCAN] id=%lu %s[%zu]='%.*s'\n",
+                          id, i == 0 ? "parent" : "child", offset,
+                          static_cast<int>(count), part + offset);
+                offset += count;
+            }
+        }
+        return false;
+    }
 };
 
 StorageScanService::~StorageScanService() {
@@ -132,6 +178,9 @@ OperationSubmission StorageScanService::request_scan(
         if (!command.roots[i].path ||
             strlen(command.roots[i].path) >= AC_STORAGE_PATH_MAX ||
             !storage_user_path_valid(command.roots[i].path)) {
+            Log::logf(CAT_STORAGE, LOG_WARN, "[SCAN] invalid root[%u]='%.*s'\n",
+                      static_cast<unsigned>(i), static_cast<int>(AC_STORAGE_PATH_MAX),
+                      command.roots[i].path ? command.roots[i].path : "(null)");
             return OperationSubmission::rejected();
         }
     }
@@ -150,12 +199,14 @@ OperationSubmission StorageScanService::request_scan(
     job_->ticket = next_ticket_locked(command.generation);
     job_->include_directories = command.include_directories;
     job_->filter = command.filter;
+    job_->visitor = command.visitor;
     job_->root_count = command.root_count;
     for (size_t i = 0; i < command.root_count; ++i) {
         copy_cstr(job_->roots[i].path,
                   sizeof(job_->roots[i].path),
                   command.roots[i].path);
         job_->roots[i].recursive = command.roots[i].recursive;
+        job_->roots[i].children = command.roots[i].children;
     }
 
     std::shared_ptr<StorageScanSnapshot> snapshot(
@@ -169,36 +220,24 @@ OperationSubmission StorageScanService::request_scan(
     job_->snapshot = std::move(snapshot);
 
     const OperationTicket ticket = job_->ticket;
+    releases_.admit(ticket);
     unlock();
     wake();
     return OperationSubmission::accepted(ticket);
 }
 
 bool StorageScanService::abandon(OperationTicket ticket) {
-    if (!ticket.valid() || !lock(50)) return false;
-
-    if (job_->active && job_->ticket == ticket) {
-        job_->abandoned = true;
-        unlock();
-        wake();
-        return true;
-    }
-    if (completion_ready_ && completion_.ticket == ticket) {
-        completion_ = {};
-        completion_ready_ = false;
-        unlock();
-        return true;
-    }
-
-    unlock();
-    return false;
+    if (!releases_.request(ticket)) return false;
+    wake();
+    return true;
 }
 
 bool StorageScanService::take_completion(
     OperationTicket ticket,
     StorageScanCompletion &completion) {
     if (!ticket.valid() || !lock()) return false;
-    if (!completion_ready_ || completion_.ticket != ticket) {
+    if (!completion_ready_ || completion_.ticket != ticket ||
+        !releases_.remove(ticket, StorageSlotAction::None)) {
         unlock();
         return false;
     }
@@ -276,6 +315,10 @@ bool StorageScanService::append_entry_locked(const char *path,
                                              uint64_t modified) {
     if (!job_->snapshot || !path || !path[0]) return false;
 
+    if (job_->visitor && !job_->visitor->collect({path, directory, root_index, size, modified})) {
+        return true;
+    }
+
     StorageScanSnapshot &snapshot = *job_->snapshot;
     const size_t path_length = strlen(path) + 1;
     if (!reserve_entries_locked(snapshot.entry_count_ + 1) ||
@@ -301,53 +344,62 @@ bool StorageScanService::push_directory_locked(const char *path,
                                                uint8_t root_index,
                                                const char *&error) {
     if (job_->walk_depth >= SCAN_MAX_DEPTH) {
-        error = "scan_depth_exceeded";
-        return false;
+        return job_->reject_path(error, "scan_depth_exceeded", path, "");
     }
 
-    File directory = Storage::open(path, "r");
-    if (!directory || !directory.isDirectory()) {
-        if (directory) directory.close();
+    Job::WalkFrame &frame = job_->walk[job_->walk_depth];
+    if (!frame.directory.open(path)) {
         error = "scan_directory_open_failed";
         return false;
     }
 
-    Job::WalkFrame &frame = job_->walk[job_->walk_depth++];
+    ++job_->walk_depth;
     copy_cstr(frame.path, sizeof(frame.path), path);
     frame.recursive = recursive;
     frame.root_index = root_index;
-    frame.directory = directory;
     return true;
 }
 
 bool StorageScanService::start_next_root_locked(const char *&error) {
     while (job_->root_index < job_->root_count) {
-        const size_t root_index = job_->root_index++;
+        const size_t root_index = job_->root_index;
         const Job::Root &root = job_->roots[root_index];
 
-        bool exists = false;
-        bool directory = false;
-        uint64_t size = 0;
-        time_t last_write = 0;
-        {
-            File node = Storage::open(root.path, "r");
-            if (node) {
-                exists = true;
-                directory = node.isDirectory();
-                size = directory ? 0 : node.size();
-                last_write = node.getLastWrite();
-                node.close();
+        char child_path[AC_STORAGE_PATH_MAX] = {};
+        const char *path = root.path;
+        if (root.children) {
+            if (job_->child_index == root.children->size()) {
+                ++job_->root_index;
+                job_->child_index = 0;
+                continue;
             }
+            const char *name = (*root.children)[job_->child_index++].c_str();
+            if (!*name || *name == '/' || name[strlen(name) - 1] == '/' ||
+                !storage_append_child_path(path, name, child_path, sizeof(child_path)) ||
+                !storage_user_path_valid(child_path)) {
+                return job_->reject_path(error, "scan_child_path_invalid", path, name);
+            }
+            path = child_path;
+        } else {
+            ++job_->root_index;
         }
-        if (!exists) continue;
 
+        struct stat info{};
+        if (!Storage::file_stat(path, info)) {
+            if (errno == ENOENT) return true;
+            error = "scan_root_stat_failed";
+            return false;
+        }
+        const bool directory = S_ISDIR(info.st_mode);
+        const uint64_t size = directory ? 0 : info.st_size;
+        const auto last_write = info.st_mtime;
         const uint64_t modified = last_write > 0
             ? static_cast<uint64_t>(last_write)
             : 0;
 
         if (directory) {
             if (job_->include_directories &&
-                !append_entry_locked(root.path,
+                !append_entry_locked(path,
                                      true,
                                      static_cast<uint8_t>(root_index),
                                      0,
@@ -355,13 +407,13 @@ bool StorageScanService::start_next_root_locked(const char *&error) {
                 error = "scan_snapshot_alloc_failed";
                 return false;
             }
-            return push_directory_locked(root.path,
+            return push_directory_locked(path,
                                          root.recursive,
                                          static_cast<uint8_t>(root_index),
                                          error);
         }
 
-        if (!append_entry_locked(root.path,
+        if (!append_entry_locked(path,
                                  false,
                                  static_cast<uint8_t>(root_index),
                                  size,
@@ -379,10 +431,13 @@ bool StorageScanService::scan_next_entry_locked(const char *&error) {
 
     Job::WalkFrame &frame = job_->walk[job_->walk_depth - 1];
     StorageDirChild child;
-    if (!storage_read_next_dir_child(frame.directory, child)) {
-        {
-            frame.directory.close();
-        }
+    const auto result = frame.directory.next(&child);
+    if (result == DirectoryRead::Error) {
+        if (errno == ENAMETOOLONG) job_->failure = OperationOutcome::failed();
+        error = "scan_directory_read_failed";
+        return false;
+    }
+    if (result == DirectoryRead::End) {
         frame = Job::WalkFrame();
         job_->walk_depth--;
         return true;
@@ -399,15 +454,14 @@ bool StorageScanService::scan_next_entry_locked(const char *&error) {
                                    child_path,
                                    sizeof(child_path)) ||
         !storage_user_path_valid(child_path)) {
-        error = "scan_child_path_invalid";
-        return false;
+        return job_->reject_path(error, "scan_child_path_invalid", frame.path, child.name);
     }
 
     const uint64_t modified = child.last_write > 0
         ? static_cast<uint64_t>(child.last_write)
         : 0;
     if (child.is_dir) {
-        if (visit == Visit::Collect && job_->include_directories &&
+        if ((visit == Visit::Collect || visit == Visit::CollectAndDescend) && job_->include_directories &&
             !append_entry_locked(child_path,
                                  true,
                                  frame.root_index,
@@ -416,7 +470,9 @@ bool StorageScanService::scan_next_entry_locked(const char *&error) {
             error = "scan_snapshot_alloc_failed";
             return false;
         }
-        if (frame.recursive && (!job_->filter || visit == Visit::Descend)) {
+        if (frame.recursive && (!job_->filter || visit == Visit::Descend || visit == Visit::CollectAndDescend)) {
+            if (job_->visitor && !job_->visitor->descend({child_path, true, frame.root_index, 0, modified}))
+                return true;
             return push_directory_locked(child_path,
                                          true,
                                          frame.root_index,
@@ -462,11 +518,12 @@ void StorageScanService::clear_job_locked() {
 
 void StorageScanService::finish_locked(OperationOutcome outcome,
                                        const char *error) {
-    if (!job_->abandoned) {
+    if (releases_.finish(job_->ticket) != StorageSlotAction::Abandon) {
         completion_ = {};
         completion_.ticket = job_->ticket;
         completion_.outcome = outcome;
-        completion_.snapshot = job_->snapshot;
+        if (outcome.disposition == OperationDisposition::Succeeded)
+            completion_.snapshot = job_->snapshot;
         copy_cstr(completion_.error, sizeof(completion_.error), error);
         completion_ready_ = true;
     }
@@ -475,6 +532,18 @@ void StorageScanService::finish_locked(OperationOutcome outcome,
 
 bool StorageScanService::step() {
     if (!ready() || !lock()) return false;
+
+    if (completion_ready_ && releases_.remove(completion_.ticket, StorageSlotAction::Abandon)) {
+        completion_ = {};
+        completion_ready_ = false;
+        unlock();
+        return true;
+    }
+    if (job_->active && releases_.remove(job_->ticket, StorageSlotAction::Abandon)) {
+        clear_job_locked();
+        unlock();
+        return true;
+    }
 
     if (paused_.load(std::memory_order_acquire)) {
         const bool released = maintenance_claimed_;
@@ -487,17 +556,12 @@ bool StorageScanService::step() {
         unlock();
         return false;
     }
-    if (job_->abandoned) {
-        clear_job_locked();
-        unlock();
-        return true;
-    }
     if (!claim_maintenance_locked()) {
         unlock();
         return false;
     }
     if (!Storage::mounted()) {
-        finish_locked(OperationOutcome::failed(), "storage_unavailable");
+        finish_locked(OperationOutcome::retry(), "storage_unavailable");
         unlock();
         return true;
     }
@@ -508,7 +572,7 @@ bool StorageScanService::step() {
         const char *error = nullptr;
         if (!scan_next_entry_locked(error)) {
             if (error) {
-                finish_locked(OperationOutcome::failed(), error);
+                finish_locked(job_->failure, error);
             } else {
                 finish_locked(OperationOutcome::succeeded());
             }
@@ -528,6 +592,7 @@ bool StorageScanService::step() {
 bool StorageScanService::release_media() {
     if (!lock(0)) return false;
 
+    releases_.reset();
     if (job_) clear_job_locked();
     completion_ready_ = false;
     completion_ = {};

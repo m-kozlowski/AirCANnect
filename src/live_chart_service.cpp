@@ -2,7 +2,6 @@
 
 #include "board.h"
 #include "memory_manager.h"
-#include "oximetry_hub.h"
 #include "string_util.h"
 
 namespace aircannect {
@@ -97,7 +96,17 @@ void LiveChartService::begin(StreamBroker &stream,
 void LiveChartService::poll(uint32_t now_ms) {
     if (!initialized_ || !stream_ || !session_) return;
 
-    const bool desired = should_run();
+    const bool therapy = therapy_stream_needed();
+    // Keep an ongoing local trace across therapy start, including on CAN
+    // where AirSense may return the same readings in a later stream frame.
+    const bool local = status_.enabled && local_reading_.timestamp_ms &&
+        (!therapy || !mirrored_to_as11_ || status_.local_oximetry);
+    if (local != status_.local_oximetry) {
+        status_.local_oximetry = local;
+        status_.state_dirty = true;
+    }
+
+    const bool desired = therapy || local;
     if (status_.desired != desired) {
         status_.desired = desired;
         status_.state_dirty = true;
@@ -107,11 +116,13 @@ void LiveChartService::poll(uint32_t now_ms) {
         release_batches();
         return;
     }
-    if (status_.pressure.capacity == 0 &&
+    if (!therapy) release_stream();
+
+    if (status_.spo2.capacity == 0 &&
         static_cast<int32_t>(now_ms - next_attach_ms_) < 0) {
         return;
     }
-    if (!ensure_batches()) {
+    if (!ensure_batches(therapy)) {
         next_attach_ms_ = now_ms + LIVE_CHART_ATTACH_RETRY_MS;
         status_.attach_failures++;
         status_.state_dirty = true;
@@ -120,8 +131,18 @@ void LiveChartService::poll(uint32_t now_ms) {
         return;
     }
 
-    attach_stream(now_ms);
-    drain_stream(now_ms);
+    if (local && local_reading_.timestamp_ms != last_local_oximetry_ms_) {
+        append_live_sample(status_.spo2, local_reading_.spo2 >= 0,
+                           local_reading_.spo2, status_.drops);
+        append_live_sample(status_.pulse, local_reading_.pulse_bpm >= 0,
+                           local_reading_.pulse_bpm, status_.drops);
+    }
+    last_local_oximetry_ms_ = local_reading_.timestamp_ms;
+
+    if (therapy) {
+        attach_stream(now_ms);
+        drain_stream(now_ms);
+    }
 }
 
 void LiveChartService::set_enabled(bool enabled) {
@@ -130,6 +151,8 @@ void LiveChartService::set_enabled(bool enabled) {
     status_.enabled = enabled;
     status_.state_dirty = true;
     if (!enabled) {
+        status_.local_oximetry = false;
+        last_local_oximetry_ms_ = 0;
         release_stream();
         release_batches();
     }
@@ -138,29 +161,9 @@ void LiveChartService::set_enabled(bool enabled) {
 void LiveChartService::update_local_oximetry(
     const OximetryHubSnapshot &source,
     bool mirrored_to_as11) {
-    local_oximetry_direct_ = source.source_present && !mirrored_to_as11;
-    if (!source.source_present) {
-        last_local_oximetry_ms_ = 0;
-        return;
-    }
-
-    const OximetryReading &reading = source.reading;
-    if (!reading.timestamp_ms ||
-        reading.timestamp_ms == last_local_oximetry_ms_) {
-        return;
-    }
-    last_local_oximetry_ms_ = reading.timestamp_ms;
-
-    if (!local_oximetry_direct_ || !initialized_ ||
-        !status_.enabled || !status_.desired) {
-        return;
-    }
-
-    append_live_sample(status_.spo2, reading.valid,
-                       static_cast<float>(reading.spo2), status_.drops);
-    append_live_sample(status_.pulse, reading.valid,
-                       static_cast<float>(reading.pulse_bpm),
-                       status_.drops);
+    mirrored_to_as11_ = mirrored_to_as11;
+    local_reading_ = source.source_fresh ? source.reading : OximetryReading{};
+    if (!source.source_present) last_local_oximetry_ms_ = 0;
 }
 
 void LiveChartService::clear_batch() {
@@ -184,7 +187,7 @@ void LiveChartService::reset_counters() {
     status_.attach_failures = 0;
 }
 
-bool LiveChartService::should_run() const {
+bool LiveChartService::therapy_stream_needed() const {
     if (!status_.enabled || !stream_ || !device_state_ || !session_) {
         return false;
     }
@@ -194,17 +197,20 @@ bool LiveChartService::should_run() const {
     return session_->status().state == SessionState::Active;
 }
 
-bool LiveChartService::ensure_batches() {
-    const bool ok =
-        ensure_live_series(status_.pressure) &&
-        ensure_live_series(status_.flow) &&
-        ensure_live_series(status_.leak) &&
-        ensure_live_series(status_.inspiratory_pressure) &&
-        ensure_live_series(status_.expiratory_pressure) &&
-        ensure_live_series(status_.spo2) &&
-        ensure_live_series(status_.pulse);
-    if (!ok) release_batches();
-    return ok;
+bool LiveChartService::ensure_batches(bool therapy) {
+    bool ready = ensure_live_series(status_.spo2) &&
+                 ensure_live_series(status_.pulse);
+
+    if (ready && therapy) {
+        ready = ensure_live_series(status_.pressure) &&
+                ensure_live_series(status_.flow) &&
+                ensure_live_series(status_.leak) &&
+                ensure_live_series(status_.inspiratory_pressure) &&
+                ensure_live_series(status_.expiratory_pressure);
+    }
+
+    if (!ready) release_batches();
+    return ready;
 }
 
 void LiveChartService::release_batches() {
@@ -316,7 +322,7 @@ void LiveChartService::drain_stream(uint32_t now_ms) {
                                 status_.expiratory_pressure,
                                 status_.drops);
         }
-        if (!local_oximetry_direct_) {
+        if (!status_.local_oximetry) {
             append_frame_signal(*frame, StreamSignalId::SpO2,
                                 status_.spo2, status_.drops);
             append_frame_signal(*frame, StreamSignalId::HeartRate,

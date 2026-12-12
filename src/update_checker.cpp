@@ -495,9 +495,12 @@ void UpdateChecker::run_task() {
         return;
     }
 
+    const bool same_commit = manifest.source_commit[0] &&
+        strcmp(manifest.source_commit, aircannect_source_commit()) == 0;
+
     bool update_available = false;
-    if (!ota_release_is_newer(aircannect_version(), manifest.version,
-                              update_available)) {
+    if (!same_commit &&
+        !ota_release_is_newer(aircannect_version(), manifest.version, update_available)) {
         Memory::free(manifest_buffer);
         finish_task(url, generation, nullptr, false, {}, {},
                     "current_version_invalid", false);

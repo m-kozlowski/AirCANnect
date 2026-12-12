@@ -126,10 +126,10 @@ public:
     // sync requests
     bool request_manual_sync();
     bool request_startup_check();
-    bool request_idle_backfill();
+    bool request_idle_backfill(const char *source = nullptr, const char *day = nullptr);
     bool request_manual_reconcile();
     bool request_scheduled_reconcile();
-    bool request_post_therapy_sync();
+    bool request_post_therapy_sync(std::shared_ptr<const StorageScanChildren> days);
     void cancel_scheduled_reconcile();
     void cancel_post_therapy_sync();
 
@@ -185,7 +185,7 @@ private:
         uint64_t mtime = 0;
         uint64_t offset = 0;
         bool local_state_complete = false;
-        bool batch_state = false;
+        bool shared_receipt = false;
         FileCompletion completion = FileCompletion::None;
         StorageStreamReader local;
     };
@@ -209,11 +209,11 @@ private:
     static bool run_kind_is_verify(RunKind kind);
     static bool run_kind_is_reconcile(RunKind kind);
     static bool run_kind_is_scheduled_reconcile(RunKind kind);
-    bool request_sync_with_kind(RunKind kind, const char *label);
+    bool request_sync_with_kind(RunKind kind, const char *label,
+                                const char *source = nullptr, const char *day = nullptr);
 
     // run scheduling
     bool queue_post_therapy_locked(uint32_t now_ms);
-    void queue_deferred_post_therapy_locked(uint32_t now_ms);
     void reset_run_locked(bool keep_status);
     bool prepare_step_locked(uint32_t now_ms, ExportStep &result);
     void queue_retry_locked(uint32_t now_ms);
@@ -264,6 +264,7 @@ private:
     bool queue_result_metadata_save_locked();
     bool service_result_metadata_save_locked(ExportStep &result);
     // export planning
+    bool select_oximetry_source_locked(const char *source);
     bool begin_export_planner_locked(char *error_out,
                                      size_t error_out_size);
     bool queue_datalog_day_load_locked(const char *day,
@@ -278,7 +279,6 @@ private:
                                  char *out,
                                  size_t out_size) const;
     bool queue_current_state_locked();
-    void commit_pending_file_counts_locked();
     bool schedule_completed_datalog_day_locked(const char *day);
     bool prepare_state_file_locked();
     bool prepare_done_marker_locked();
@@ -323,7 +323,7 @@ private:
     std::atomic<uint32_t> runtime_completed_sequence_{0};
     std::atomic<uint64_t> runtime_last_reconcile_epoch_{0};
     std::atomic<uint32_t> idle_defer_until_ms_{0};
-    std::atomic<bool> post_therapy_requested_{false};
+    std::shared_ptr<const StorageScanChildren> session_days_;
     std::atomic<bool> cancel_scheduled_reconcile_requested_{false};
     std::atomic<bool> cancel_post_therapy_requested_{false};
     RunKind pending_run_kind_ = RunKind::Manual;
@@ -333,6 +333,7 @@ private:
     StorageExportInventorySession inventory_session_;
     std::shared_ptr<const StorageExportInventory> source_catalog_;
     size_t source_cursor_ = 0;
+    char publication_source_[33]{}, publication_day_[9]{};
     const char *oximetry_source_ = nullptr;
     char source_state_dir_[AC_STORAGE_SYNC_STATE_PATH_MAX] = {};
     StorageStreamPort *stream_port_ = nullptr;
@@ -349,8 +350,6 @@ private:
     char pending_state_path_[AC_STORAGE_SYNC_STATE_PATH_MAX] = {};
     char pending_done_day_[9] = {};
     std::shared_ptr<const LargeByteBuffer> pending_state_bytes_;
-    uint32_t pending_state_uploaded_ = 0;
-    uint32_t pending_state_skipped_ = 0;
 
     // durable result metadata
     char pending_metadata_path_[AC_STORAGE_SYNC_STATE_PATH_MAX] = {};

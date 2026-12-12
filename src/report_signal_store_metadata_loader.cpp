@@ -3,6 +3,7 @@
 #include <utility>
 
 #include "string_util.h"
+#include "storage_path.h"
 
 namespace aircannect {
 
@@ -15,16 +16,17 @@ OperationAdmission ReportSignalStoreMetadataLoader::start(
     SleepDayId sleep_day,
     uint32_t generation,
     StorageReadLane lane,
-    bool whole_file_size_only) {
+    bool whole_file_size_only, const char *unmoved_night_directory) {
     if (status_.state != StorageBoundedFileLoadState::Idle) {
         return OperationAdmission::Busy;
     }
     if (!sleep_day.valid()) return OperationAdmission::Rejected;
 
     char path[AC_STORAGE_PATH_MAX] = {};
-    if (!report_signal_store_night_path(sleep_day, path, sizeof(path))) {
-        return OperationAdmission::Rejected;
-    }
+    const bool named = unmoved_night_directory
+        ? storage_append_child_path(unmoved_night_directory, "night.meta", path, sizeof(path))
+        : report_signal_store_night_path(sleep_day, path, sizeof(path));
+    if (!named) return OperationAdmission::Rejected;
 
     const OperationAdmission admitted = loader_.start(
         path, ReportSignalStoreNightCodec::MaxBytes, generation, lane,

@@ -209,6 +209,7 @@ public:
 
     bool valid() const { return valid_; }
     bool airbreak_present() const { return airbreak_present_; }
+    bool fgbl_service_reported() const { return fgbl_service_reported_; }
     uint32_t updated_ms() const { return updated_ms_; }
 
     std::string value(size_t index, int mode = -1) const;
@@ -272,6 +273,7 @@ private:
     uint16_t supported_mode_mask_ = 0;
     bool valid_ = false;
     bool airbreak_present_ = false;
+    bool fgbl_service_reported_ = false;
 };
 
 size_t as11_setting_count();

@@ -99,6 +99,8 @@ bool metadata_matches_snapshot(
 }  // namespace
 
 bool ReportPeriodKey::valid() const {
+    if (latest_catalog) return !end.valid() && days == 30 && !sessions &&
+        !source_revision.valid() && !generation;
     if (sessions) {
         return end.valid() && days == 1 && !sessions->empty() &&
             source_revision.valid() && generation &&
@@ -117,32 +119,56 @@ SleepDayId ReportPeriodKey::first() const {
     return day;
 }
 
-uint64_t report_period_revision(ReportPeriodKey key, const NightCatalog &catalog,
-                               const ReportSignalStoreCatalog *store,
-                               const NightCatalogLayoutIssues *layout_issues) {
-    // The cache identity contains only source/publication versions in this range.
+namespace {
+
+uint64_t begin_revision(const ReportPeriodKey &key) {
     uint64_t revision = 1469598103934665603ULL;
     if (key.sessions) {
         revision = (revision ^ 0x53455353494f4e31ULL) * 1099511628211ULL;
         for (uint16_t index : *key.sessions) revision = (revision ^ index) * 1099511628211ULL;
     }
+    return revision;
+}
+
+uint64_t fold_day(uint64_t revision, SleepDayId day, const NightCatalogRecord *source,
+                  const ReportSignalStoreCatalogRecord *saved, bool blocked) {
+    const uint64_t epoch = static_cast<uint64_t>(day.epoch_days());
+    const uint64_t values[] = {epoch, source ? source->source_revision.value() : 0,
+        saved ? saved->source_revision.value() : 0, saved ? saved->generation : 0,
+        saved ? saved->rejected_source_revision.value() : 0};
+    for (uint64_t value : values) revision = (revision ^ value) * 1099511628211ULL;
+
+    if (blocked) {
+        revision = (revision ^ 0x424c4f434b45444eULL) * 1099511628211ULL;
+        revision = (revision ^ epoch) * 1099511628211ULL;
+    }
+    return revision;
+}
+
+}  // namespace
+
+uint64_t report_period_revision(ReportPeriodKey key, const NightCatalog &catalog,
+                               const ReportSignalStoreCatalog *store,
+                               const NightCatalogLayoutIssues *issues) {
+    auto revision = begin_revision(key);
     for (int32_t d = key.first().epoch_days(); d <= key.end.epoch_days(); ++d) {
         SleepDayId day;
         SleepDayId::from_epoch_days(d, day);
         const auto *source = catalog.find(day);
-        const auto *saved = store ? store->find(day) : nullptr;
-        const uint64_t values[] = {static_cast<uint64_t>(d),
-            source ? source->source_revision.value() : 0,
-            saved ? saved->source_revision.value() : 0,
-            saved ? saved->generation : 0,
-            saved ? saved->rejected_source_revision.value() : 0};
-        for (uint64_t value : values) {
-            revision = (revision ^ value) * 1099511628211ULL;
-        }
-        if (source && layout_issues && layout_issues->blocked(day)) {
-            revision = (revision ^ 0x424c4f434b45444eULL) * 1099511628211ULL;
-            revision = (revision ^ static_cast<uint64_t>(d)) * 1099511628211ULL;
-        }
+        revision = fold_day(revision, day, source, store ? store->find(day) : nullptr,
+                            source && issues && issues->blocked(day));
+    }
+    return revision;
+}
+
+uint64_t report_period_store_revision(const ReportPeriodKey &key, const ReportCalendarDays &days,
+                                      const ReportSignalStoreCatalog *store,
+                                      const NightCatalogLayoutIssues *issues) {
+    auto revision = begin_revision(key);
+    for (auto day = days.nearest(key.first().epoch_days(), true);
+         day.valid() && !(key.end < day); day = days.nearest(day.epoch_days() + 1, true)) {
+        revision = fold_day(revision, day, nullptr, store ? store->find(day) : nullptr,
+                            issues && issues->blocked(day));
     }
     return revision;
 }
@@ -263,6 +289,7 @@ struct ReportPeriodService::Cache {
 };
 
 struct ReportPeriodService::Runtime {
+    std::shared_ptr<const ReportCalendarDays> days;
     std::shared_ptr<const NightCatalog> catalog;
     std::shared_ptr<const ReportSignalStoreCatalog> store;
     std::shared_ptr<const NightCatalogLayoutIssues> layout_issues;
@@ -276,9 +303,12 @@ struct ReportPeriodService::Runtime {
     StorageWritePayload session_data;
     ReportNightHistogramView histogram;
     const ReportSignalStoreCatalogRecord *saved = nullptr;
+    ReportSignalStoreCatalogRecord discovered;
+    bool discovery_complete = false;
     ReportSignalStoreMetadata metadata;
     LargeTextBuffer daily;
     uint16_t cursor = 0;
+    uint16_t revision_cursor = 0;
     uint16_t nights = 0;
     uint16_t active_nights = 0;
     uint16_t outdated_nights = 0;
@@ -306,7 +336,7 @@ struct ReportPeriodService::Runtime {
     ReportSignalStoreEventFileView event_view;
     std::vector<NightCatalogTimeRange, LargeAllocator<NightCatalogTimeRange>> selected_ranges;
     std::unique_ptr<ReportSessionStatisticsReader> session_reader;
-    enum class Phase { Night, ReadingMetadata, ReadingHistogram,
+    enum class Phase { Night, DiscoverMetadata, ReadingMetadata, ReadingHistogram,
                        ReadCheckpoint, Reading, Tails, WriteHistogram,
                        SessionLoad, SessionRead, SessionRecover,
                        SessionEntries, SessionMetrics, SessionEventsRead, SessionEvents,
@@ -343,12 +373,13 @@ struct ReportPeriodService::Runtime {
         session_data.reset();
         drop_metadata();
         saved = nullptr;
+        discovery_complete = false;
         ++cursor;
         phase = Phase::Night;
     }
 
     void accept_metadata(SleepDayId day, const PeriodNight *night) {
-        const auto *source = catalog->find(day);
+        const auto *source = catalog ? catalog->find(day) : nullptr;
         if (source && source->unresolved_history) source = nullptr;
         ReportNightMetrics m;
         if (night) {
@@ -610,6 +641,27 @@ struct ReportPeriodService::Runtime {
     }
 };
 
+struct ReportPeriodService::CatalogWork {
+    ReportCatalogSummaryBuilder builder;
+    std::shared_ptr<ReportPeriodResult> result;
+};
+
+bool ReportPeriodService::start_catalog(ReportPeriodKey key,
+        std::shared_ptr<const ReportCalendarDays> days, std::shared_ptr<const NightCatalog> catalog,
+        SleepDayId candidate) {
+    cancel();
+    if (!key.valid() || (!days && !catalog)) return false;
+    try {
+        auto work = std::allocate_shared<CatalogWork>(LargeAllocator<CatalogWork>());
+        work->result = std::make_shared<ReportPeriodResult>();
+        work->result->key = key;
+        work->builder.begin(std::move(days), candidate);
+        if (catalog) work->builder.append(*catalog);
+        catalog_work_ = std::move(work);
+        return true;
+    } catch (const std::bad_alloc &) { return false; }
+}
+
 ReportPeriodService::ReportPeriodService() = default;
 ReportPeriodService::~ReportPeriodService() { cancel(); }
 
@@ -628,8 +680,34 @@ bool ReportPeriodService::start(ReportPeriodKey key,
     std::shared_ptr<const NightCatalog> catalog,
     std::shared_ptr<const ReportSignalStoreCatalog> store, uint64_t revision,
     std::shared_ptr<const NightCatalogLayoutIssues> layout_issues) {
+    if (key.latest_catalog) return start_catalog(key, {}, std::move(catalog), {});
+    if (!catalog || !prepare(key, std::move(store), std::move(layout_issues))) return false;
+    runtime_->catalog = std::move(catalog);
+    runtime_->result->revision = revision;
+    return true;
+}
+
+bool ReportPeriodService::start_months(ReportPeriodKey key,
+    std::shared_ptr<const ReportCalendarDays> days,
+    std::shared_ptr<const ReportSignalStoreCatalog> store,
+    std::shared_ptr<const NightCatalogLayoutIssues> issues) {
+    if (key.latest_catalog) return false;
+    if (!days || !prepare(key, std::move(store), std::move(issues))) return false;
+    runtime_->days = std::move(days);
+    runtime_->result->revision = begin_revision(key);
+    return true;
+}
+
+bool ReportPeriodService::start_latest_months(std::shared_ptr<const ReportCalendarDays> days,
+        SleepDayId candidate) {
+    return start_catalog(ReportPeriodKey::latest_30_days(), std::move(days), {}, candidate);
+}
+
+bool ReportPeriodService::prepare(ReportPeriodKey key,
+    std::shared_ptr<const ReportSignalStoreCatalog> store,
+    std::shared_ptr<const NightCatalogLayoutIssues> layout_issues) {
     cancel();
-    if (!key.valid() || !catalog) return false;
+    if (!key.valid()) return false;
     try {
         if (!cache_) cache_ = std::allocate_shared<Cache>(LargeAllocator<Cache>());
         runtime_ = std::allocate_shared<Runtime>(LargeAllocator<Runtime>());
@@ -637,8 +715,6 @@ bool ReportPeriodService::start(ReportPeriodKey key,
     } catch (const std::bad_alloc &) { cancel(); return false; }
     auto &r = *runtime_;
     r.result->key = key;
-    r.result->revision = revision;
-    r.catalog = std::move(catalog);
     r.store = std::move(store);
     r.layout_issues = std::move(layout_issues);
     if (!r.daily.reserve(key.days * 160) || !r.result->body.reserve(key.days * 160 + 8192)) {
@@ -648,12 +724,40 @@ bool ReportPeriodService::start(ReportPeriodKey key,
     return true;
 }
 
+SleepDayId ReportPeriodService::needed_month() const {
+    if (catalog_work_) return catalog_work_->builder.needed_month();
+    if (!active()) return {};
+    const auto &r = *runtime_;
+    if (!r.days || r.phase != Runtime::Phase::Night || r.cursor == r.result->key.days) return {};
+
+    SleepDayId day;
+    SleepDayId::from_epoch_days(r.result->key.first().epoch_days() + r.cursor, day);
+    return r.days->contains(day) && (!r.catalog || !r.catalog->find(day)) ? day : SleepDayId{};
+}
+
+void ReportPeriodService::supply_month(std::shared_ptr<const NightCatalog> month) {
+    if (catalog_work_ && month && !catalog_work_->builder.append(*month))
+        fail_month("period_month_inconsistent");
+    if (runtime_ && runtime_->days) runtime_->catalog = std::move(month);
+}
+
 bool ReportPeriodService::active() const {
+    if (catalog_work_) return catalog_work_->builder.needed_month().valid();
     return runtime_ && runtime_->phase != Runtime::Phase::Done;
 }
 
+void ReportPeriodService::fail_month(const char *error) {
+    if (!error) error = "period_month_unavailable";
+    if (catalog_work_) {
+        copy_cstr(catalog_work_->result->error, sizeof(catalog_work_->result->error), error);
+        catalog_work_->builder = {};
+    } else if (runtime_) {
+        runtime_->fail(error);
+    }
+}
+
 bool ReportPeriodService::poll() {
-    if (!active()) return false;
+    if (catalog_work_ || !active()) return false;
     auto &r = *runtime_;
     using Phase = Runtime::Phase;
     if (r.phase == Phase::Night) {
@@ -661,8 +765,27 @@ bool ReportPeriodService::poll() {
         SleepDayId day;
         SleepDayId::from_epoch_days(r.result->key.first().epoch_days() + r.cursor, day);
 
-        if (r.layout_issues && r.catalog->find(day) &&
-            r.layout_issues->blocked(day)) {
+        const auto *source = r.catalog ? r.catalog->find(day) : nullptr;
+        if (r.days && r.days->contains(day) && !source) return false;
+
+        const bool blocked = source && r.layout_issues && r.layout_issues->blocked(day);
+        r.saved = r.store && (!r.days || source) ? r.store->find(day) : nullptr;
+        if (r.days && source && !blocked && !r.saved && !r.discovery_complete) {
+            // A cold monthly directory has not necessarily discovered this v9 file.
+            const auto admitted = metadata_loader_.start(day, 1, StorageReadLane::Report, true);
+            if (admitted == OperationAdmission::Busy) return false;
+            if (admitted == OperationAdmission::Accepted) r.phase = Phase::DiscoverMetadata;
+            else r.fail("report_store_metadata_read_rejected");
+            return true;
+        }
+
+        if (r.discovery_complete && r.metadata.metadata) r.saved = &r.discovered;
+        if (r.days && r.revision_cursor == r.cursor) {
+            r.result->revision = fold_day(r.result->revision, day, source, r.saved, blocked);
+            ++r.revision_cursor;
+        }
+
+        if (blocked) {
             ++r.layout_blocked;
 
             char id[9];
@@ -676,17 +799,16 @@ bool ReportPeriodService::poll() {
             return true;
         }
 
-        r.saved = r.store ? r.store->find(day) : nullptr;
-        r.drop_metadata();
         if (r.saved && (r.saved->flags & REPORT_SIGNAL_STORE_NIGHT_TIME_UNRESOLVED)) {
             r.saved = nullptr;
+            r.drop_metadata();
         }
 
         if (r.saved) {
             if (r.result->key.sessions) {
-                const auto *cached = r.store->cached(day);
-                if (cached) {
-                    r.metadata = *cached;
+                const auto *cached = r.store ? r.store->cached(day) : nullptr;
+                if (cached || r.metadata.metadata) {
+                    if (cached) r.metadata = *cached;
                     if (r.select_sessions()) r.phase = Phase::SessionLoad;
                     return true;
                 }
@@ -697,10 +819,10 @@ bool ReportPeriodService::poll() {
                 return true;
             }
 
-            const ReportSignalStoreMetadata *cached = r.store->cached(day);
+            const auto *cached = r.store ? r.store->cached(day) : nullptr;
             if (cached) {
                 r.metadata = *cached;
-            } else {
+            } else if (!r.metadata.metadata) {
                 return r.read_metadata(metadata_loader_, Phase::Night);
             }
         }
@@ -713,10 +835,23 @@ bool ReportPeriodService::poll() {
         r.start_night_work(*cache_, loader_, day);
         return true;
     }
-    if (r.phase == Phase::ReadingMetadata) {
+    if (r.phase == Phase::ReadingMetadata || r.phase == Phase::DiscoverMetadata) {
         const bool worked = metadata_loader_.poll();
         const StorageBoundedFileLoadStatus status = metadata_loader_.status();
         if (status.active()) return worked;
+
+        if (r.phase == Phase::DiscoverMetadata &&
+            (status.state == StorageBoundedFileLoadState::Missing ||
+             status.state == StorageBoundedFileLoadState::Ready)) {
+            if (status.state == StorageBoundedFileLoadState::Ready) {
+                r.metadata = metadata_loader_.take_completed();
+                r.discovered = ReportSignalStoreCatalogBuilder::project(r.metadata);
+            }
+            metadata_loader_.reset();
+            r.discovery_complete = true;
+            r.phase = Phase::Night;
+            return true;
+        }
 
         if (status.state != StorageBoundedFileLoadState::Ready) {
             metadata_loader_.reset();
@@ -1061,6 +1196,7 @@ bool ReportPeriodService::poll() {
 }
 
 void ReportPeriodService::cancel() {
+    catalog_work_.reset();
     metadata_loader_.reset();
     loader_.reset();
     if (write_port_ && write_ticket_.valid()) write_port_->abandon(write_ticket_);
@@ -1069,6 +1205,12 @@ void ReportPeriodService::cancel() {
 }
 
 std::shared_ptr<const ReportPeriodResult> ReportPeriodService::take_completed() {
+    if (catalog_work_ && !active()) {
+        auto result = std::move(catalog_work_->result);
+        result->summary = catalog_work_->builder.finish();
+        catalog_work_.reset();
+        return result;
+    }
     if (!runtime_ || active()) return {};
     auto out = std::move(runtime_->result);
     runtime_.reset();

@@ -83,7 +83,7 @@ struct Live {
     int32_t offset_minutes = 0;
     size_t serial_pos = 0;
     char pending_serial[33]{};
-    uint32_t retry_at = 0, buffered_rows = 0;
+    uint32_t retry_at = 0, close_retry_at = 0, buffered_rows = 0;
     PartialWrite partial;
     bool closing = false, has_gap = false;
 };
@@ -153,7 +153,7 @@ bool vacant(const std::string &path) {
     return !Storage::file_stat(path.c_str(), st) && errno == ENOENT;
 }
 
-bool flush(Live &f) {
+bool flush(Live &f) try {
     if (!f.partial.created && !Storage::ensure_parent_directories(f.part.c_str())) return false;
     if (f.pending_serial[0]) {
         const size_t n = strlen(f.pending_serial);
@@ -178,6 +178,8 @@ bool flush(Live &f) {
         if (auto small = LargeByteBuffer::allocate(Batch)) f.buffer = std::move(small);
     }
     return true;
+} catch (const std::bad_alloc &) {
+    return false;
 }
 
 bool publish(const std::string &part, const std::string &final, bool has_gap) {
@@ -193,8 +195,10 @@ bool publish(const std::string &part, const std::string &final, bool has_gap) {
     return true;
 }
 
-bool finish(Live &f) {
+bool finish(Live &f) try {
     return flush(f) && publish(f.part, f.final, f.has_gap);
+} catch (const std::bad_alloc &) {
+    return false;
 }
 
 bool due(const Live &f, uint32_t now) {
@@ -288,7 +292,13 @@ bool recovery_step() {
     return true;
 }
 
-bool append(const Input &in, uint32_t now) {
+enum class Disposition { Accepted, Rejected, Retry };
+struct AppendResult {
+    Disposition disposition;
+    const char *reason = nullptr;
+};
+
+AppendResult append(const Input &in, uint32_t now) try {
     auto it = std::find_if(live.begin(), live.end(),
                            [&](const Live &f) { return !f.closing && f.source == in.source; });
     const time_t epoch = in.utc_ms / 1000;
@@ -296,24 +306,37 @@ bool append(const Input &in, uint32_t now) {
     const bool valid_time = in.utc_ms > 0 && localtime_r(&epoch, &local);
     const int night = valid_time ? calendar_days_from_civil(local.tm_year + 1900,
         local.tm_mon + 1, local.tm_mday) - (local.tm_hour < 12) : 0;
-    if (it != live.end() && (!valid_time || in.utc_ms < it->last_utc ||
+    const bool split = it != live.end() && (!valid_time || in.utc_ms < it->last_utc ||
         in.observed - it->first >= DayMs || in.observed - it->last >= GapMs ||
-        it->night != night)) {
+        it->night != night);
+    if (in.utc_ms && !valid_time) return {Disposition::Rejected, "timestamp"};
+    if (!valid_time || in.removed || ((split || it == live.end()) && !in.measured)) {
+        if (split) it->closing = true;
+        return {Disposition::Accepted};
+    }
+
+    int32_t offset = split || it == live.end() ? in.device_offset : it->offset_minutes;
+    if (offset == INT32_MIN && !edf_configured_timezone_offset_minutes(in.utc_ms, offset))
+        return {Disposition::Rejected, "timezone"};
+
+    // A header must never become a recording if its first row cannot be encoded.
+    char row[MaxRow];
+    const size_t len = format_row(row, in.utc_ms, offset, in.oxygen, in.pulse, in.motion, in.pi);
+    if (!len) return {Disposition::Rejected, "row_format"};
+
+    if (split) {
         it->closing = true;
         it = live.end();
     }
-    if (!valid_time || in.removed || (it == live.end() && !in.measured)) return true;
 
     if (it == live.end()) {
         Live f;
-        f.offset_minutes = in.device_offset;
-        if (f.offset_minutes == INT32_MIN &&
-            !edf_configured_timezone_offset_minutes(in.utc_ms, f.offset_minutes)) return false;
-        if (allocated_buffers() + Batch > buffer_budget) return false;
+        f.offset_minutes = offset;
+        if (allocated_buffers() + Batch > buffer_budget) return {Disposition::Retry, "buffer_budget"};
         f.buffer = LargeByteBuffer::allocate(Batch);
-        if (!f.buffer) return false;
+        if (!f.buffer) return {Disposition::Retry, "allocation"};
         char day[12], id[72];
-        if (!strftime(day, sizeof(day), "%Y%m%d", &local)) return false;
+        if (!strftime(day, sizeof(day), "%Y%m%d", &local)) return {Disposition::Rejected, "date_format"};
         snprintf(id, sizeof(id), "live-%s-%lld-%08lx.csv", day,
                  (long long)in.utc_ms, (unsigned long)esp_random());
         const std::string base = std::string(OximetryArchiveRoot) + "/" + in.source + "/";
@@ -321,7 +344,7 @@ bool append(const Input &in, uint32_t now) {
         f.final = base + day + "/" + id;
         char header[MaxHeader];
         f.used = format_header(header, in.source, id, f.offset_minutes, in.peer, in.serial);
-        if (!f.used) return false;
+        if (!f.used) return {Disposition::Rejected, "header_format"};
         memcpy(f.buffer->data(), header, f.used);
         if (in.peer[0] && !in.serial[0])
             f.serial_pos = f.used - (sizeof(Columns) - 1) - 2 - 32;
@@ -336,26 +359,19 @@ bool append(const Input &in, uint32_t now) {
         memcpy(it->pending_serial, in.serial, sizeof(in.serial));
     }
 
-    char row[MaxRow];
-    const size_t len = format_row(row, in.utc_ms, it->offset_minutes,
-                                  in.oxygen, in.pulse, in.motion, in.pi);
-    if (!len) return false;
-    it->night = night;
-    it->last_utc = in.utc_ms;
-    if (in.measured) it->last = in.observed;
-
     if (it->used + len > Batch && due(*it, now)) {
         if (!flush(*it)) deferred(*it, now);
         else it->retry_at = 0;
     }
     if (it->used + len > it->buffer->size()) {
         if (allocated_buffers() + Batch > buffer_budget || !it->buffer->grow(it->buffer->size() + Batch)) {
-            it->has_gap = true;
-            ++lost;
-            return true;
+            return {Disposition::Retry, "buffer_growth"};
         }
     }
     if (!it->used) it->dirty = now;
+    it->night = night;
+    it->last_utc = in.utc_ms;
+    if (in.measured) it->last = in.observed;
     memcpy(it->buffer->data() + it->used, row, len);
     it->used += len;
     ++it->buffered_rows;
@@ -363,7 +379,9 @@ bool append(const Input &in, uint32_t now) {
         if (!flush(*it)) deferred(*it, now);
         else it->retry_at = 0;
     }
-    return true;
+    return {Disposition::Accepted};
+} catch (const std::bad_alloc &) {
+    return {Disposition::Retry, "allocation"};
 }
 }  // namespace
 
@@ -444,16 +462,41 @@ bool live_step(uint32_t now) try {
 
     Input in{};
     const bool queued = xQueuePeek(queue, &in, 0);
-    if (queued && append(in, now)) {
-        xQueueReceive(queue, &in, 0);
-        return true;
+    if (queued) {
+        const auto result = append(in, now);
+        if (result.disposition != Disposition::Retry ||
+            int32_t(now - in.observed) >= int32_t(FlushMs)) {
+            if (result.disposition != Disposition::Accepted) {
+                input_lost(in);
+                static uint32_t last_rejection = 0;
+                if (!last_rejection || now - last_rejection >= 60000) {
+                    Log::logf(CAT_OXI, LOG_WARN, "live CSV dropped row: source=%s reason=%s\n",
+                              in.source, result.reason);
+                    last_rejection = now;
+                }
+            }
+            xQueueReceive(queue, &in, 0);
+            return true;
+        }
     }
     if (!queued) mark_input_gaps();
     for (auto it = live.begin(); it != live.end(); ++it) {
-        if (!due(*it, now)) continue;
+        if (stop) {
+            if (it->close_retry_at && int32_t(now - it->close_retry_at) < 0) continue;
+        } else {
+            it->close_retry_at = 0;
+            if (!due(*it, now)) continue;
+        }
         if (stop || it->closing || now - it->last >= GapMs || now - it->first >= DayMs) {
-            if (!finish(*it)) deferred(*it, now);
-            else live.erase(it);
+            if (finish(*it)) live.erase(it);
+            else if (!stop) deferred(*it, now);
+            else if (!it->close_retry_at) it->close_retry_at = (now + 1000) | 1;
+            else {
+                lost += it->buffered_rows;
+                Log::logf(CAT_OXI, LOG_WARN, "live CSV could not close %s; unconfirmed rows=%u; "
+                          "leaving any partial on SD\n", it->part.c_str(), unsigned(it->buffered_rows));
+                live.erase(it);
+            }
             return true;
         }
         if (it->used && now - it->dirty >= FlushMs) {
@@ -469,7 +512,7 @@ bool live_step(uint32_t now) try {
 }
 
 bool release_media() {
-    if (live_step(millis())) return false;
+    if (live_step(millis()) || !drained()) return false;
     set_mounted(false);
     return true;
 }

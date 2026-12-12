@@ -1,17 +1,18 @@
 #include "report_oximetry.h"
 #include "report_oximetry_signals.h"
+#include "report_ring_clock_table.h"
+#include "report_input_signature.h"
 
 #include <algorithm>
 #include <charconv>
 #include <cstring>
 #include <ctime>
-#include <functional>
 #include "calendar_utils.h"
 #include "little_endian.h"
-#include "large_json_allocator.h"
 #include "edf_time.h"
 #include "night_catalog.h"
 #include "oximetry_archive.h"
+#include "oximetry_device_identity.h"
 #include "utc_time.h"
 
 namespace aircannect {
@@ -22,8 +23,12 @@ namespace {
 bool archive_name(const char *path, bool clock, std::string_view &source, std::string_view &id) {
     std::string_view suffix;
     if (!oximetry_archive_path(path, source, suffix)) return false;
-    if (clock) return suffix.size() > 16 && suffix.substr(0, 6) == "clock/" &&
-                      suffix.substr(suffix.size() - 5) == ".json";
+    if (clock) {
+        if (suffix.size() <= 16 || suffix.substr(0, 6) != "clock/" ||
+            suffix.substr(suffix.size() - 5) != ".json") return false;
+        id = suffix.substr(6);
+        return true;
+    }
     const auto kind = oximetry_recording_file(source, suffix, id);
     return kind == OximetryArchiveFile::LiveCsv || kind == OximetryArchiveFile::RingBin;
 }
@@ -93,242 +98,446 @@ bool live_bounds(std::string_view id, const uint8_t *tail, size_t length,
     return true;
 }
 
-bool night_window(time_t sample, ReportOximetryRecording &out) {
-    struct tm local{};
-    if (!localtime_r(&sample, &local)) return false;
-    if (local.tm_hour < 12) --local.tm_mday;
+void local_noons(tm &local, int64_t &start, int64_t &end) {
     local.tm_hour = 12;
     local.tm_min = local.tm_sec = 0;
     local.tm_isdst = -1;
-    out.noon_s = mktime(&local);
-    if (!strftime(out.day, sizeof(out.day), "%Y%m%d", &local)) return false;
+    start = mktime(&local);
     ++local.tm_mday;
     local.tm_isdst = -1;
-    out.next_noon_s = mktime(&local);
-    return out.noon_s <= sample && sample < out.next_noon_s;
+    end = mktime(&local);
 }
 
-int32_t ring_offset(int64_t start_ms, const NightCatalog *nights) {
-    const int64_t utc_day = start_ms / 86400000;
-    for (int delta = -2; nights && delta <= 1; ++delta) {
-        SleepDayId day;
-        if (!SleepDayId::from_epoch_days(utc_day + delta, day)) continue;
-        const auto *record = nights->find(day);
-        if (record && record->timezone_offset_valid && record->day_start_ms <= start_ms &&
-            start_ms < record->day_end_ms) return record->timezone_offset_minutes;
-    }
-    int32_t offset = 0;
-    edf_configured_timezone_offset_minutes(start_ms, offset);
-    return offset;
+bool night_window(time_t sample, ReportOximetryRecording &out) {
+    tm local{};
+    if (!localtime_r(&sample, &local)) return false;
+    if (local.tm_hour < 12) --local.tm_mday;
+    local_noons(local, out.noon_s, out.next_noon_s);
+    const time_t noon = out.noon_s;
+    if (!localtime_r(&noon, &local) || !strftime(out.day, sizeof(out.day), "%Y%m%d", &local)) return false;
+    return out.noon_s <= sample && sample < out.next_noon_s;
 }
 
 }  // namespace
 
-std::string ReportOximetryRecording::path() const {
-    return std::string(OximetryArchiveRoot) + "/" + source + "/" +
-           std::string(csv_bytes ? id + 5 : id, 8) + "/" + id + (csv_bytes ? ".csv" : ".bin");
+bool ReportOximetryArchive::ring_offset(int64_t start_ms, const NightLookup &nights, int32_t &offset) {
+    if (nights.month && !nights.indexed) return false;
+
+    const int64_t utc_day = start_ms / 86400000;
+    for (int delta = -2; delta <= 1; ++delta) {
+        SleepDayId day;
+        if (!SleepDayId::from_epoch_days(utc_day + delta, day)) continue;
+
+        const auto *record = nights.full ? nights.full->find(day) : nullptr;
+        if (nights.month) {
+            if (!nights.indexed->contains(day)) continue;
+
+            for (const auto &lease : offset_months_) {
+                if (lease && (record = lease->find(day))) break;
+            }
+
+            if (!record) {
+                bool pending;
+                auto lease = nights.month(day, pending);
+                if (pending) return false;
+                if (!lease) continue;
+
+                offset_months_[1] = std::move(offset_months_[0]);
+                offset_months_[0] = std::move(lease);
+                record = offset_months_[0]->find(day);
+            }
+        }
+
+        if (record && record->timezone_offset_valid && record->day_start_ms <= start_ms &&
+            start_ms < record->day_end_ms) {
+            offset = record->timezone_offset_minutes;
+            return true;
+        }
+    }
+
+    offset = 0;
+    edf_configured_timezone_offset_minutes(start_ms, offset);
+    return true;
 }
 
-void ReportOximetryArchive::begin(StorageScanPort &scan, StorageReadPort &read) {
-    scan_ = &scan;
-    read_ = &read;
+std::string ReportOximetryRecording::path() const {
+    return std::string(OximetryArchiveRoot) + "/" + source + "/" +
+           std::string(directory_day()) + "/" + id + (csv_bytes ? ".csv" : ".bin");
+}
+
+ReportOximetryCatalog::ReadDays ReportOximetryCatalog::read_days(SleepDayId night, int64_t start, int64_t end) {
+    const int64_t anchor = night.epoch_days();
+    if (start >= end) return {anchor, anchor, false};
+
+    const auto oxi_day = [](int64_t ms) -> int64_t {
+        const time_t stamp = ms / 1000 - (ms % 1000 < 0);
+        tm local{};
+        if (!localtime_r(&stamp, &local)) return ms < 0 ? INT32_MIN : INT32_MAX;
+        return calendar_days_from_civil(local.tm_year + 1900, local.tm_mon + 1, local.tm_mday)
+               - (local.tm_hour < 12);
+    };
+    const auto first = oxi_day(start), last = oxi_day(end - 1);
+    if (last - first < MaxCpapDays) return {first, last, false};
+
+    // Prefer the later day at equal distance (sessions can run past noon).
+    const auto begin = std::clamp(anchor - (MaxCpapDays - 1) / 2, first, last - MaxCpapDays + 1);
+    return {begin, begin + MaxCpapDays - 1, true};
+}
+
+void ReportOximetryCatalog::visit_day_pages(ReadDays days, const PageVisitor &visit) const {
+    if (!days_) return;
+    for (auto stamp = days.first; stamp <= days.last; ++stamp) {
+        SleepDayId day;
+        if (!SleepDayId::from_epoch_days(stamp, day) || !days_->days.contains(day)) continue;
+
+        int year;
+        unsigned month, dom;
+        calendar_civil_from_days(day.epoch_days(), year, month, dom);
+        tm local{};
+        local.tm_year = year - 1900;
+        local.tm_mon = month - 1;
+        local.tm_mday = dom;
+        DayPage page{day, {}, {}, 0, 0};
+        local_noons(local, page.start, page.end);
+        page.start *= 1000;
+        page.end *= 1000;
+
+        day.format_yyyymmdd(page.directory, sizeof(page.directory));
+        SleepDayId following;
+        if (SleepDayId::from_epoch_days(day.epoch_days() + 1, following))
+            following.format_yyyymmdd(page.following, sizeof(page.following));
+        visit(page);
+    }
+}
+
+void ReportOximetryCatalog::rebase(size_t p) {
+    size_t at = p ? blocks_[p-1].first + blocks_[p-1].data->size() : 0;
+    for (; p < blocks_.size(); ++p) {
+        blocks_[p].first = at;
+        at += blocks_[p].data->size();
+    }
+    size_ = at;
+}
+
+size_t ReportOximetryCatalog::next_unprepared(size_t first) {
+    if (first >= size_) return size_;
+    for (size_t p = page(first); p < blocks_.size(); ++p) {
+        auto &slot = blocks_[p];
+        if (!slot.track_mask) {
+            slot.track_mask = 1u << BlockRows;
+            for (size_t i = 0; i < slot.data->size(); ++i)
+                if ((*slot.data)[i].needs_tracks()) slot.track_mask |= 1u << i;
+        }
+        const auto skip = first > slot.first ? first - slot.first : 0;
+        const uint16_t pending = slot.track_mask & (~0u << skip);
+        if (pending) return slot.first + __builtin_ctz(pending);
+    }
+    return size_;
+}
+
+void ReportOximetryCatalog::insert_sorted(const Row &r) {
+    const auto key = std::make_pair(r.key(), r.noon_s);
+    auto it = std::lower_bound(begin(), end(), key, [](const auto &row, const auto &wanted) {
+        return std::make_pair(row.key(), row.noon_s) < wanted;
+    });
+    if (it == end()) {
+        push_back(r);
+        return;
+    }
+
+    const size_t index = it - begin(), p = page(index);
+    auto &rows = writable(p);
+    if (it->key() == r.key() && it->noon_s == r.noon_s) {
+        rows[index - blocks_[p].first] = r;
+        blocks_[p].bounds.reset();
+        return;
+    }
+    rows.insert(rows.begin() + (index - blocks_[p].first), r);
+    blocks_[p].bounds.reset();
+    if (rows.size() > BlockRows) {
+        auto middle = rows.begin() + BlockRows / 2;
+        auto tail = std::allocate_shared<Block>(LargeAllocator<Block>(), middle, rows.end());
+        rows.erase(middle, rows.end());
+        blocks_.insert(blocks_.begin() + p + 1, {0, std::move(tail), {}});
+    }
+    rebase(p);
+}
+
+void ReportOximetryCatalog::erase_rows(size_t first, size_t past) {
+    if (past <= first) return;
+    const size_t begin_page = page(first);
+    for (size_t p = page(past - 1) + 1; p-- > begin_page;) {
+        const auto start = blocks_[p].first, n = blocks_[p].data->size();
+        const size_t a = first > start ? first - start : 0, b = std::min(past - start, n);
+        if (a == 0 && b == n) blocks_.erase(blocks_.begin() + p);
+        else {
+            auto &rows = writable(p);
+            rows.erase(rows.begin() + a, rows.begin() + b);
+            blocks_[p].bounds.reset();
+        }
+    }
+    rebase(begin_page);
+}
+
+void ReportOximetryCatalog::index_recording_days() {
+    if (empty()) {
+        days_.reset();
+        return;
+    }
+
+    auto index = std::allocate_shared<ReportRecordingDays>(LargeAllocator<ReportRecordingDays>());
+    for (auto &slot : blocks_) {
+        if (!slot.bounds) {
+            auto bounds = std::allocate_shared<Bounds>(LargeAllocator<Bounds>());
+            for (size_t i = 0; i < slot.data->size(); ++i) {
+                const auto &r = (*slot.data)[i];
+                SleepDayId day;
+                if (SleepDayId::from_yyyymmdd(r.day, day)) {
+                    bounds->days.set(day, true);
+                    if (r.exceptional_slice(day)) bounds->exceptional |= uint16_t(1u << i);
+                }
+                bounds->start = std::min(bounds->start, r.start_ms);
+                bounds->end = std::max(bounds->end, r.report_end_ms());
+            }
+            slot.bounds = std::move(bounds);
+        }
+        for (const auto &group : slot.bounds->days.blocks) {
+            auto &days = index->days.blocks;
+            auto it = days.begin() + (index->days.locate(group.key) - days.cbegin());
+            if (it != days.end() && it->key == group.key) it->bits |= group.bits;
+            else days.insert(it, group);
+        }
+        index->has_exceptions |= slot.bounds->exceptional != 0;
+        index->ranges.push_back({slot.bounds->start, slot.bounds->end, 0,
+                                 slot.first, slot.first + slot.data->size(), slot.bounds->exceptional});
+    }
+
+    std::sort(index->ranges.begin(), index->ranges.end(), [](const auto &a, const auto &b) {
+        return a.start < b.start;
+    });
+    int64_t latest = INT64_MIN;
+    for (auto &range : index->ranges) range.latest_end = latest = std::max(latest, range.end);
+    days_ = std::move(index);
 }
 
 void ReportOximetryArchive::release() {
+    if (month_result_ == MonthResult::Busy) month_result_ = MonthResult::Failed;
+    month_.reset();
     if (scan_ticket_.valid()) scan_->abandon(scan_ticket_);
     if (read_ticket_.valid()) read_->abandon(read_ticket_);
     if (prepared_.valid()) read_->release_prepared(prepared_);
     scan_ticket_ = {};
     read_ticket_ = {};
     prepared_ = {};
+    decltype(ring_csvs_)().swap(ring_csvs_);
     files_.reset();
     building_.reset();
+    staged_clocks_.clear();
     index_ = 0;
     part_ = FilePart::Prefix;
-    clocks_ = false;
+    projected_ = false;
+    scan_offset_row_ = 0;
+    offset_months_ = {};
 }
 
 void ReportOximetryArchive::reset() {
     release();
+    forget_pages();
+    month_result_ = MonthResult::Idle;
     if (signals_) signals_->reset();
     active_track_.reset();
     preparing_.reset();
-    ring_sources_.reset();
-    originals_.reset();
     prepare_pending_ = offsets_dirty_ = false;
     signal_retry_at_ = 0;
     published_.reset();
     retry_at_ = 0;
-    scanning_ = {};
     pending_ = {true, true};
 }
 
-bool ReportOximetryArchive::poll(uint32_t now_ms, const NightCatalog *nights) try {
-    return step(now_ms, nights);
+bool ReportOximetryArchive::poll(uint32_t now_ms, const NightCatalog *nights) {
+    return poll_nights(now_ms, {nights, {}, {}});
+}
+
+bool ReportOximetryArchive::poll_nights(uint32_t now_ms, const NightLookup &nights) try {
+    if (month_) return poll_month(now_ms, nights);
+    return media_ && poll_media(now_ms, nights);
 } catch (const std::bad_alloc &) {
     release();
+    if (media_) {
+        forget_pages();
+        pending_ = {true, true};
+    }
     retry_at_ = now_ms + 60000;
     return false;
 }
 
-bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
-    if (offsets_dirty_ && ring_sources_) {
-        std::shared_ptr<ReportOximetryCatalog> revised;
-        for (size_t i = 0; i < ring_sources_->size(); ++i) {
-            const auto &r = (*ring_sources_)[i];
-            if (r.csv_bytes) continue;
-            const auto offset = ring_offset(r.start_ms, nights);
-            if (r.offset_minutes == offset) continue;
-            if (!revised) revised = std::allocate_shared<ReportOximetryCatalog>(
-                LargeAllocator<ReportOximetryCatalog>(), *ring_sources_);
-            (*revised)[i].offset_minutes = offset;
-        }
-        if (revised) ring_sources_ = std::move(revised);
+bool ReportOximetryArchive::start_month(ReportOximetryPages &writer, StorageAtomicWritePort &writes,
+    StorageRangeWritePort &ranges, const ReportOximetryListing::Month &input, uint64_t projection_evidence,
+    std::shared_ptr<const ReportRingClockTable> clock,
+    std::shared_ptr<const OximetryDeviceIdentity> identity) try {
+    const auto &files = input.files();
+    const auto date = input.date();
+    const auto witness = input.witness(projection_evidence);
+    if (!read_ || month_ || building_ || !files || !files->generation() || !identity ||
+        !date.valid() || !witness || writer.state() != ReportOximetryPages::State::Ready ||
+        input.source() != writer.source() || (clock && clock->source() != writer.source())) return false;
+
+    if (clock) {
+        auto facts = std::allocate_shared<OximetryDeviceIdentity>(LargeAllocator<OximetryDeviceIdentity>(), *identity);
+        clock->contribute_identity(*facts);
+        identity = std::move(facts);
     }
-    offsets_dirty_ = false;
-    if (!files_) {
-        if (!scan_ticket_.valid()) {
-            if (!scanning_.pending && pending_.pending) {
-                scanning_ = pending_;
-                pending_ = {};
-                if (++generation_ == 0) ++generation_;
-            }
-            if (!scanning_.pending || (retry_at_ && int32_t(now_ms - retry_at_) < 0))
-                return false;
-            std::string dir = OximetryArchiveRoot;
-            if (scanning_.source[0]) dir += std::string("/") + scanning_.source;
-            const auto clocks = dir + "/clock";
-            if (scanning_.directory_day[0]) dir += std::string("/") + scanning_.directory_day;
-            const StorageScanRoot roots[] = {{dir.c_str(), true}, {clocks.c_str(), true}};
-            const size_t count = scanning_.ring && scanning_.directory_day[0] ? 2 : 1;
-            const auto submitted = scan_->request_scan({roots, count, false, generation_});
-            scan_ticket_ = submitted.ticket;
-            return submitted.accepted();
-        }
-        StorageScanCompletion result;
-        if (!scan_->take_completion(scan_ticket_, result)) return false;
-        scan_ticket_ = {};
-        if (!result.snapshot || result.outcome.disposition != OperationDisposition::Succeeded) {
-            retry_at_ = now_ms + 60000;
-            return false;
-        }
-        files_ = std::move(result.snapshot);
-        ring_changed_ = scanning_.ring;
+
+    month_ = std::allocate_shared<MonthJob>(LargeAllocator<MonthJob>(), *read_, writes, writer,
+        std::move(clock), std::move(identity));
+    month_result_ = MonthResult::Busy;
+    const uint64_t shallow = input.shallow() ? report_input_mix(input.shallow(), projection_evidence) : 0;
+    if (!(input.single_day() ? month_->update.check_day(writer, ranges, date) :
+                               month_->update.check_month(writer, ranges, date, witness, shallow))) {
+        release();
+        return false;
+    }
+
+    files_ = files;
+    index_ = 0;
+    past_ = files_->size();
+    return true;
+} catch (const std::bad_alloc &) {
+    release();
+    return false;
+}
+
+bool ReportOximetryArchive::poll_month(uint32_t now_ms, const NightLookup &nights) {
+    using Update = ReportOximetryRecordingUpdate::State;
+    auto &job = *month_;
+
+    if (job.update.state() == Update::Done || job.update.state() == Update::Failed) {
+        if (job.update.state() == Update::Done) month_result_ = MonthResult::Committed;
+        release();
+        return true;
+    }
+    if (job.update.state() != Update::NeedRows) return job.update.poll();
+    if (!building_) {
         building_ = std::allocate_shared<ReportOximetryCatalog>(LargeAllocator<ReportOximetryCatalog>());
-        if (scanning_.source[0] && published_) {
-            for (const auto &r : *published_) {
-                const char *directory_day = r.csv_bytes ? r.id + 5 : r.id;
-                const bool in_scope = !strcmp(scanning_.source, r.source) &&
-                    (!scanning_.directory_day[0] || !strncmp(scanning_.directory_day, directory_day, 8));
-                if (in_scope || r.start_ms < r.noon_s * 1000) continue;
-                building_->push_back(r);
-            }
-        }
-        return true;
+        collect_ring_csvs();
     }
+    if (index_ < past_) return read_entry(now_ms);
+    if (!projected_) {
+        bool worked = false;
+        if (!job.clock_done && !resolve_month_clock(worked)) return worked;
+        job.clock_done = true;
+        if (!project_offsets(nights)) return false;
+        const auto count = building_->size();
+        for (size_t i = 0; i < count; ++i) {
+            auto row = (*building_)[i];
+            char ble[17];
+            job.identity->resolve(row, ble).apply(row);
+            project(std::move(row), i);
+        }
+        building_->sort([](const auto &a, const auto &b) {
+            return a.key() == b.key() ? a.noon_s < b.noon_s : a.key() < b.key();
+        });
+        projected_ = true;
+    }
+    if (!job.update.supply_month(std::move(building_))) release();
+    return true;
+}
 
+void ReportOximetryArchive::project(ReportOximetryRecording slice, size_t index) {
+    if (!night_window(slice.start_ms / 1000, slice)) return;
+    const auto &old = (*building_)[index];
+    if (slice.noon_s != old.noon_s || slice.next_noon_s != old.next_noon_s)
+        slice.planes.reset();
+
+    building_->edit(index) = slice;
+    while (slice.next_noon_s * 1000 < slice.report_end_ms() && night_window(slice.next_noon_s, slice)) {
+        slice.planes.reset();
+        building_->push_back(slice);
+    }
+}
+
+bool ReportOximetryArchive::project_offsets(const NightLookup &nights) {
+    for (; scan_offset_row_ < building_->size(); ++scan_offset_row_) {
+        const auto &row = (*building_)[scan_offset_row_];
+        if (row.csv_bytes) continue;
+        const auto &prior = month_->saved_offsets;
+        const auto it = std::lower_bound(prior.begin(), prior.end(), scan_offset_row_,
+            [](const auto &old, size_t index) { return old.first < index; });
+        if (it != prior.end() && it->first == scan_offset_row_ && it->second == row.start_ms) continue;
+
+        int32_t offset;
+        if (!ring_offset(row.start_ms, nights, offset)) return false;
+        if (offset != row.offset_minutes) building_->edit(scan_offset_row_).offset_minutes = offset;
+    }
+    return true;
+}
+
+void ReportOximetryArchive::night_offsets_changed(int64_t start_ms, int64_t end_ms) {
+    if (start_ms >= end_ms) return;
+    offset_start_ms_ = offsets_dirty_ ? std::min(offset_start_ms_, start_ms) : start_ms;
+    offset_end_ms_ = offsets_dirty_ ? std::max(offset_end_ms_, end_ms) : end_ms;
+    offsets_dirty_ = true;
+
+    // A commit can replace a page without changing its presence bits. Restart
+    // private projections, but keep the accepted originals and published view.
+    scan_offset_row_ = 0;
+    offset_months_ = {};
+}
+
+void ReportOximetryArchive::collect_ring_csvs() {
+    ring_csvs_.clear();
+    for (size_t i = index_; i < past_; ++i) {
+        StorageScanEntryView e;
+        std::string_view source, suffix, id;
+        if (files_->entry(i, e) && !e.directory && oximetry_archive_path(e.path, source, suffix) &&
+            oximetry_recording_file(source, suffix, id) == OximetryArchiveFile::RingCsv)
+            ring_csvs_.push_back(id);
+    }
+    std::sort(ring_csvs_.begin(), ring_csvs_.end());
+}
+
+bool ReportOximetryArchive::read_entry(uint32_t now_ms) {
     StorageScanEntryView entry;
-    if (!files_->entry(index_, entry)) {
-        if (!clocks_ && ring_changed_ && !building_->empty()) {
-            std::sort(building_->begin(), building_->end(), [](const auto &a, const auto &b) {
-                return a.key() < b.key();
-            });
-            clocks_ = true;
-            index_ = 0;
-        } else {
-            const size_t originals = building_->size();
-            for (size_t i = 0; i < originals; ++i) {
-                auto slice = (*building_)[i];
-                if (!night_window(slice.start_ms / 1000, slice)) continue;
-                if (slice.noon_s != (*building_)[i].noon_s ||
-                    slice.next_noon_s != (*building_)[i].next_noon_s) slice.planes.reset();
-                if (!slice.csv_bytes) slice.offset_minutes = ring_offset(slice.start_ms, nights);
-                (*building_)[i] = slice;
-                while (slice.next_noon_s * 1000 < slice.report_end_ms() && night_window(slice.next_noon_s, slice)) {
-                    slice.planes.reset();
-                    building_->push_back(slice);
-                }
-            }
-            std::sort(building_->begin(), building_->end(), [](const auto &a, const auto &b) {
-                return a.key() == b.key() ? a.noon_s < b.noon_s : a.key() < b.key();
-            });
-            // A scoped scan may reread ring clocks. Keep ready tracks when the
-            // immutable source and its night window still identify the same files.
-            const auto previous = preparing_ ? preparing_ : published_;
-            if (previous) {
-                auto old = previous->begin();
-                for (auto &r : *building_) {
-                    r.invalid_tracks = false;
-                    r.last_track_warning = 0;
-                    while (old != previous->end() && (old->key() < r.key() ||
-                           (old->key() == r.key() && old->noon_s < r.noon_s))) ++old;
-                    if (old != previous->end() && old->same_track(r)) {
-                        r.planes = old->planes;
-                        r.invalid_tracks = old->invalid_tracks;
-                        r.last_track_warning = old->last_track_warning;
-                    }
-                }
-            }
-            if (active_track_ && std::none_of(building_->begin(), building_->end(),
-                [&](const auto &r) { return active_track_->same_track(r); })) {
-                signals_->reset();
-                active_track_.reset();
-            }
-            preparing_.reset();
-            prepare_pending_ = std::any_of(building_->begin(), building_->end(),
-                std::mem_fn(&ReportOximetryRecording::needs_tracks));
-            manifest_only_ = true;
-            signal_retry_at_ = 0;
-            resolve_oximetry_devices(*building_);
-            if (ring_changed_) ring_sources_ = building_;
-            originals_ = building_;
-            published_ = std::move(building_);
-            scanning_ = {};
-            release();
-        }
-        return true;
-    }
-
     std::string_view source, id;
-    std::string_view suffix;
-    if (clocks_ && !entry.directory && oximetry_archive_path(entry.path, source, suffix) &&
-        oximetry_recording_file(source, suffix, id) == OximetryArchiveFile::RingCsv) {
-        const auto key = std::make_pair(source, id);
-        auto it = std::lower_bound(building_->begin(), building_->end(), key,
-            [](const auto &r, const auto &wanted) { return r.key() < wanted; });
-        if (it != building_->end() && it->key() == key) it->missing_csv_scan = 0;
-        ++index_;
-        return true;
-    }
-    if (entry.directory || !entry.size || !archive_name(entry.path, clocks_, source, id) ||
-        (clocks_ && entry.size > 128 * 1024)) {
+    if (!files_->entry(index_, entry)) return false;
+    const bool clock_entry = archive_name(entry.path, true, source, id);
+    if (entry.directory || !entry.size || (!clock_entry && !archive_name(entry.path, false, source, id)) ||
+        (clock_entry && entry.size > 128 * 1024)) {
         ++index_;
         return true;
     }
     if (!prepared_.valid() && !read_ticket_.valid()) {
         // Publishing a live CSV must not reread historical files or rerun the
         // BIN converter. Reuse only immutable files still present on this SD.
-        const bool live = id.substr(0, 5) == "live-";
-        if (!clocks_ && part_ == FilePart::Prefix && published_) {
-            const auto key = std::make_pair(source, id);
-            const auto it = std::lower_bound(published_->begin(), published_->end(), key,
-                [](const auto &recording, const auto &wanted) { return recording.key() < wanted; });
-            if (it != published_->end() && it->key() == key && it->size() == entry.size &&
-                it->modified == entry.modified) {
-                if (live || !ring_changed_) {
-                    building_->push_back(*it);
-                    ++index_;
+        const bool live = !clock_entry && id.substr(0, 5) == "live-";
+        if (month_ && !clock_entry && part_ == FilePart::Prefix) {
+            auto &job = *month_;
+            SleepDayId date;
+            char text[9]{};
+            id.copy(text, 8, live ? 5 : 0);
+            if (!SleepDayId::from_yyyymmdd(text, date)) { ++index_; return true; }
+            if (job.directory != date) {
+                job.previous.reset();
+                if (!job.previous.start(job.source, date, ReportOximetryDayReader::Scope::Directory)) {
+                    release();
                     return true;
                 }
-
-                // A scoped publication may revise the clock, not the bytes
-                // of an existing immutable BIN. A full remount scan rechecks it.
-                if (scanning_.source[0]) {
-                    metadata_ = {};
-                    metadata_.bin = it->bin;
-                    metadata_.samples = it->samples;
-                    metadata_.interval_s = it->interval_s;
-                    if (ring_start(it->wall_s, id, metadata_)) add_file(entry, source, id);
+                job.directory = date;
+                job.old.reset();
+            }
+            if (!job.old) {
+                if (job.previous.state() == ReportOximetryDayReader::State::Failed) { release(); return true; }
+                if (job.previous.state() != ReportOximetryDayReader::State::Done) return job.previous.poll();
+                job.old = job.previous.take();
+                if (!job.old) { release(); return true; }
+            }
+            const auto group = job.old->stem_range(source, id);
+            if (group.first != group.second && group.first->size() == entry.size &&
+                group.first->modified == entry.modified) {
+                metadata_ = *group.first;
+                if (live || ring_start(metadata_.wall_s, id, metadata_)) {
+                    if (!live) job.saved_offsets.emplace_back(building_->size(), group.first->start_ms);
+                    add_file(entry, source, id);
                     ++index_;
                     return true;
                 }
@@ -336,7 +545,7 @@ bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
         }
         StorageReadCommand cmd;
         cmd.path = entry.path;
-        cmd.length = clocks_ ? entry.size : std::min<uint64_t>(entry.size, 40);
+        cmd.length = clock_entry ? entry.size : std::min<uint64_t>(entry.size, 40);
         if (live) {
             cmd.length = std::min<uint64_t>(entry.size, part_ == FilePart::LiveTail
                 ? OximetryCsv::MaxRow : OximetryCsv::MaxHeader);
@@ -345,7 +554,7 @@ bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
             cmd.length = RingBinLayout::SFooter;
             cmd.offset = entry.size - cmd.length;
         }
-        cmd.generation = generation_;
+        cmd.generation = month_ ? files_->generation() : generation_;
         const auto submission = read_->request_read(cmd);
         if (submission.admission == OperationAdmission::Rejected) {
             release();
@@ -353,6 +562,7 @@ bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
             return false;
         }
         read_ticket_ = submission.ticket;
+        read_length_ = cmd.length;
         return submission.accepted();
     }
     if (!prepared_.valid()) {
@@ -370,10 +580,13 @@ bool ReportOximetryArchive::step(uint32_t now_ms, const NightCatalog *nights) {
     const auto view = read_->view_prepared(prepared_);
     if (view.state == PreparedByteReadState::Retry) return false;
     bool finished = true;
-    if (view.valid()) {
-        if (clocks_) consume_clock(source, view.data, view.length);
-        else finished = consume_file(entry, source, id, view.data, view.length);
+    if (!view.valid() || view.length != read_length_) {
+        release();
+        retry_at_ = now_ms + 10000;
+        return false;
     }
+    if (clock_entry) stage_clock(source).read(id, view.data, view.length);
+    else finished = consume_file(entry, source, id, view.data, view.length);
     read_->release_prepared(prepared_);
     prepared_ = {};
     if (finished) {
@@ -395,22 +608,16 @@ bool ReportOximetryArchive::poll_signals(uint32_t now_ms, bool background_allowe
         return false;
     }
     if (!preparing_) {
-        preparing_ = std::allocate_shared<ReportOximetryCatalog>(
-            LargeAllocator<ReportOximetryCatalog>(), *published_);
+        preparing_ = published_->fork();
         signal_index_ = 0;
         signal_retry_at_ = 0;
     }
 
-    while (!active_track_ && signal_index_ < preparing_->size()) {
-        const auto &r = (*preparing_)[signal_index_];
-        if (r.needs_tracks()) break;
-        ++signal_index_;
-    }
+    if (!active_track_) signal_index_ = preparing_->next_unprepared(signal_index_);
     if (signal_index_ == preparing_->size()) {
+        prepare_pending_ = signal_retry_at_ != 0 ||
+            (manifest_only_ && preparing_->next_unprepared(0) < preparing_->size());
         published_ = std::move(preparing_);
-        prepare_pending_ = signal_retry_at_ != 0 || (manifest_only_ &&
-            std::any_of(published_->begin(), published_->end(),
-                std::mem_fn(&ReportOximetryRecording::needs_tracks)));
         manifest_only_ = false;
         return true;
     }
@@ -429,15 +636,18 @@ bool ReportOximetryArchive::poll_signals(uint32_t now_ms, bool background_allowe
         if (signals_->retryable()) signal_retry_at_ = now_ms + 60000;
         signals_->reset();
         // A scan may have replaced the catalog while this file was being read.
-        auto it = std::lower_bound(preparing_->begin(), preparing_->end(), active_track_->key(),
-            [](const auto &r, const auto &key) { return r.key() < key; });
-        for (; it != preparing_->end() && it->key() == active_track_->key(); ++it) {
-            if (!active_track_->same_track(*it)) continue;
-            it->planes = active_track_->planes;
-            it->invalid_tracks = active_track_->invalid_tracks;
-            it->last_track_warning = active_track_->last_track_warning;
-            if (size_t(it - preparing_->begin()) == signal_index_) ++signal_index_;
-            break;
+        const auto it = preparing_->find_slice(active_track_->source, active_track_->id, active_track_->noon_s);
+        if (it != preparing_->end() && active_track_->same_track(*it)) {
+            const size_t index = it - preparing_->begin();
+            if (it->planes != active_track_->planes || it->invalid_tracks != active_track_->invalid_tracks ||
+                it->last_track_warning != active_track_->last_track_warning) {
+                if (!active_manifest_) ++track_revision_;
+                auto &r = preparing_->edit(index);
+                r.planes = active_track_->planes;
+                r.invalid_tracks = active_track_->invalid_tracks;
+                r.last_track_warning = active_track_->last_track_warning;
+            }
+            if (index == signal_index_) ++signal_index_;
         }
         active_track_.reset();
     }
@@ -451,16 +661,18 @@ bool ReportOximetryArchive::poll_signals(uint32_t now_ms, bool background_allowe
 }
 
 void ReportOximetryArchive::withdraw(const ReportOximetryRecording &recording) {
-    auto revised = std::allocate_shared<ReportOximetryCatalog>(
-        LargeAllocator<ReportOximetryCatalog>(), *published_);
-    for (auto &r : *revised) {
-        if (r.key() == recording.key() && r.noon_s == recording.noon_s) r.planes.reset();
+    if (!published_) return;
+    const auto it = published_->find_slice(recording.source, recording.id, recording.noon_s);
+    if (it != published_->end() && it->planes) {
+        auto revised = published_->fork();
+        revised->edit(it - published_->begin()).planes.reset();
+        ++track_revision_;
+        published_ = std::move(revised);
     }
 
     if (signals_) signals_->reset();
     active_track_.reset();
     preparing_.reset();
-    published_ = std::move(revised);
     manifest_only_ = false;
     prepare_pending_ = true;
 }
@@ -505,12 +717,8 @@ void ReportOximetryArchive::add_file(const StorageScanEntryView &entry, std::str
     auto &r = metadata_;
     memcpy(r.source, source.data(), source.size());
     if (!r.csv_bytes) {
-        r.missing_csv_scan = generation_;
-        // The importer uses SN, or the peer's twelve hex digits without an SN.
-        // Only an explicit clock record can disambiguate a twelve-hex SN.
-        if (source.size() != 12 || source.find_first_not_of("0123456789abcdefABCDEF") != source.npos)
-            strcpy(r.serial, r.source);
-        ring_changed_ = true;
+        r.missing_csv_scan = std::binary_search(ring_csvs_.begin(), ring_csvs_.end(), id)
+            ? 0 : 1;
     }
 
     memcpy(r.id, id.data(), id.size());
@@ -518,40 +726,16 @@ void ReportOximetryArchive::add_file(const StorageScanEntryView &entry, std::str
     building_->push_back(r);
 }
 
-void ReportOximetryArchive::consume_clock(std::string_view source, const uint8_t *bytes, size_t length) {
-    LargeJsonAllocator allocator;
-    JsonDocument doc(&allocator);
-    if (deserializeJson(doc, bytes, length)) return;
-    const JsonString names = doc["FileList"].as<JsonString>();
-    if (names.isNull() || !doc["utc_ms"].is<int64_t>() ||
-        !doc["ring_minus_utc_s"].is<int64_t>()) return;
-    const int64_t utc = doc["utc_ms"];
-    const int64_t delta = doc["ring_minus_utc_s"];
-    if (utc < 1704067200000LL || utc > 4102444800000LL ||
-        delta < -3155760000LL || delta > 3155760000LL) return;
-    const std::string_view list(names.c_str(), names.size());
+ReportRingClockTable *ReportOximetryArchive::clock_table(const ClockTables &tables, std::string_view source) {
+    for (const auto &table : tables)
+        if (table->source() == source) return table.get();
+    return nullptr;
+}
 
-    // Membership is stronger evidence than comparing wall times across a
-    // backward step. A later sync must never reinterpret an already listed file.
-    for (auto &recording : *building_) {
-        if (recording.csv_bytes || source != recording.source) continue;
-        const char *peer = doc["ble"] | "";
-        const char *serial = doc["serial"] | "";
-        if (strlen(peer) == 17 && strspn(peer, "0123456789abcdefABCDEF:") == 17)
-            strcpy(recording.peer, peer);
-        if (oximetry_source_valid(serial) && source == serial) strcpy(recording.serial, serial);
-        if (recording.listed && recording.observation_ms <= utc) continue;
-        const auto pos = list.find(recording.id);
-        const bool listed = pos != list.npos && (!pos || list[pos-1] == ',') &&
-            (pos + 14 == list.size() || list[pos+14] == ',');
-        if (!listed && (recording.listed || recording.local_start_s >= utc / 1000 ||
-                        recording.wall_s - delta >= utc / 1000)) continue;
-        if (recording.observation_ms && recording.listed == listed &&
-            recording.observation_ms <= utc) continue;
-        recording.listed = listed;
-        recording.observation_ms = utc;
-        recording.start_ms = (recording.wall_s - delta) * 1000;
-    }
+ReportRingClockTable &ReportOximetryArchive::stage_clock(std::string_view source) {
+    if (auto *table = clock_table(staged_clocks_, source)) return *table;
+    staged_clocks_.push_back(std::allocate_shared<ReportRingClockTable>(LargeAllocator<ReportRingClockTable>(), source));
+    return *staged_clocks_.back();
 }
 
 }  // namespace aircannect

@@ -86,6 +86,7 @@ bool WebUI::begin(StatusHttpController &status,
     status_ = &status;
     exports_ = &exports;
     live_ = &live;
+    ota_http_ = &ota_http;
     console_router_ = &console_router;
     bind_snapshot_channels(config_http, device_http, oximetry_http,
                            settings_http, ota_http,
@@ -318,6 +319,8 @@ void WebUI::stop() {
     }
 
     sse_enforce_needed_ = false;
+    ota_ready_delivery_ = {};
+    ota_http_ = nullptr;
     if (console_log_mutex_) {
         xSemaphoreTake(console_log_mutex_, portMAX_DELAY);
     }
@@ -386,6 +389,7 @@ void WebUI::poll(ServicePendingWork service_pending_work) {
     publish_snapshots(false, service_pending_work);
     if (service_pending_work) service_pending_work();
 
+    observe_ota_ready_delivery(connected_sse_clients);
     if (!events_ || events_->count() == 0) return;
 
     const uint32_t now_ms = millis();
@@ -659,6 +663,28 @@ WebUI::SseSendResult WebUI::send_sse_to_clients(const char *payload,
     return result;
 }
 
+void WebUI::observe_ota_ready_delivery(size_t connected_clients) {
+    const uint32_t revision = ota_http_->upload_ready_revision();
+    auto &delivery = ota_ready_delivery_;
+    if (revision != delivery.revision) {
+        if (delivery.revision) {
+            Log::logf(CAT_OTA, LOG_INFO,
+                      "HTTP ready SSE rev=%lu cached=%u peak_clients=%u queued=%u "
+                      "last_queued_event=%lu backpressure=%u send_failed=%u lock_busy=%u\n",
+                      static_cast<unsigned long>(delivery.revision),
+                      delivery.cached ? 1u : 0u, static_cast<unsigned>(delivery.peak_clients),
+                      delivery.queued, static_cast<unsigned long>(delivery.last_queued_event),
+                      delivery.backpressure, delivery.send_failed, delivery.lock_busy);
+        }
+        delivery = {};
+        delivery.revision = revision;
+    }
+
+    if (!revision) return;
+    delivery.peak_clients = std::max(delivery.peak_clients, connected_clients);
+    delivery.cached |= snapshot_channel(SnapshotChannelId::Ota).observed_revision == revision;
+}
+
 WebUI::SseSendResult WebUI::send_snapshot_to_clients(
     size_t channel_index, uint32_t id) {
     if (channel_index >= SnapshotChannelCount || !sse_mutex_) {
@@ -670,7 +696,13 @@ WebUI::SseSendResult WebUI::send_snapshot_to_clients(
         !channel.observed_revision) {
         return SseSendResult::Skipped;
     }
+
+    auto *delivery = channel_index == static_cast<size_t>(SnapshotChannelId::Ota) &&
+                     channel.observed_revision == ota_ready_delivery_.revision
+        ? &ota_ready_delivery_ : nullptr;
+
     if (xSemaphoreTake(sse_mutex_, pdMS_TO_TICKS(2)) != pdTRUE) {
+        if (delivery) ++delivery->lock_busy;
         return SseSendResult::Failed;
     }
 
@@ -687,14 +719,20 @@ WebUI::SseSendResult WebUI::send_snapshot_to_clients(
             continue;
         }
         if (client->packetsWaiting() > AC_WEB_SSE_CLIENT_PENDING_MAX) {
+            if (delivery) ++delivery->backpressure;
             continue;
         }
 
         if (!client->send(channel.cached.c_str(), channel.event, id)) {
+            if (delivery) ++delivery->send_failed;
             result = SseSendResult::Failed;
             continue;
         }
 
+        if (delivery) {
+            ++delivery->queued;
+            delivery->last_queued_event = id;
+        }
         ref.sent_snapshot_revisions[channel_index] =
             channel.observed_revision;
         if (result != SseSendResult::Failed) result = SseSendResult::Sent;

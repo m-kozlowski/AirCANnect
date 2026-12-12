@@ -12,6 +12,7 @@
 
 #include "async_deferred_response.h"
 #include "async_prepared_response.h"
+#include "async_tcp_dispatch.h"
 #include "board.h"
 #include "board_net.h"
 #include "debug_log.h"
@@ -35,7 +36,7 @@ namespace {
 static constexpr size_t WEB_JSON_RESERVE_SMALL = 512;
 static constexpr size_t kStorageListDefaultLimit = 64;
 static constexpr size_t kStorageListMaxLimit = 128;
-static constexpr uint32_t kStorageListRetryMs = 750;
+static constexpr uint32_t kStorageListTimeoutMs = 30000;
 static constexpr size_t kPreparedResponseCopyBytes = 4096;
 static constexpr uint32_t kArchiveResponseStartTimeoutMs = 10000;
 
@@ -189,6 +190,10 @@ bool append_storage_list_entry(LargeTextBuffer &json,
     return !json.overflowed();
 }
 
+void send_storage_list_page(AsyncWebServerRequest *request,
+    const StorageDirectorySnapshot *snapshot, const char *error,
+    size_t offset, size_t limit, bool reverse);
+
 struct ArchiveDownloadRef {
     StorageArchivePort *port = nullptr;
     std::shared_ptr<StorageArchiveDownload> download;
@@ -254,6 +259,27 @@ private:
 
 }  // namespace
 
+struct StorageHttpController::PendingStorageList {
+    static void send(void *context) {
+        std::unique_ptr<PendingStorageList> page(static_cast<PendingStorageList *>(context));
+        if (auto request = page->request.lock()) {
+            send_storage_list_page(request.get(), page->snapshot.get(), page->error,
+                                   page->offset, page->limit, page->reverse);
+        }
+    }
+
+    AsyncWebServerRequestPtr request;
+    char error[AC_STORAGE_ERROR_MAX] = {};
+    std::shared_ptr<const StorageDirectorySnapshot> snapshot;
+    String path;
+    size_t offset;
+    size_t limit;
+    bool reverse;
+    bool refresh;
+    bool by_name;
+    uint32_t started_ms;
+};
+
 struct StorageHttpController::PendingFileLogTail {
     StorageReadPort *port = nullptr;
     OperationTicket ticket;
@@ -316,6 +342,7 @@ bool StorageHttpController::begin(StorageReadPort &read_port,
 }
 
 void StorageHttpController::poll() {
+    poll_storage_list();
     poll_file_log_tail();
     poll_archive_download();
     poll_storage_rename();
@@ -373,6 +400,37 @@ bool StorageHttpController::publish_operation_snapshot_if_needed(bool force) {
         (active ? OperationSnapshotActiveIntervalMs
                 : OperationSnapshotIdleIntervalMs);
     return true;
+}
+
+void StorageHttpController::poll_storage_list() {
+    if (!job_mutex_ || xSemaphoreTake(job_mutex_, 0) != pdTRUE) return;
+
+    for (auto &slot : pending_lists_) {
+        if (!slot) continue;
+        if (slot->request.expired()) {
+            slot.reset();
+            continue;
+        }
+
+        if (!slot->error[0]) {
+            const auto state = slot->snapshot
+                ? slot->snapshot->status(slot->error, sizeof(slot->error))
+                : storage_browser_->listing(slot->path.c_str(), slot->refresh, slot->snapshot,
+                                            slot->error, sizeof(slot->error), slot->by_name);
+
+            if (state == StorageListingRead::Preparing) {
+                if (millis() - slot->started_ms < kStorageListTimeoutMs) continue;
+                snprintf(slot->error, sizeof(slot->error), "list_prepare_timeout");
+            }
+        }
+
+        // AsyncTCP owns request lifetime and serializes the finished page.
+        auto *page = slot.release();
+        if (!ac_async_tcp_dispatch(PendingStorageList::send, page)) slot.reset(page);
+        break;
+    }
+
+    xSemaphoreGive(job_mutex_);
 }
 
 void StorageHttpController::poll_storage_rename() {
@@ -700,14 +758,14 @@ void StorageHttpController::register_routes(HttpRouteRegistry &server) {
     });
 }
 
-void StorageHttpController::send_storage_list(AsyncWebServerRequest *request) const {
+void StorageHttpController::send_storage_list(AsyncWebServerRequest *request) {
     if (!storage_browser_) {
         request->send(503, "application/json",
                       "{\"ok\":false,\"error\":\"list_unavailable\"}");
         return;
     }
 
-    const String path = request->hasArg("path") ? request->arg("path") : "/";
+    String path = request->hasArg("path") ? request->arg("path") : "/";
     size_t offset = 0;
     size_t limit = kStorageListDefaultLimit;
     if (!http_size_arg(request, "offset", 0, 65535, offset) ||
@@ -727,20 +785,58 @@ void StorageHttpController::send_storage_list(AsyncWebServerRequest *request) co
                       "{\"ok\":false,\"error\":\"bad_path\"}");
         return;
     }
+    const String sort = request->hasArg("sort") ? request->arg("sort") : "newest";
+    const bool by_name = sort == "name" || sort == "name_desc";
+    const bool reverse = sort == "name_desc" || sort == "oldest";
+    if (!by_name && sort != "newest" && sort != "oldest") {
+        request->send(400, "application/json", "{\"ok\":false,\"error\":\"bad_sort\"}");
+        return;
+    }
+
     const bool refresh = http_bool_arg(request, "refresh", false);
     std::shared_ptr<const StorageDirectorySnapshot> snapshot;
     char error[AC_STORAGE_ERROR_MAX] = {};
     const StorageListingRead read = storage_browser_->listing(
-        path.c_str(), refresh, snapshot, error, sizeof(error));
-    if (read == StorageListingRead::Preparing) {
-        char body[80] = {};
-        snprintf(body, sizeof(body),
-                 "{\"ok\":true,\"state\":\"preparing\",\"retry_ms\":%lu}",
-                 static_cast<unsigned long>(kStorageListRetryMs));
-        request->send(202, "application/json", body);
+        path.c_str(), refresh, snapshot, error, sizeof(error), by_name);
+    if (read != StorageListingRead::Preparing) {
+        send_storage_list_page(request, snapshot.get(), error, offset, limit, reverse);
         return;
     }
-    if (read == StorageListingRead::Error || !snapshot) {
+
+    StorageJobGate gate(request, job_mutex_);
+    if (!gate.locked()) return;
+
+    for (auto &slot : pending_lists_) {
+        if (slot && !slot->request.expired()) continue;
+
+        try {
+            auto pending = std::make_unique<PendingStorageList>();
+            pending->snapshot = std::move(snapshot);
+            pending->path = std::move(path);
+            pending->refresh = refresh;
+            pending->by_name = by_name;
+            pending->reverse = reverse;
+            pending->offset = offset;
+            pending->limit = limit;
+            pending->started_ms = millis();
+
+            pending->request = request->pause();
+            slot = std::move(pending);
+        } catch (const std::bad_alloc &) {
+            request->send(503, "application/json", "{\"ok\":false,\"error\":\"response_alloc\"}");
+        }
+        return;
+    }
+
+    request->send(409, "application/json", "{\"ok\":false,\"error\":\"storage_busy\"}");
+}
+
+namespace {
+
+void send_storage_list_page(AsyncWebServerRequest *request,
+    const StorageDirectorySnapshot *snapshot, const char *error,
+    size_t offset, size_t limit, bool reverse) {
+    if (error[0] || !snapshot) {
         const int code = strcmp(error, "storage_busy") == 0
             ? 409
             : (strcmp(error, "not_found") == 0 ||
@@ -772,7 +868,8 @@ void StorageHttpController::send_storage_list(AsyncWebServerRequest *request) co
     bool first = true;
     for (size_t i = 0; i < returned; ++i) {
         StorageDirectoryEntryView entry;
-        if (!snapshot->entry(offset + i, entry)) {
+        const size_t index = reverse ? total - 1 - (offset + i) : offset + i;
+        if (!snapshot->entry(index, entry)) {
             request->send(503, "application/json",
                           "{\"ok\":false,\"error\":\"bad_snapshot\"}");
             return;
@@ -818,7 +915,7 @@ void StorageHttpController::send_storage_list(AsyncWebServerRequest *request) co
     }
 
     AsyncWebServerResponse *response = nullptr;
-    if (!http_prepare_json_response(json, response)) {
+    if (!http_prepare_json_response(std::move(json), response)) {
         request->send(503, "application/json",
                       "{\"ok\":false,\"error\":\"response_alloc\"}");
         return;
@@ -826,6 +923,8 @@ void StorageHttpController::send_storage_list(AsyncWebServerRequest *request) co
 
     request->send(response);
 }
+
+}  // namespace
 
 void StorageHttpController::send_storage_download(AsyncWebServerRequest *request) const {
     if (!storage_browser_) {
@@ -1276,7 +1375,7 @@ void StorageHttpController::send_storage_delete_start(
                                          selection.count,
                                          &id,
                                          error,
-                                         sizeof(error))) {
+                                         sizeof(error), 0, StoragePathChange::UserMutation)) {
         send_storage_job_start_failed(
             request, error, "delete_start_failed");
         return;

@@ -13,8 +13,9 @@ namespace {
 // void flush/close API discards. No extra I/O is needed on successful transfers.
 class ObservedFile final : public VFSFileImpl {
 public:
-    ObservedFile(VFSImpl *fs, const char *path, const char *mode, bool sequential)
-        : VFSFileImpl(fs, path, mode) {
+    ObservedFile(VFSImpl *fs, const char *path, const char *mode, bool sequential,
+                 ShortReadStatus *short_read)
+        : VFSFileImpl(fs, path, mode), short_read_(short_read) {
         if (sequential && _f) staging_.configure_reader(_f, _stat.st_size, 512);
     }
 
@@ -23,8 +24,8 @@ public:
     size_t read(uint8_t *data, size_t size) override {
         errno = 0;
         const size_t actual = VFSFileImpl::read(data, size);
-        if (actual < size && _f && ferror(_f)) {
-            log_io_error("read", _path, errno, actual, size);
+        if (actual < size && _f) {
+            observe_short_read(_f, _path, actual, size, short_read_);
         }
         return actual;
     }
@@ -129,18 +130,23 @@ public:
 
     static FileImplPtr open_observed(VFSImpl *fs, const char *path,
                                      const char *mode,
-                                     struct stat *opened_stat, bool sequential = false) {
+                                     struct stat *opened_stat, bool sequential = false,
+                                     ShortReadStatus *short_read = nullptr) {
         errno = 0;
-        auto file = std::make_shared<ObservedFile>(fs, path, mode, sequential);
+        auto file = std::make_shared<ObservedFile>(fs, path, mode, sequential, short_read);
         if (opened_stat) {
             *opened_stat = {};
-            if (static_cast<bool>(*file)) *opened_stat = file->_stat;
+            if (static_cast<bool>(*file)) {
+                file->_getStat();  // FAT descriptor metadata has no modification time.
+                *opened_stat = file->_stat;
+            }
         }
         return file;
     }
 
 private:
     DmaStagingBuffer staging_;
+    ShortReadStatus *short_read_;
 };
 
 }  // namespace
@@ -154,11 +160,12 @@ bool flush_file(File &file) {
 }
 
 File open_observed_file(const char *mount_point, const char *path,
-                         const char *mode, struct stat *opened_stat, bool sequential) {
+                         const char *mode, struct stat *opened_stat, bool sequential,
+                         ShortReadStatus *short_read) {
     static VFSImpl backend;
     backend.mountpoint(mount_point);
     return File(ObservedFile::open_observed(&backend, path, mode,
-                                            opened_stat, sequential));
+                                            opened_stat, sequential, short_read));
 }
 
 }  // namespace aircannect::Storage

@@ -73,7 +73,6 @@ void StorageExportPlanner::reset() {
     inventory_required_day_[0] = '\0';
 
     datalog_day_index_ = 0;
-    datalog_days_started_ = 0;
     day_active_ = false;
     day_force_export_ = false;
     day_metadata_index_ = 0;
@@ -341,6 +340,23 @@ bool StorageExportPlanner::pending_datalog_day_decision(
     return true;
 }
 
+void StorageExportPlanner::skip_active_datalog_day() {
+    if (!day_active_) return;
+    day_active_ = false;
+    day_name_[0] = 0;
+    release_datalog_day_inventory();
+}
+
+void StorageExportPlanner::skip_pending_datalog_day() {
+    if (!day_decision_pending_) return;
+
+    day_decision_pending_ = false;
+    pending_day_local_complete_ = false;
+    pending_day_has_files_ = false;
+    ++datalog_day_index_;
+    release_datalog_day_inventory();
+}
+
 bool StorageExportPlanner::resolve_datalog_day_decision(
     bool force_export,
     char *error_out,
@@ -352,17 +368,14 @@ bool StorageExportPlanner::resolve_datalog_day_decision(
     }
 
     const char *day = catalog_->datalog_day_at(datalog_day_index_);
-    day_decision_pending_ = false;
-    pending_day_local_complete_ = false;
-
     if (config_.require_pending_datalog_file && !force_export &&
         !pending_day_has_files_) {
-        pending_day_has_files_ = false;
-        datalog_day_index_++;
-        release_datalog_day_inventory();
+        skip_pending_datalog_day();
         return true;
     }
 
+    day_decision_pending_ = false;
+    pending_day_local_complete_ = false;
     pending_day_has_files_ = false;
     activate_datalog_day(day, force_export);
     return true;
@@ -376,7 +389,6 @@ void StorageExportPlanner::activate_datalog_day(const char *day,
     day_metadata_index_ = 0;
     day_source_index_ = 0;
     datalog_day_index_++;
-    datalog_days_started_++;
 }
 
 StorageExportPlanner::DatalogDaySelection
@@ -387,11 +399,6 @@ StorageExportPlanner::select_next_datalog_day(char *error_out,
     }
 
     while (datalog_day_index_ < catalog_->datalog_day_count()) {
-        if (config_.max_datalog_days != 0 &&
-            datalog_days_started_ >= config_.max_datalog_days) {
-            return DatalogDaySelection::Done;
-        }
-
         const char *day = catalog_->datalog_day_at(datalog_day_index_);
         if (!day) {
             set_error(error_out, error_out_size, "datalog_day_missing");
@@ -434,6 +441,24 @@ StorageExportPlanner::select_next_datalog_day(char *error_out,
         return DatalogDaySelection::Selected;
     }
     return DatalogDaySelection::Done;
+}
+
+uint32_t StorageExportPlanner::sleep_hq_root_file_mask() const {
+    uint32_t mask = 0;
+    for (const char *path : SLEEPHQ_ROOT_METADATA_FILES) {
+        StorageExportInventoryEntryView entry;
+        mask <<= 1;
+        if (catalog_ && catalog_->find_file(path, entry)) mask |= 1;
+    }
+    return mask;
+}
+
+bool StorageExportPlanner::sleep_hq_root_changed() const {
+    for (const char *path : SLEEPHQ_ROOT_METADATA_FILES) {
+        StorageExportInventoryEntryView entry;
+        if (catalog_ && catalog_->find_file(path, entry) && entry.local_state_stale) return true;
+    }
+    return false;
 }
 
 StorageExportPlannerResult StorageExportPlanner::next_sleep_hq_root_file(

@@ -47,6 +47,30 @@ void log_io_error(const char *operation, const char *path, int error,
                   size_t actual = 0, size_t requested = 0);
 uint32_t io_error_count();
 
+#if AC_STORAGE_SDMMC_ENABLED
+struct SdmmcError {
+    uint32_t occurred_ms;
+    uint32_t lba;
+    uint32_t count;
+    uint32_t largest_dma;
+    int driver_error;
+    int cmd13_error;
+    bool write;
+};
+
+struct SdmmcErrors {
+    uint32_t total = 0;
+    SdmmcError first{};
+    SdmmcError recent[4]{};
+};
+
+SdmmcErrors sdmmc_errors();
+void format_sdmmc_error(char *line, size_t capacity, const SdmmcError &error);
+
+// Last successful allocation, including raw USB ownership; -1 before allocation.
+int last_sdmmc_irq_core();
+#endif
+
 // Arduino SD diskio hooks.
 #if AC_STORAGE_SPI_SD_ENABLED
 // Mount-owner-only events, emitted with the SPI transaction released.

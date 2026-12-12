@@ -41,19 +41,21 @@ OperationAdmission StorageBoundedFileLoader::start(
     size_t maximum_size,
     uint32_t generation,
     StorageReadLane lane,
-    bool whole_file_size_only) {
+    bool whole_file_size_only, uint64_t offset) {
     if (status_.state != StorageBoundedFileLoadState::Idle) {
         return OperationAdmission::Busy;
     }
     if (!read_port_ || !path || !storage_user_path_valid(path) ||
         maximum_size == 0 ||
-        maximum_size > AC_STORAGE_PREPARED_READ_MAX_BYTES ||
+        (!offset && maximum_size > AC_STORAGE_PREPARED_READ_MAX_BYTES) ||
+        offset > UINT64_MAX - maximum_size || (offset && whole_file_size_only) ||
         generation == 0) {
         return OperationAdmission::Rejected;
     }
 
     generation_ = generation;
     maximum_size_ = maximum_size;
+    offset_ = offset;
     whole_file_size_only_ = whole_file_size_only;
     copy_cstr(path_, sizeof(path_), path);
     status_ = {};
@@ -65,7 +67,7 @@ OperationAdmission StorageBoundedFileLoader::start(
 bool StorageBoundedFileLoader::submit() {
     StorageReadCommand command;
     command.path = path_;
-    command.offset = copied_;
+    command.offset = offset_ + copied_;
     command.length = std::min(
         READ_BYTES, (buffer_ ? buffer_->size() : maximum_size_) - copied_);
     command.lane = status_.lane;
@@ -120,11 +122,15 @@ bool StorageBoundedFileLoader::finish_read() {
     }
 
     const size_t length = static_cast<size_t>(
-        std::min<uint64_t>(completion.file_size, maximum_size_));
-    if (!prepared_.valid() || length <= copied_ ||
-        prepared_.length != std::min(READ_BYTES, length - copied_)) {
+        std::min<uint64_t>(completion.file_size - std::min(offset_, completion.file_size), maximum_size_));
+    if (!length) {
         finish(StorageBoundedFileLoadState::Failed,
                "storage_file_size_invalid");
+        return true;
+    }
+    if (!prepared_.valid() || length <= copied_ ||
+        prepared_.length != std::min(READ_BYTES, length - copied_)) {
+        finish(StorageBoundedFileLoadState::Failed, "storage_file_read_short");
         return true;
     }
 

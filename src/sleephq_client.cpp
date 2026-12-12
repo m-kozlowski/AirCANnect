@@ -1069,18 +1069,18 @@ bool SleepHqClient::upload_file(const SleepHqUploadRequest &request,
     return upload_file_once(request, out, response);
 }
 
-bool SleepHqClient::list_team_files(uint32_t team_id,
-                                    const char *path_prefix,
-                                    uint32_t page,
-                                    uint32_t per_page,
-                                    SleepHqRemoteFileCallback callback,
-                                    void *ctx,
-                                    size_t &count,
-                                    bool &has_more,
-                                    const BackgroundOperationControl *operation) {
+bool SleepHqClient::list_processed_day_files(uint32_t team_id,
+                                             const char *day_path,
+                                             uint32_t page,
+                                             uint32_t per_page,
+                                             SleepHqRemoteFileCallback callback,
+                                             void *ctx,
+                                             size_t &count,
+                                             bool &has_more,
+                                             const BackgroundOperationControl *operation) {
     count = 0;
     has_more = false;
-    if (!team_id || !path_prefix) {
+    if (!team_id || !day_path || !*day_path) {
         set_error("bad_file_list_request");
         return false;
     }
@@ -1093,7 +1093,7 @@ bool SleepHqClient::list_team_files(uint32_t team_id,
 
     char prefix[64];
     const int prefix_size = snprintf(
-        prefix, sizeof(prefix), "/api/v1/teams/%lu/files?path_prefix=",
+        prefix, sizeof(prefix), "/api/v1/teams/%lu/files?processed=true&path=",
         static_cast<unsigned long>(team_id));
     if (prefix_size <= 0 || static_cast<size_t>(prefix_size) >= sizeof(prefix)) {
         set_error("bad_file_list_request");
@@ -1105,7 +1105,7 @@ bool SleepHqClient::list_team_files(uint32_t team_id,
     }
 
     const UrlEncodeResult encoded =
-        append_url_encoded_component(path, path_prefix);
+        append_url_encoded_component(path, day_path);
     if (encoded != UrlEncodeResult::Success) {
         set_error(encoded == UrlEncodeResult::Invalid
                       ? "bad_file_list_request"
@@ -1339,9 +1339,12 @@ bool SleepHqClient::parse_import(const SleepHqHttpResponse &response,
     }
     copy_cstr(out.status, sizeof(out.status),
               json_string_or_empty(doc["data"]["attributes"]["status"]));
-    copy_cstr(out.failed_reason, sizeof(out.failed_reason),
-              json_string_or_empty(
-                  doc["data"]["attributes"]["failed_reason"]));
+    try {
+        out.failed_reason = json_string_or_empty(doc["data"]["attributes"]["failed_reason"]);
+    } catch (const std::bad_alloc &) {
+        set_error("import_reason_alloc_failed");
+        return false;
+    }
 
     JsonObjectConst attributes =
         doc["data"]["attributes"].as<JsonObjectConst>();

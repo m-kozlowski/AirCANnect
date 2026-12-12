@@ -1,14 +1,16 @@
 #pragma once
 
 #include <stdint.h>
+#include <memory>
+#include "sleep_day_id.h"
 
 namespace aircannect {
 
 class NightCatalog;
+struct ReportCalendarDays;
 
-struct DisplayNightSummary {
-    bool valid = false;
-    char date[11] = {};
+struct ReportLatestNight {
+    SleepDayId day;
 
     bool duration_valid = false;
     uint32_t duration_min = 0;
@@ -26,7 +28,7 @@ struct DisplayNightSummary {
     float leak_95_l_min = 0.0f;
 };
 
-struct DisplayPeriodSummary {
+struct ReportPeriodAverages {
     bool valid = false;
     uint16_t used_nights = 0;
     uint32_t total_duration_min = 0;
@@ -46,12 +48,32 @@ struct DisplayPeriodSummary {
     float duration_weighted_leak_95_l_min = 0.0f;
 };
 
-struct DisplayReportSummary {
-    DisplayNightSummary latest;
-    DisplayPeriodSummary last_30_days;
+struct ReportCatalogSummary {
+    ReportLatestNight latest;
+    ReportPeriodAverages last_30_days;
 };
 
-DisplayReportSummary build_display_report_summary(
-    const NightCatalog &catalog);
+// Descending month leases. The window starts at the latest resolved row,
+// which need not belong to the newest indexed month.
+class ReportCatalogSummaryBuilder {
+public:
+    void begin(std::shared_ptr<const ReportCalendarDays> days, SleepDayId candidate);
+    SleepDayId needed_month() const { return next_; }
+    bool append(const NightCatalog &catalog);
+    ReportCatalogSummary finish() const;
+
+private:
+    std::shared_ptr<const ReportCalendarDays> days_;
+    SleepDayId next_;
+    int32_t first_day_ = INT32_MIN;
+    ReportCatalogSummary summary_;
+    uint32_t duration_nights = 0;
+    double weighted_ahi = 0, weighted_rdi = 0;
+    uint32_t weighted_minutes = 0;
+    double weighted_pressure = 0, weighted_pressure_95 = 0;
+    uint32_t pressure_minutes = 0, pressure_95_minutes = 0;
+    double weighted_leak = 0, weighted_leak_95 = 0;
+    uint32_t leak_minutes = 0, leak_95_minutes = 0;
+};
 
 }  // namespace aircannect

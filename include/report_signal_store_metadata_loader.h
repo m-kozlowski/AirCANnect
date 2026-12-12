@@ -19,7 +19,8 @@ public:
     OperationAdmission start(SleepDayId sleep_day,
                              uint32_t generation,
                              StorageReadLane lane,
-                             bool whole_file_size_only = false);
+                             bool whole_file_size_only = false,
+                             const char *unmoved_night_directory = nullptr);
     bool poll();
     void reset();
     void cancel();

@@ -30,16 +30,23 @@
       margin: 10px 0 0;
     }
 
+    #p-report {
+      --cpap-color: var(--accent);
+      --oximetry-color: var(--blue);
+    }
+
     .report-session {
-      border: 1px solid #0f766e;
-      background: #0f766e33;
-      color: var(--accent);
+      border: 1px solid color-mix(in srgb, currentColor 55%, transparent);
+      background: color-mix(in srgb, currentColor 12%, transparent);
+      color: var(--cpap-color);
       border-radius: 999px;
       padding: 5px 10px;
       font-size: 12px;
       font-weight: 700;
       font-family: inherit;
     }
+
+    .report-session.oximetry { color: var(--oximetry-color); }
 
     .report-session.toggle {
       cursor: pointer;
@@ -49,7 +56,6 @@
     .report-session.hidden {
       border-color: #3a3f4b;
       background: transparent;
-      color: var(--muted);
       text-decoration: line-through;
       opacity: 0.6;
     }
@@ -139,7 +145,8 @@
       background: var(--line);
     }
 
-    .np-day.has::after {
+    .np-day.cpap::before,
+    .np-day.oximetry::after {
       content: "";
       position: absolute;
       bottom: 4px;
@@ -148,16 +155,16 @@
       width: 4px;
       height: 4px;
       border-radius: 50%;
-      background: var(--accent);
     }
+
+    .np-day.cpap::before { background: var(--cpap-color); }
+    .np-day.oximetry::after { background: var(--oximetry-color); }
+    .np-day.cpap.oximetry::before { margin-left: -4px; }
+    .np-day.cpap.oximetry::after { margin-left: 4px; }
 
     .np-day.sel {
-      background: var(--accent);
-      color: #04221c;
-    }
-
-    .np-day.sel::after {
-      background: #04221c;
+      box-shadow: inset 0 0 0 1px var(--muted);
+      background: var(--line);
     }
 
     .np-day.empty {
@@ -396,6 +403,7 @@
     .report-summary-caption:empty { display: none; }
 
     .report-summary-heading {
+      --summary-control-height: 2.125rem;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -404,7 +412,22 @@
       margin-bottom: 6px;
     }
 
+    .report-summary-heading:has(#reportSummaryScope:not([hidden])) {
+      container: night-summary / inline-size;
+      display: grid;
+      grid-template-columns: min(8rem, 30%) minmax(0, 1fr) auto;
+      grid-auto-rows: minmax(var(--summary-control-height), auto);
+    }
+
     .report-summary-heading .report-summary-caption { margin: 0; }
+    #reportSummaryScope { grid-column: 3; justify-self: end; }
+    #reportOximetryPicker { display: flex; align-items: center; justify-self: center; gap: 4px; max-width: 100%; min-width: 0; }
+    #reportOximetrySource { width: 13.5em; max-width: 100%; min-width: 0; height: var(--summary-control-height); }
+
+    @container night-summary (max-width: 36rem) {
+      #reportOximetryPicker { grid-column: 2 / -1; justify-self: end; }
+      #reportSummaryScope { grid-column: 1 / -1; grid-row: 2; }
+    }
 
     .report-metrics {
       display: grid;
@@ -470,6 +493,8 @@
     #reportHistoryTitle { margin-right: auto; }
     #reportHistoryPlot { display: block; width: 100%; height: 150px; }
     #reportHistoryPlot text { font-size: 11px; fill: var(--muted); }
+    #reportHistoryPlot circle[role="link"] { cursor: pointer; }
+    .report-gridline { stroke: #1f2633; stroke-width: 1; stroke-dasharray: 2 5; }
 
     @media (max-width: 800px) {
       .report-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }

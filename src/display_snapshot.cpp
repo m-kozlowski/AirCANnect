@@ -83,7 +83,7 @@ DisplaySnapshot compose_display_snapshot(
     const TherapyTelemetrySnapshot &telemetry,
     const ExportTaskControlSnapshot &exports,
     int therapy_mode,
-    const DisplayReportSummary &reports) {
+    const ReportCatalogSummary &reports) {
     DisplaySnapshot out;
 
     if (system.time.esp_time_valid) {
@@ -138,7 +138,7 @@ DisplaySnapshot compose_display_snapshot(
     out.reports = reports;
 
     out.oximetry_valid = system.oximetry.source_fresh &&
-                         system.oximetry.reading.valid;
+                         (system.oximetry.reading.spo2 >= 0 || system.oximetry.reading.pulse_bpm >= 0);
     if (out.oximetry_valid) {
         out.spo2 = system.oximetry.reading.spo2;
         out.pulse_bpm = system.oximetry.reading.pulse_bpm;

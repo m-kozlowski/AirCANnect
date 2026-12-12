@@ -112,6 +112,17 @@ struct EdfStorageEnqueueBlock {
     int used_slots = -1;
 };
 
+struct StorageSlotSnapshot {
+    unsigned read_jobs;
+    unsigned prepared_reads;
+    unsigned read_completions;
+    unsigned scan_jobs;
+    unsigned scan_completions;
+    unsigned path_jobs;
+    unsigned path_completions;
+    unsigned pending_releases;
+};
+
 struct StorageWorkloadSnapshot {
     bool valid = false;
     bool available = false;
@@ -177,7 +188,9 @@ void set_completion_callback(void (*callback)());
 // Called from the storage task after a replacement STR record has been
 // durably published. Busy admission keeps the bounded notification pending.
 void notify_oximetry_publication(const ReportOximetryChange &change);
-bool set_report_source_change_callback(ReportSourceChangeCallback callback,
+using StorageSourceChangeCallback = OperationAdmission (*)(
+    void *, const ReportSourceChange &, const OximetryPublicationDays &);
+bool set_report_source_change_callback(StorageSourceChangeCallback callback,
                                        void *context);
 
 // lifecycle
@@ -185,13 +198,14 @@ void begin();
 bool request_mount();
 
 // EDF file opens
+std::shared_ptr<const StorageScanChildren> edf_session_directories(uint32_t session_id);
 bool enqueue_edf_open_numeric(const char *path,
                               const EdfFileSchema &schema,
-                              const EdfHeaderInfo &info,
+                              const EdfHeaderInfo &info, uint32_t session_id,
                               EdfStorageOpenHandle *handle = nullptr);
 bool enqueue_edf_open_annotation(const char *path,
                                  EdfAnnotationKind kind,
-                                 const EdfHeaderInfo &info,
+                                 const EdfHeaderInfo &info, uint32_t session_id,
                                  EdfStorageOpenHandle *handle = nullptr);
 
 // EDF record writes
@@ -249,6 +263,7 @@ void publish_activity(const ActivitySnapshot &activity,
 
 // Status
 StorageStatusPort &status_port();
+StorageSlotSnapshot slot_snapshot();
 StorageWorkloadSnapshot workload_snapshot();
 StorageEdfStatusSnapshot edf_status_snapshot();
 bool try_edf_capture_fault(EdfCaptureFault &out);

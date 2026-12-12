@@ -96,9 +96,18 @@ bool parse_utc_iso8601_ms(const char *text, int64_t &epoch_ms) {
 }
 
 bool format_utc_iso8601_ms(int64_t epoch_ms, char *out, size_t size) {
+    if (epoch_ms < VALID_TIME_MIN_EPOCH * 1000) {
+        if (out && size) out[0] = 0;
+        return false;
+    }
+
+    return format_recorded_utc_iso8601_ms(epoch_ms, out, size);
+}
+
+bool format_recorded_utc_iso8601_ms(int64_t epoch_ms, char *out, size_t size) {
     if (!out || size == 0) return false;
     out[0] = 0;
-    if (epoch_ms < VALID_TIME_MIN_EPOCH * 1000) return false;
+    if (epoch_ms < 0) return false;
 
     struct tm utc = {};
     const time_t epoch = static_cast<time_t>(epoch_ms / 1000);

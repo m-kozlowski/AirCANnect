@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <stddef.h>
 #include <stdint.h>
@@ -10,6 +11,12 @@
 namespace aircannect {
 
 class StorageDirectoryListing;
+
+enum class StorageListingRead : uint8_t {
+    Ready,
+    Preparing,
+    Error,
+};
 
 struct StorageDirectoryEntryView {
     const char *name = nullptr;
@@ -22,6 +29,7 @@ class StorageDirectorySnapshot {
 public:
     ~StorageDirectorySnapshot();
 
+    StorageListingRead status(char *error, size_t error_size) const;
     const char *path() const { return path_; }
     size_t size() const { return entry_count_; }
     uint32_t revision() const { return revision_; }
@@ -37,7 +45,12 @@ private:
         bool directory = false;
     };
 
+    void fail(const char *error);
+    std::atomic<StorageListingRead> status_{StorageListingRead::Preparing};
+    const char *error_ = "";
+
     char path_[AC_STORAGE_PATH_MAX] = {};
+    bool by_name_ = false;
     Entry *entries_ = nullptr;
     Entry *sort_entries_ = nullptr;
     size_t entry_count_ = 0;
@@ -46,12 +59,6 @@ private:
     size_t names_length_ = 0;
     size_t names_capacity_ = 0;
     uint32_t revision_ = 0;
-};
-
-enum class StorageListingRead : uint8_t {
-    Ready,
-    Preparing,
-    Error,
 };
 
 struct StoragePreparedDownload;
@@ -75,13 +82,16 @@ class StorageBrowserPort {
 public:
     virtual ~StorageBrowserPort() = default;
 
-    // immutable directory snapshots
+    // A preparing snapshot identifies the accepted scan. Read its entries
+    // after status() returns Ready. An empty handle while preparing means
+    // admission is still pending; retry with the original refresh flag.
     virtual StorageListingRead listing(
         const char *path,
         bool refresh,
         std::shared_ptr<const StorageDirectorySnapshot> &snapshot_out,
         char *error_out = nullptr,
-        size_t error_out_size = 0) = 0;
+        size_t error_out_size = 0,
+        bool by_name = false) = 0;
 
     // prepared plain-file downloads
     virtual StorageDownloadPrepareState prepare_download(

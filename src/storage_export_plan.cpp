@@ -183,6 +183,69 @@ bool storage_export_datalog_day_from_descendant(const char *path,
     return storage_export_is_datalog_day_name(out);
 }
 
+bool StorageDayReceipt::valid_submission_key(const char *key) {
+    if (!key || strlen(key) >= SubmissionKeySize ||
+        strspn(key, "0123456789abcdef") != 16 || key[16] != '/' || !key[17]) return false;
+    return !strpbrk(key + 17, "\t\r\n");
+}
+
+bool StorageDayReceipt::tree(const char *root, char *out, size_t capacity) {
+    if (!root || !out || !*root) return false;
+    const char *ox = strstr(root, "/ox/");
+    const size_t base = ox ? size_t(ox - root) : strlen(root);
+    const int n = snprintf(out, capacity, "%.*s.days%s", int(base), root, ox ? ox : "");
+    return n > 0 && size_t(n) < capacity;
+}
+
+bool StorageDayReceipt::parse(const char *root, const char *path) {
+    if (!root || !path) return false;
+    const size_t prefix = strlen(root);
+    const char *suffix;
+    if (!strncmp(root, path, prefix) && path[prefix] == '/') {
+        const char *rel = path + prefix + 1;
+        if (strlen(rel) < 9 || rel[8] != '.') return false;
+        memcpy(day, rel, 8);
+        flat = true;
+        suffix = rel + 9;
+    } else {
+        char bucket[AC_STORAGE_PATH_MAX];
+        if (!tree(root, bucket, sizeof(bucket))) return false;
+        const size_t length = strlen(bucket);
+        if (strncmp(path, bucket, length) || path[length] != '/') return false;
+        const char *rel = path + length + 1;
+        const size_t n = strlen(rel);
+        if (n < 10 || rel[4] != '/' || rel[7] != '/' ||
+            (n > 10 && rel[10] != '/')) return false;
+        memcpy(day, rel, 4);
+        memcpy(day + 4, rel + 5, 2);
+        memcpy(day + 6, rel + 8, 2);
+        flat = false;
+        suffix = n == 10 ? nullptr : rel + 11;
+    }
+
+    day[8] = 0;
+    if (!storage_export_is_datalog_day_name(day)) return false;
+    if (!suffix) part = ReceiptPart::Directory;
+    else if (!strcmp(suffix, "state")) part = ReceiptPart::State;
+    else if (!strcmp(suffix, "done")) part = ReceiptPart::Done;
+    else return false;
+    return true;
+}
+
+bool StorageDayReceipt::path(const char *root, char *out, size_t capacity) const {
+    if (!root || !out || !storage_export_is_datalog_day_name(day) ||
+        (flat && part == ReceiptPart::Directory)) return false;
+
+    const char *suffix = part == ReceiptPart::Done ? "done" : "state";
+    char bucket[AC_STORAGE_PATH_MAX]{};
+    if (!flat && *root && !tree(root, bucket, sizeof(bucket))) return false;
+    const int n = flat ? snprintf(out, capacity, "%s/%s.%s", root, day, suffix)
+        : snprintf(out, capacity, "%s%s%.4s/%.2s/%.2s%s%s", bucket, *bucket ? "/" : "",
+                   day, day + 4, day + 6, part == ReceiptPart::Directory ? "" : "/",
+                   part == ReceiptPart::Directory ? "" : suffix);
+    return n > 0 && size_t(n) < capacity;
+}
+
 bool storage_export_build_done_path(const char *state_dir,
                                     const char *day,
                                     char *out,
@@ -205,23 +268,12 @@ bool storage_export_state_path_datalog_day(const char *state_dir,
         return false;
     }
 
-    const size_t state_dir_length = strlen(state_dir);
-    if (strncmp(state_path, state_dir, state_dir_length) != 0 ||
-        state_path[state_dir_length] != '/') {
+    StorageDayReceipt receipt;
+    if (!receipt.parse(state_dir, state_path) || receipt.part != ReceiptPart::State) {
         return false;
     }
-
-    const char *name = state_path + state_dir_length + 1;
-    static constexpr char STATE_SUFFIX[] = ".state";
-    if (strlen(name) != 8 + sizeof(STATE_SUFFIX) - 1 ||
-        !storage_export_all_digits(name, 8) ||
-        strcmp(name + 8, STATE_SUFFIX) != 0) {
-        return false;
-    }
-
-    memcpy(day_out, name, 8);
-    day_out[8] = '\0';
-    return storage_export_is_datalog_day_name(day_out);
+    memcpy(day_out, receipt.day, sizeof(receipt.day));
+    return true;
 }
 
 bool storage_export_build_state_path(const char *state_dir,

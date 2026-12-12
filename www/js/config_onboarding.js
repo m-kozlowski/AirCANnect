@@ -609,6 +609,56 @@
       as11BleAction("forget");
     }
 
+    const searchInput = document.getElementById("configSearch");
+    const searchPopup = document.getElementById("configSearchPopup");
+    const searchResults = document.getElementById("configSearchResults");
+
+    function closeConfigSearch() {
+      searchPopup.hidden = true;
+      searchInput.setAttribute("aria-expanded", "false");
+      searchInput.removeAttribute("aria-activedescendant");
+    }
+
+    function renderConfigSearch() {
+      const query = searchInput.value.trim().toLowerCase();
+      searchResults.replaceChildren();
+      closeConfigSearch();
+      if (!query || document.activeElement !== searchInput) return;
+
+      const fields = document.getElementById("configFields");
+      for (const control of fields.querySelectorAll("[data-key], [data-keybindings]")) {
+        const key = control.dataset.key || control.dataset.keybindings;
+        const row = control.closest(".config-section-fields > .row");
+        const label = row.querySelector(":scope > label > span").textContent;
+        const section = row.closest("details");
+        const group = section.querySelector("summary").textContent;
+        if (![group, label, key].some(text => text.toLowerCase().includes(query))) continue;
+
+        const result = document.createElement("button");
+        result.type = "button";
+        result.id = "configSearchOption-" + key;
+        result.tabIndex = -1;
+        result.setAttribute("role", "option");
+        result.setAttribute("aria-selected", "false");
+        result.textContent = group + " › " + label + " · " + key;
+        result.onclick = () => {
+          closeConfigSearch();
+          section.open = true;
+          const target = row.querySelector('input:enabled:not([type="hidden"]), select:enabled, button:enabled');
+          if (!target) row.tabIndex = -1;
+          (target || row).focus({preventScroll: true});
+          row.classList.add("config-search-target");
+          row.scrollIntoView({block: "center"});
+        };
+        searchResults.appendChild(result);
+      }
+
+      document.getElementById("configSearchEmpty").hidden = !!searchResults.childElementCount;
+      searchPopup.scrollTop = 0;
+      searchPopup.hidden = false;
+      searchInput.setAttribute("aria-expanded", "true");
+    }
+
     async function loadConfig() {
       try {
         await ensureConfigSchema();
@@ -643,6 +693,7 @@
           }
           if (section.id === "vpn") renderWireguardImport(fields);
         });
+        renderConfigSearch();
         await loadAs11BlePairing(true);
       } catch (error) {
         AirCANnect.ui.message("configMsg", AirCANnect.i18n.error(error), false);
@@ -1058,12 +1109,20 @@
     }
 
     const endpointConfigPanels = {
+      ota: {
+        section: "ota",
+        panel: "otaChannelConfig",
+        fields: "otaChannelFields",
+        msg: "otaChannelMsg",
+        save: "otaChannelSave",
+      },
       smb: {
         section: "smb",
         panel: "edfSmbConfig",
         fields: "edfSmbConfigFields",
         msg: "edfSmbConfigMsg",
         save: "edfSmbSaveBtn",
+        refreshPage: "edf",
       },
       sleephq: {
         section: "sleephq",
@@ -1071,6 +1130,7 @@
         fields: "edfSleepHqConfigFields",
         msg: "edfSleepHqConfigMsg",
         save: "edfSleepHqSaveBtn",
+        refreshPage: "edf",
       },
     };
 
@@ -1126,7 +1186,7 @@
       try {
         await saveConfigFields(root, panel.msg, async () => {
           await loadEndpointConfig(id, false);
-          AirCANnect.pages.load("edf", true);
+          if (panel.refreshPage) AirCANnect.pages.load(panel.refreshPage, true);
         });
       } finally {
         if (save) save.disabled = false;
@@ -1510,6 +1570,50 @@
       } finally {
         button.disabled = false;
       }
+    });
+    AirCANnect.i18n.onChange(() => {
+      if (!searchPopup.hidden) renderConfigSearch();
+    });
+    AirCANnect.actions.register("config.search", renderConfigSearch);
+    searchInput.addEventListener("focus", renderConfigSearch);
+    searchInput.addEventListener("click", () => {
+      if (searchPopup.hidden) renderConfigSearch();
+    });
+    searchInput.addEventListener("blur", closeConfigSearch);
+    document.getElementById("configFields").addEventListener("focusout", event => {
+      const row = event.target.closest(".config-search-target");
+      if (row && !row.contains(event.relatedTarget)) row.classList.remove("config-search-target");
+    });
+    searchResults.addEventListener("mousedown", event => event.preventDefault());
+    searchInput.addEventListener("keydown", event => {
+      if (event.isComposing) return;
+      if (event.key === "Escape" && !searchPopup.hidden) {
+        event.preventDefault();
+        closeConfigSearch();
+        return;
+      }
+
+      const selected = document.getElementById(searchInput.getAttribute("aria-activedescendant"));
+      if (event.key === "Enter" && !searchPopup.hidden) {
+        event.preventDefault();
+        (selected || searchResults.firstElementChild)?.click();
+        return;
+      }
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+      if (searchPopup.hidden) renderConfigSearch();
+      const down = event.key === "ArrowDown";
+      const next = down ? selected?.nextElementSibling : selected?.previousElementSibling;
+      const option = next || (down ? searchResults.firstElementChild : searchResults.lastElementChild);
+      if (!option) return;
+
+      event.preventDefault();
+      selected?.setAttribute("aria-selected", "false");
+      option.setAttribute("aria-selected", "true");
+      searchInput.setAttribute("aria-activedescendant", option.id);
+      const top = option.offsetTop;
+      if (top < searchPopup.scrollTop) searchPopup.scrollTop = top;
+      else if (top + option.offsetHeight > searchPopup.scrollTop + searchPopup.clientHeight)
+        searchPopup.scrollTop = top + option.offsetHeight - searchPopup.clientHeight;
     });
     AirCANnect.actions.register("config.save", () => saveConfig());
     AirCANnect.actions.register("config.wireguard-pick", (_event, element) => {

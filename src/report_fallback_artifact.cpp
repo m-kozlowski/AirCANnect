@@ -268,6 +268,25 @@ bool ReportFallbackArtifactView::section(
     return true;
 }
 
+bool ReportFallbackArtifactView::redundant_for(const NightCatalog &catalog) const {
+    if (!empty_acquisition) return false;
+    const auto *night = catalog.find(info.sleep_day);
+    if (!night || night->unresolved_history || (night->source_flags & NIGHT_CATALOG_SOURCE_TIME_CONFLICT) ||
+        !(night->source_flags & (NIGHT_CATALOG_SOURCE_SUMMARY_FALLBACK | NIGHT_CATALOG_SOURCE_EDF)) ||
+        night->day_start_ms != info.day_start_ms || night->day_end_ms != info.day_end_ms ||
+        night->timezone_offset_valid != info.timezone_offset_valid ||
+        (info.timezone_offset_valid && night->timezone_offset_minutes != info.timezone_offset_minutes)) return false;
+
+    size_t count = 0;
+    const auto *ranges = catalog.sessions(*night, count);
+    if (!ranges || count != info.session_count) return false;
+    for (size_t i = 0; i < count; ++i) {
+        NightCatalogTimeRange saved;
+        if (!session(i, saved) || saved.start_ms != ranges[i].start_ms || saved.end_ms != ranges[i].end_ms) return false;
+    }
+    return true;
+}
+
 bool ReportFallbackArtifactCodec::inspect_header(
     const uint8_t *header,
     size_t header_length,
@@ -402,6 +421,8 @@ bool ReportFallbackArtifactCodec::decode_metadata(
     if (!physical_sections.allocate(info.section_count)) return false;
 
     size_t payload_bytes = 0;
+    bool empty_acquisition = get_le16(metadata + 8) == Version && info.payload_bytes == 0;
+    bool unavailable = false, checked_events = false;
     ReportFallbackSection previous;
     bool have_previous = false;
     for (size_t i = 0; i < info.section_count; ++i) {
@@ -423,6 +444,11 @@ bool ReportFallbackArtifactCodec::decode_metadata(
         }
 
         physical_sections.data()[i] = section;
+        empty_acquisition &= section.record_count == 0 && section.data_size == 0 &&
+            (section.kind == ReportFallbackSectionKind::Unavailable ||
+             section.kind == ReportFallbackSectionKind::Events);
+        unavailable |= section.kind == ReportFallbackSectionKind::Unavailable;
+        checked_events |= section.kind == ReportFallbackSectionKind::Events && section.event_mask == REPORT_EVENT_ALL;
         payload_bytes += section.data_size;
         previous = section;
         have_previous = true;
@@ -456,6 +482,7 @@ bool ReportFallbackArtifactCodec::decode_metadata(
     }
 
     view.info = info;
+    view.empty_acquisition = empty_acquisition && unavailable && checked_events;
     view.session_bytes = session_bytes;
     view.section_bytes = section_bytes;
     return true;

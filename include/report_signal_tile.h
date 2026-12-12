@@ -1,7 +1,6 @@
 #pragma once
 
 #include "report_signal_store.h"
-#include "storage_manager.h"
 
 namespace aircannect {
 
@@ -10,7 +9,8 @@ namespace aircannect {
 // UTC-aligned. Neither policy changes the underlying raw layout.
 struct ReportSignalTile {
     static constexpr uint16_t DirectoryPerPlaneVersion = 1;
-    static constexpr uint16_t CompressionVersion = 2;
+    static constexpr uint16_t FlatOverviewVersion = 2;
+    static constexpr uint16_t CompressionVersion = 3;
     static constexpr size_t IdentityBytes =
         28 + REPORT_SIGNAL_STORE_BLOCK_BITMAP_BYTES;
     static constexpr size_t HeaderBytes = IdentityBytes + 4;
@@ -30,15 +30,10 @@ struct ReportSignalTile {
     static bool whole_track(uint32_t interval_ms, bool envelope);
     static bool cache_plane(const ReportSignalStoreTrack &track,
                             ReportSignalStoreLevel level);
-    static bool cache_complete(uint16_t version) {
-        return version == DirectoryPerPlaneVersion || version == CompressionVersion;
-    }
-    static uint64_t storage_upper_bound(const ReportSignalStoreNightView &night,
-                                        const StorageSpaceSnapshot &space);
     static size_t blocks(uint32_t interval_ms, bool envelope);
     static bool describe(const ReportSignalStoreTrack &track,
                          ReportSignalStoreLevel level, size_t slot,
-                         ReportSignalTile &tile);
+                         ReportSignalTile &tile, uint16_t version = CompressionVersion);
     bool path(const ReportSignalStoreTrack &track,
               ReportSignalStoreLevel level, char *out, size_t capacity,
               uint16_t version = CompressionVersion) const;

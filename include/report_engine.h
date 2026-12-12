@@ -68,6 +68,9 @@ public:
                StorageRangeWritePort &range_write_port);
 
     void publish_catalog(std::shared_ptr<const NightCatalog> catalog);
+    // A read lease supplies future requests without invalidating active work.
+    void use_month(std::shared_ptr<const NightCatalog> month) { catalog_ = std::move(month); }
+    void publish_date(SleepDayId day, std::shared_ptr<const NightCatalog> month);
     void publish_store_catalog(
         std::shared_ptr<const ReportSignalStoreCatalog> catalog);
     void publish_spool_availability(
@@ -106,6 +109,7 @@ public:
         uint8_t &expected_source_flags);
 
 private:
+    void check_active_source(std::shared_ptr<const NightCatalog> sources);
     enum class ActivePhase : uint8_t {
         Idle,
         LoadingMetadata,
@@ -137,7 +141,8 @@ private:
     bool recover_session_statistics(uint32_t now_ms);
     bool start_execution(uint32_t now_ms);
     bool defer_build_for_low_space();
-    bool finish_fallback_acquisition();
+    bool finish_fallback_acquisition(uint32_t now_ms);
+    bool materialize_plan(uint32_t now_ms);
     bool finish_execution(uint32_t now_ms);
     bool finish_publication();
     bool retain_incomplete_report();

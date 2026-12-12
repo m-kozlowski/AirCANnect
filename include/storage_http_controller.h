@@ -40,6 +40,7 @@ public:
     }
 
 private:
+    void poll_storage_list();
     void poll_file_log_tail();
     void poll_archive_download();
     void poll_storage_rename();
@@ -47,7 +48,7 @@ private:
     bool publish_operation_snapshot_if_needed(bool force = false);
 
     // storage browser and maintenance
-    void send_storage_list(AsyncWebServerRequest *request) const;
+    void send_storage_list(AsyncWebServerRequest *request);
     void send_storage_download(AsyncWebServerRequest *request) const;
     void send_storage_rename(AsyncWebServerRequest *request);
     void send_file_log_tail(AsyncWebServerRequest *request, size_t lines);
@@ -62,6 +63,9 @@ private:
     StoragePathPort *storage_path_ = nullptr;
     StorageArchivePort *storage_archive_ = nullptr;
     StorageDeletePort *storage_delete_ = nullptr;
+
+    struct PendingStorageList;
+    std::unique_ptr<PendingStorageList> pending_lists_[4];
 
     struct PendingFileLogTail;
     struct PendingArchiveDownload;

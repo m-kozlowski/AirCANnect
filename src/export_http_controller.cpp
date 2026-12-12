@@ -104,6 +104,8 @@ void append_sleephq_sync_json(LargeTextBuffer &json,
     json_add_int(json, "team_id", static_cast<long>(status.team_id));
     json_add_int(json, "import_id", static_cast<long>(status.import_id));
     json_add_string(json, "import_status", status.import_status);
+    json_add_int(json, "rejected_days", status.rejected_days);
+    json_add_int(json, "first_rejected_day", status.first_rejected_day);
     json_add_int(json, "files_seen", static_cast<long>(status.files_seen));
     json_add_int(json, "files_uploaded",
                  static_cast<long>(status.files_uploaded));
@@ -235,10 +237,12 @@ void ExportHttpController::send_smb_sync_verify(
         return;
     }
 
+    const char *error = nullptr;
     if (!coordinator_->request(
-            {ExportEndpoint::Smb, ExportOperation::Reconcile, ExportReason::Manual})) {
-        request->send(409, "application/json",
-                      "{\"ok\":false,\"error\":\"sync_not_ready\"}");
+            {ExportEndpoint::Smb, ExportOperation::Reconcile, ExportReason::Manual}, &error)) {
+        auto response = http_json_error_response(409, error ? error : "sync_not_ready");
+        if (response) request->send(response.release());
+        else request->send(503);
         return;
     }
 
@@ -337,10 +341,9 @@ void ExportHttpController::send_sleephq_sync_status(
             char id[17];
             for (size_t i = 0; i < count; ++i)
                 if (oximetry_ble_source(known[i].addr, id)) add(id, known[i].name);
-            const auto originals = reports_->oximetry_originals();
-            if (originals) for (const auto &r : *originals) {
-                add(r.device, r.serial);
-            }
+            const auto devices = reports_->oximetry_devices();
+            if (devices) for (const auto &entry : devices->entries)
+                add(entry.device, entry.serial);
         } catch (const std::bad_alloc &) {
             request->send(503);
             return;
